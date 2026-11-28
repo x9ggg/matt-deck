@@ -3492,6 +3492,69 @@ test('deck_skills reads a line whose value holds a carriage return or a Unicode 
   )
 })
 
+// Names written as Codex reads them otherwise than as they stand (#146),
+// by folder, with the name Codex knows each by.
+const CODEX_READ_NAMES = {
+  'n-comment': ['name: ncomment # c\ndescription: Works', 'ncomment'],
+  'n-block-comment': ['name: |\n  nblock\n# c\ndescription: Works', 'nblock'],
+  'n-block-only-comment': ['name: |\n# c\ndescription: Works', 'n-block-only-comment'],
+  'n-tilde': ['name: ~\ndescription: Works', 'n-tilde'],
+  'n-null': ['name: null\ndescription: Works', 'n-null'],
+  'n-null-title': ['name: Null\ndescription: Works', 'n-null-title'],
+  'n-null-upper': ['name: NULL\ndescription: Works', 'n-null-upper'],
+  'n-quoted-space': ["name: ' '\ndescription: Works", 'n-quoted-space'],
+  'n-quoted-tab': ['name: "\t"\ndescription: Works', 'n-quoted-tab'],
+  'n-double-escape': ['name: "nd\\"q\\\\"\ndescription: Works', 'nd"q\\'],
+  'n-single-escape': ["name: 'ns''q'\ndescription: Works", "ns'q"],
+}
+
+test('started for Codex, deck_skills reads a name as Codex does: a comment after it left out, a block\'s unindented comment line too, none written as ~, null or quoted blanks, and quotes\' escapes read', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  for (const [folder, [frontmatter]] of Object.entries(CODEX_READ_NAMES)) {
+    await rawSkill(source, folder, `---\n${frontmatter}\n---\n`)
+  }
+  await rawSkill(source, 'd-block-comment', '---\nname: d-block-comment\ndescription: |\n  Works\n# c\n---\n')
+  const deck = startDeck(dir, { HOME: user }, 'codex')
+  t.after(deck.stop)
+
+  const result = await deck.callTool('deck_skills')
+
+  // A name holding a quote is one $ cannot call.
+  const expected = Object.values(CODEX_READ_NAMES).map(([, name]) => [name, /['"\\]/.test(name!) ? 'missing' : 'same'])
+  assert.deepEqual(copies(result), [...expected, ['d-block-comment', 'same']].sort((a, b) => (a[0]! < b[0]! ? -1 : 1)))
+  assert.equal(result.structuredContent.skills.find((skill: any) => skill.name === 'd-block-comment').description, 'Works')
+})
+
+test('deck_skills for Claude Code reads a name as Codex does, and calls it by that name; a name written otherwise is read as before', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.claude/skills' })
+  const source = join(user, '.claude', 'skills')
+  for (const [folder, [frontmatter]] of Object.entries(CODEX_READ_NAMES)) {
+    await rawSkill(source, folder, `---\n${frontmatter}\n---\n`)
+  }
+  const asBefore = {
+    'e-hash-inside': ['name: a#b\ndescription: Works', 'a#b'],
+    'e-quoted-hash': ['name: "a # b"\ndescription: Works', 'a # b'],
+    'e-block-indented-hash': ['name: |\n  e\n  # 不是注释\ndescription: Works', 'e # 不是注释'],
+    'e-nullable': ['name: nullable\ndescription: Works', 'nullable'],
+    'e-quoted-tilde': ['name: "~"\ndescription: Works', '~'],
+    'e-description-comment': ['name: e-description-comment\ndescription: Works # c', 'e-description-comment'],
+  }
+  for (const [folder, [frontmatter]] of Object.entries(asBefore)) {
+    await rawSkill(source, folder, `---\n${frontmatter}\n---\n`)
+  }
+  const deck = startDeck(dir, { HOME: user })
+  t.after(deck.stop)
+
+  const result = await deck.callTool('deck_skills')
+
+  assert.deepEqual(
+    result.structuredContent.skills.map(({ name, call }: any) => [name, call]),
+    [...Object.values(CODEX_READ_NAMES), ...Object.values(asBefore)].map(([, name]) => [name, `/${name}`]).sort((a, b) => (a[0]! < b[0]! ? -1 : 1)),
+  )
+  assert.equal(result.structuredContent.skills.find((skill: any) => skill.name === 'e-description-comment').description, 'Works # c')
+})
+
 test('deck_skills calls the skills of a plugin Skill Source with the plugin prefix, from every folder of it', async t => {
   const { dir, user } = await withSkillSource({ type: 'plugin', name: 'mattpocock-skills' })
   const matt = join(user, '.claude', 'plugins', 'cache', 'official', 'mattpocock-skills', '1.3.1')

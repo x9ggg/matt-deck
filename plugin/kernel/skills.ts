@@ -50,7 +50,11 @@ const resolveDirectory = (path: string, workspace: string, home: string) =>
 
 // The `key: value` fields of a frontmatter's lines. A value written as a
 // block (`>` or `|`, then indented lines) is read as one line: the Pane lists
-// a description on one.
+// a description on one; an unindented comment line under it is none of it.
+// A name is read as Codex reads it in four more ways: unquoted, from a space
+// or tab and `#` on it is a comment; `~` or null, or quoted blanks, is none written;
+// quoted, `''` in single quotes is `'`, and `\"` and `\\` in double quotes
+// are `"` and `\`.
 const fieldsOf = (lines: string[]) => {
   const fields: Record<string, string> = {}
   let block: string | undefined
@@ -64,13 +68,22 @@ const fieldsOf = (lines: string[]) => {
     if (colon > 0 && /^[\w-]+$/.test(key) && !/[\r\u2028\u2029]/.test(value)) {
       block = /^[>|][+-]?$/.test(value) ? key : undefined
       const quote = value[0]
-      fields[key] =
-        block !== undefined
-          ? ''
-          : value.length >= 2 && (quote === '"' || quote === "'") && value.at(-1) === quote
-            ? value.slice(1, -1)
-            : value
-    } else if (block !== undefined) {
+      const quoted = value.length >= 2 && (quote === '"' || quote === "'") && value.at(-1) === quote
+      fields[key] = block !== undefined ? '' : quoted ? value.slice(1, -1) : value
+      if (key === 'name' && block === undefined) {
+        const comment = quote === '"' || quote === "'" ? -1 : line.slice(colon + 1).search(/[ \t]#/)
+        const name = comment < 0 ? fields.name! : line.slice(colon + 1, colon + 1 + comment).trim()
+        fields.name =
+          quote === "'" && quoted
+            ? name.replaceAll("''", "'")
+            : quote === '"' && quoted
+              ? name.replace(/\\(["\\])/g, '$1')
+              : name
+        if ((quoted && isRustBlank(name)) || (!quoted && (name === '~' || name === 'null' || name === 'Null' || name === 'NULL'))) {
+          fields.name = ''
+        }
+      }
+    } else if (block !== undefined && line[0] !== '#') {
       const trimmed = line.trim()
       if (trimmed !== '') {
         fields[block] = fields[block] === '' ? trimmed : `${fields[block]} ${trimmed}`
@@ -315,7 +328,8 @@ const codexName = (text: string, folder: string) => {
       parsed.inBlock ||
       (!quoted && (/:([ \t]|$)/.test(raw) || /^(-([ \t]|$)|[\]}])/.test(raw))) ||
       (key === 'metadata' && raw !== '') ||
-      // Codex takes these names for none or a comment, unlike fieldsOf.
+      // Names Codex takes for none, a comment or quoted blanks: the pieces
+      // are left to the lines, which fieldsOf reads as Codex does.
       (key === 'name' &&
         (raw === '~' ||
           raw === 'null' ||
