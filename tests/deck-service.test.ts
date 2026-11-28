@@ -4203,6 +4203,32 @@ test('started for Codex, deck_skills judges a name read past a carriage return b
   ])
 })
 
+test('started for Codex, deck_skills judges a file\'s description past a line break where it reads its name so, and takes one with none or a blank one there for a file Codex does not load', async t => {
+  for (const separator of ['\r', '\u0085', '\u2028', '\u2029']) {
+    const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+    const source = join(user, '.agents', 'skills')
+    const s = separator
+    await rawSkill(source, 'collide', '---\nname: collide\ndescription: Works\n---\n')
+    await rawSkill(source, 'other', `---\nx: 1${s}name: collide\n---\n`)
+    await rawSkill(source, 'kept', '---\nname: kept\ndescription: Works\n---\n')
+    await rawSkill(source, 'kept-other', `---\nx: 1${s}name: kept${s}description: Works\n---\n`)
+    for (const [n, value] of ['', ' ""', " ' '", ' "\t"'].entries()) {
+      await rawSkill(source, `blank-${n}`, `---\nname: blank-${n}\ndescription: Works\n---\n`)
+      await rawSkill(source, `blank-${n}-other`, `---\nx: 1${s}name: blank-${n}${s}description:${value}\n---\n`)
+    }
+    const deck = startDeck(dir, { HOME: user }, 'codex')
+    t.after(deck.stop)
+
+    const result = Object.fromEntries(copies(await deck.callTool('deck_skills')))
+
+    assert.deepEqual(
+      [result.collide, result.other, result.kept, result['blank-0'], result['blank-1'], result['blank-2'], result['blank-3']],
+      ['same', 'missing', 'several', 'same', 'same', 'same', 'same'],
+      JSON.stringify(separator),
+    )
+  }
+})
+
 test('started for Codex, deck_skills counts a description broken inside any other way as having one, as it cannot tell whether Codex loads it', async t => {
   const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
   const source = join(user, '.agents', 'skills')

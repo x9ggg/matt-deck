@@ -265,6 +265,9 @@ const codexName = (text: string, folder: string) => {
   // spaces otherwise. Otherwise it reads the lines as before.
   let readable = pieces.length > frontmatter.length
   const keys = new Set<string>()
+  // Where it reads the name off the pieces, Codex reads the description off
+  // them too: none there, or one of Rust whitespace alone, it does not load.
+  let noDescription = true
   for (const piece of readable ? pieces : []) {
     if (/^ *$/.test(piece) || /^ *#/.test(piece)) {
       continue
@@ -305,9 +308,12 @@ const codexName = (text: string, folder: string) => {
       break
     }
     keys.add(key)
+    if (key === 'description') {
+      noDescription = isRustBlank(parsed.value)
+    }
   }
   const name = fieldsOf(readable ? pieces : frontmatter).name || folder
-  if (hasConfirmedBlankDescription(frontmatter) || [...name].length > 64) {
+  if ((readable ? noDescription : hasConfirmedBlankDescription(frontmatter)) || [...name].length > 64) {
     return undefined
   }
 
