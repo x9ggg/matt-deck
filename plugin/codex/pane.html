@@ -1645,7 +1645,7 @@ button.dk-row{color:inherit}
   const drawPrefill = button => {
     const under = prefilling.get(button.dataset.prefill)
     button.disabled = button.prefillOff() || under !== undefined
-    button.textContent = under?.filled ? '已填入' : button.dataset.label
+    button.textContent = under?.filled && !(button.unfilledWhileOff && button.prefillOff()) ? '已填入' : button.dataset.label
   }
   const showPrefills = () => {
     for (const button of document.querySelectorAll('[data-prefill]')) drawPrefill(button)
@@ -2213,7 +2213,12 @@ button.dk-row{color:inherit}
   // found by Codex no more.
   const prefillButton = skill => {
     const listed = () => skillsListed.find(each => each.path === skill.path)
-    return prefiller(smallButton('预填', 'dk-btn--go'), `skill:${skill.name}`, () => (listed() ?? skill).call, () => listed()?.copy !== 'same')
+    const button = smallButton('预填', 'dk-btn--go')
+    // Its 5 seconds go by the skill's name, as what it fills in does; the
+    // row of a file Codex does not call, off besides, does not say "已填入"
+    // for another file of the name. Only the skills' prefills are so.
+    button.unfilledWhileOff = true
+    return prefiller(button, `skill:${skill.name}`, () => (listed() ?? skill).call, () => listed()?.copy !== 'same')
   }
 
   // A skill's text, entered from its row, with its "预填" at the end of the
@@ -2263,8 +2268,9 @@ button.dk-row{color:inherit}
       el('span', 'dk-skill__actions', prefillButton(skill), smallButton('原文')),
     )
     row.tabIndex = 0
-    // Known to the focus by the skill's name.
-    row.dataset.focus = `skill:${skill.name}`
+    // Known to the focus by its file's path, as two skills may share a name;
+    // encoded, as a key's first "/" ends the row's part of it.
+    row.dataset.focus = `skill:${encodeURIComponent(skill.path)}`
     // A click on the row or on "原文" opens the skill's text.
     row.addEventListener('click', () => openSkillText(skill))
     return row

@@ -9663,3 +9663,100 @@ test('a detail drawn anew keeps the focus on "属于"', async t => {
   assert.equal(detailShown(page)?.title, `#70 ${title}`)
   assert.equal(document.activeElement, up())
 })
+
+// Two skills of one name, each row known to the focus by its own file's
+// path (#145). `listed` is what the Deck service lists now.
+const openGrills = async (first: object, second: object) => {
+  const state = { listed: [...SKILLS, first, second] as object[] }
+  const page = await openSkills((name, args) => deckWithGrills(state.listed)(name, args))
+  const grillRow = (call: string) => [...page.document.querySelectorAll('.dk-skill')].find(each => text(each.querySelector('.dk-skill__name')) === call) as HTMLElement | undefined
+  const prefillOf = (call: string) => grillRow(call)!.querySelector('button')!
+  const refresh = () => page.click(page.document.querySelector('.dk-head > button'))
+  return { page, state, grillRow, prefillOf, refresh }
+}
+
+test('of two skills of one name both Codex calls, the focus on the second row\'s "预填" stays there drawn anew, and goes back there 5 seconds after it is pressed', async t => {
+  const second = { ...GRILLS[1], copy: 'same' }
+  const { page, state, prefillOf, refresh } = await openGrills({ ...GRILLS[0], copy: 'same' }, second)
+  t.after(page.close)
+
+  prefillOf(second.call)!.focus()
+  const before = prefillOf(second.call)
+  state.listed = [...state.listed, { name: 'later', call: '$later-8w3e', description: '后来的。', path: '~/.claude/skills/later/SKILL.md', copy: 'same' }]
+  await refresh()
+  await pastAFrame()
+  assert.notEqual(prefillOf(second.call), before)
+  assert.equal(page.document.activeElement, prefillOf(second.call))
+
+  await pressed(page, () => prefillOf(second.call))
+  await page.advance(5_000)
+  await pastAFrame()
+  assert.deepEqual(hasFocus(page, prefillOf(second.call)), [true, false])
+})
+
+test('of two skills of one name, the second\'s "预填" pressed has the focus back on it 5 seconds after, the first, which Codex does not call, saying "预填", off, with its own reason meanwhile', async t => {
+  const first = { ...GRILLS[0], copy: 'different' }
+  const second = { ...GRILLS[1], copy: 'same' }
+  const { page, grillRow, prefillOf } = await openGrills(first, second)
+  t.after(page.close)
+
+  await pressed(page, () => prefillOf(second.call))
+  assert.deepEqual(grillRows(page), [
+    [first.call, first.description, 'Codex 里的不是同一份，不能预填。', '预填停用'],
+    [second.call, second.description, '预填停用'],
+  ])
+  assert.equal(text(prefillOf(first.call)), '预填')
+  assert.equal(text(prefillOf(second.call)), '已填入')
+  assert.equal(text(grillRow(first.call)!.querySelector('.dk-why')), 'Codex 里的不是同一份，不能预填。')
+
+  await page.advance(5_000)
+  await pastAFrame()
+  assert.deepEqual(hasFocus(page, prefillOf(second.call)), [true, false])
+  assert.equal(text(prefillOf(first.call)), '预填')
+  assert.equal(text(prefillOf(second.call)), '预填')
+})
+
+test('of two skills of one name, the focus on the second row or its "原文" stays there drawn anew; that row\'s path no longer listed, on the first control of the list', async t => {
+  const first = { ...GRILLS[0], copy: 'same' }
+  const second = { ...GRILLS[1], copy: 'same' }
+  const { page, state, grillRow, refresh } = await openGrills(first, second)
+  t.after(page.close)
+  const { document } = page
+  const controls = () => [grillRow(second.call)!, [...grillRow(second.call)!.querySelectorAll('button')].find(each => text(each) === '原文')!]
+
+  for (const which of [0, 1]) {
+    controls()[which]!.focus()
+    const before = controls()[which]
+    state.listed = [...state.listed, { name: `later-${which}`, call: `$later-${which}-8w3e`, description: '后来的。', path: `~/.claude/skills/later-${which}/SKILL.md`, copy: 'same' }]
+    await refresh()
+    await pastAFrame()
+    assert.notEqual(controls()[which], before, String(which))
+    assert.equal(document.activeElement, controls()[which], String(which))
+  }
+
+  grillRow(second.call)!.focus()
+  state.listed = state.listed.filter((each: any) => each.path !== second.path)
+  await refresh()
+  await pastAFrame()
+  const firstControl = [...document.querySelectorAll('#skill-list button, #skill-list [data-focus]')].find(each => !(each as HTMLButtonElement).disabled)
+  assert.equal(document.activeElement, firstControl)
+})
+
+test('of two skills of one name both Codex calls, one row\'s "预填" pressed turns both rows\' "预填" and the text\'s "预填" off, saying "已填入", for 5 seconds', async t => {
+  const first = { ...GRILLS[0], copy: 'same' }
+  const second = { ...GRILLS[1], copy: 'same' }
+  const { page, grillRow, prefillOf } = await openGrills(first, second)
+  t.after(page.close)
+  const { document } = page
+  const barPrefill = () => [...document.querySelectorAll<HTMLButtonElement>('.dk-bar button')].find(each => ['预填', '已填入'].includes(text(each)!))!
+
+  await page.click(prefillOf(first.call)!)
+  assert.deepEqual([first, second].map(each => [text(prefillOf(each.call)), prefillOf(each.call)!.disabled]), [['已填入', true], ['已填入', true]])
+  await page.click(grillRow(second.call)!)
+  assert.deepEqual([text(barPrefill()), barPrefill().disabled], ['已填入', true])
+
+  await page.advance(5_000)
+  assert.deepEqual([text(barPrefill()), barPrefill().disabled], ['预填', false])
+  await page.click([...document.querySelectorAll('.dk-bar button')].find(each => text(each) === '返回')!)
+  assert.deepEqual([first, second].map(each => [text(prefillOf(each.call)), prefillOf(each.call)!.disabled]), [['预填', false], ['预填', false]])
+})
