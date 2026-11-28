@@ -345,6 +345,75 @@ test('deck_setup_survey finds no Matt skills on a machine without them', async t
   assert.deepEqual(result.structuredContent.skillSources, [])
 })
 
+test('deck_setup_survey takes an installed_plugins.json that is not JSON for no plugins installed, still finding the copies in the skill directories, on either host', async t => {
+  const dir = await workspace()
+  const user = await home()
+  await skill(join(user, '.claude', 'skills'), 'ask-matt')
+  await skill(join(user, '.agents', 'skills'), 'ask-matt')
+  await skill(join(user, '.agents', 'skills'), 'implement')
+  await mkdir(join(user, '.claude', 'plugins'), { recursive: true })
+  await writeFile(join(user, '.claude', 'plugins', 'installed_plugins.json'), '{ not json')
+  const codex = startDeck(dir, { HOME: user }, 'codex')
+  const claudeCode = startDeck(dir, { HOME: user })
+  t.after(codex.stop)
+  t.after(claudeCode.stop)
+
+  const [forCodex, forClaudeCode] = await Promise.all([codex, claudeCode].map(deck => deck.callTool('deck_setup_survey')))
+
+  assert.equal(forCodex.isError, false)
+  assert.equal(forClaudeCode.isError, false)
+  assert.deepEqual(forCodex.structuredContent.skillSources, [
+    { type: 'directory', path: '~/.agents/skills', hostCallsAskMatt: true, hostCallsImplement: true },
+    { type: 'directory', path: '~/.claude/skills', hostCallsAskMatt: false, hostCallsImplement: false },
+  ])
+  assert.deepEqual(forClaudeCode.structuredContent.skillSources, [
+    { type: 'directory', path: '~/.claude/skills' },
+    { type: 'directory', path: '~/.agents/skills' },
+  ])
+})
+
+test('deck_setup_survey takes an installed_plugins.json whose plugins are not an object for no plugins installed, and passes over a plugin\'s records that are not a list or lack installPath, finding the others', async t => {
+  const dir = await workspace()
+  const files = ['{"plugins": []}', '{"plugins": "mattpocock-skills"}', '{"plugins": null}', 'null', '[]', '3']
+  const users = await Promise.all(files.map(() => home()))
+  for (const [index, text] of files.entries()) {
+    await mkdir(join(users[index]!, '.claude', 'plugins'), { recursive: true })
+    await writeFile(join(users[index]!, '.claude', 'plugins', 'installed_plugins.json'), text)
+    await skill(join(users[index]!, '.agents', 'skills'), 'ask-matt')
+  }
+  const mixed = await home()
+  const matt = join(mixed, '.claude', 'plugins', 'cache', 'official', 'mattpocock-skills', '1.3.1')
+  await skill(join(matt, 'skills', 'engineering'), 'ask-matt')
+  const other = join(mixed, '.claude', 'plugins', 'cache', 'acme', 'acme-skills', '2.0.0')
+  await skill(join(other, 'skills'), 'ask-matt')
+  await installedPlugins(mixed, {
+    'broken@acme': { scope: 'user', installPath: other } as never,
+    'text@acme': 'nothing' as never,
+    'acme-skills@acme': [{ scope: 'user' }, null, 3, { scope: 'user', installPath: 7 }] as never,
+    'mattpocock-skills@official': [{ scope: 'user', installPath: matt }],
+  })
+  const decks = [...users, mixed].flatMap(user => [startDeck(dir, { HOME: user }), startDeck(dir, { HOME: user }, 'codex')])
+  for (const deck of decks) {
+    t.after(deck.stop)
+  }
+
+  const results = await Promise.all(decks.map(deck => deck.callTool('deck_setup_survey')))
+
+  for (const result of results) {
+    assert.equal(result.isError, false)
+  }
+  for (const [index] of users.entries()) {
+    assert.deepEqual(results[index * 2]!.structuredContent.skillSources, [{ type: 'directory', path: '~/.agents/skills' }])
+    assert.deepEqual(results[index * 2 + 1]!.structuredContent.skillSources, [
+      { type: 'directory', path: '~/.agents/skills', hostCallsAskMatt: true, hostCallsImplement: false },
+    ])
+  }
+  assert.deepEqual(results.at(-2)!.structuredContent.skillSources, [{ type: 'plugin', name: 'mattpocock-skills' }])
+  assert.deepEqual(results.at(-1)!.structuredContent.skillSources, [
+    { type: 'plugin', name: 'mattpocock-skills', hostCallsAskMatt: false, hostCallsImplement: false },
+  ])
+})
+
 test('started for Codex, deck_setup_survey also finds the copies of Matt skills in the Workspace\'s Codex skill directories', async t => {
   const dir = await workspace()
   const user = await home()
@@ -4307,6 +4376,34 @@ test('deck_skills says why when the Skill Source is not there, and lists none wh
     failure: { kind: 'missing', message: 'the plugin mattpocock-skills is not installed' },
   })
   assert.deepEqual(c.structuredContent, { ok: true, source: { type: 'directory', path: '~/.claude/skills' }, skills: [] })
+})
+
+test('a plugin Skill Source whose installed_plugins.json is not JSON is a plugin not installed: deck_skills, deck_skill, deck_execute and deck_ask say so, and deck_setup_survey still answers, on either host', async t => {
+  const { dir, user } = await withSkillSource({ type: 'plugin', name: 'mattpocock-skills' })
+  await mkdir(join(user, '.claude', 'plugins'), { recursive: true })
+  await writeFile(join(user, '.claude', 'plugins', 'installed_plugins.json'), '{ not json')
+  const claudeCode = startDeck(dir, { HOME: user })
+  const codex = startDeck(dir, { HOME: user }, 'codex')
+  t.after(claudeCode.stop)
+  t.after(codex.stop)
+  const notInstalled = { ok: false, failure: { kind: 'missing', message: 'the plugin mattpocock-skills is not installed' } }
+
+  for (const deck of [claudeCode, codex]) {
+    const listed = await deck.callTool('deck_skills')
+    const read = await deck.callTool('deck_skill', { name: 'ask-matt' })
+    const executed = await deck.callTool('deck_execute', { task: 1 })
+    const asked = await deck.callTool('deck_ask')
+    for (const result of [listed, read, executed, asked]) {
+      assert.equal(result.isError, false)
+      assert.deepEqual(result.structuredContent, notInstalled)
+    }
+  }
+  const [forClaudeCode, forCodex] = await Promise.all([claudeCode, codex].map(deck => deck.callTool('deck_setup_survey')))
+  assert.equal(forClaudeCode.isError, false)
+  assert.equal(forCodex.isError, false)
+  assert.equal(forClaudeCode.structuredContent.existing.configured, true)
+  assert.equal(forCodex.structuredContent.existing.hostCallsAskMatt, false)
+  assert.equal(forCodex.structuredContent.existing.hostCallsImplement, false)
 })
 
 test('deck_skill reads one skill\'s file under its frontmatter, and says so of a name it does not hold', async t => {

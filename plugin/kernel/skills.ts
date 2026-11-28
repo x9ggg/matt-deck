@@ -314,6 +314,39 @@ const codexName = (text: string, folder: string) => {
   return name
 }
 
+// Every plugin install Claude Code records, by the plugin's name, never by
+// its versioned cache path. A record file that is not there or not JSON, or
+// whose `plugins` is not an object of arrays, records none; a record without
+// a string installPath is passed over.
+export const installedPlugins = async (home: string) => {
+  let installed: string | undefined
+  try {
+    installed = await readFile(join(home, '.claude', 'plugins', 'installed_plugins.json'), 'utf8')
+  } catch (error: any) {
+    if (!isMissing(error)) {
+      throw error
+    }
+  }
+  let plugins: unknown
+  try {
+    plugins = installed === undefined ? undefined : JSON.parse(installed)?.plugins
+  } catch {}
+  if (typeof plugins !== 'object' || plugins === null || Array.isArray(plugins)) {
+    return []
+  }
+
+  return Object.entries(plugins).flatMap(([key, installs]) =>
+    (Array.isArray(installs) ? installs : [])
+      .filter(install => typeof install?.installPath === 'string')
+      .map(({ scope, projectPath, installPath }: { scope: unknown; projectPath: unknown; installPath: string }) => ({
+        name: key.split('@')[0]!,
+        scope,
+        projectPath,
+        installPath,
+      })),
+  )
+}
+
 // Where the skill files are: the root they lie under, how a path under it is
 // written, the plugin holding them, if one does, and the files relative to
 // the root.
@@ -339,20 +372,9 @@ const locate = async (source: SkillSource, workspace: string, home: string) => {
     }
   }
 
-  let installed: string | undefined
-  try {
-    installed = await readFile(join(home, '.claude', 'plugins', 'installed_plugins.json'), 'utf8')
-  } catch (error: any) {
-    if (!isMissing(error)) {
-      throw error
-    }
-  }
-  const plugins: Record<string, { scope: string; projectPath?: string; installPath: string }[]> =
-    installed === undefined ? {} : JSON.parse(installed).plugins
-  const install = Object.entries(plugins)
-    .filter(([key]) => key.split('@')[0] === source.name)
-    .flatMap(([, installs]) => installs)
-    .find(({ scope, projectPath }) => scope === 'user' || projectPath === workspace)
+  const install = (await installedPlugins(home)).find(
+    ({ name, scope, projectPath }) => name === source.name && (scope === 'user' || projectPath === workspace),
+  )
   if (install === undefined) {
     throw new SkillSourceError('missing', `the plugin ${source.name} is not installed`)
   }

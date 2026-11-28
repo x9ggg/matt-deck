@@ -4,7 +4,7 @@ import { readdir, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { readProjectConfig } from './config.ts'
-import { hostCopies, readAll } from './skills.ts'
+import { hostCopies, installedPlugins, readAll } from './skills.ts'
 import type { ProjectConfig } from './config.ts'
 
 const ISSUE_TRACKER_DOC = 'docs/agents/issue-tracker.md'
@@ -132,21 +132,14 @@ const findSkillSources = async (
     }
   }
 
-  const installed = await ifExists(() => readFile(join(home, '.claude', 'plugins', 'installed_plugins.json'), 'utf8'))
-  const plugins: Record<string, { scope: string; projectPath?: string; installPath: string }[]> =
-    installed === undefined ? {} : JSON.parse(installed).plugins
-  for (const [key, installs] of Object.entries(plugins)) {
-    // Plugins are recorded by name, never by their versioned cache path.
-    const name = key.split('@')[0]!
-    for (const { scope, projectPath, installPath } of installs) {
-      if (scope !== 'user' && projectPath !== workspace) {
-        continue
-      }
-      const files = (await ifExists(() => readdir(join(installPath, 'skills'), { recursive: true }))) ?? []
-      const file = files.find(file => file === `${MARKER}/SKILL.md` || file.endsWith(`/${MARKER}/SKILL.md`))
-      if (file !== undefined) {
-        found.push({ source: { type: 'plugin', name }, marker: await realpath(join(installPath, 'skills', file)) })
-      }
+  for (const { name, scope, projectPath, installPath } of await installedPlugins(home)) {
+    if (scope !== 'user' && projectPath !== workspace) {
+      continue
+    }
+    const files = (await ifExists(() => readdir(join(installPath, 'skills'), { recursive: true }))) ?? []
+    const file = files.find(file => file === `${MARKER}/SKILL.md` || file.endsWith(`/${MARKER}/SKILL.md`))
+    if (file !== undefined) {
+      found.push({ source: { type: 'plugin', name }, marker: await realpath(join(installPath, 'skills', file)) })
     }
   }
 
