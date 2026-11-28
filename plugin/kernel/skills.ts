@@ -6,6 +6,7 @@ import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 
 import type { ProjectConfig } from './config.ts'
+import { keyAt, scan } from './toml-lines.ts'
 
 type SkillSource = ProjectConfig['skillSource']
 
@@ -437,6 +438,95 @@ const CODEX_SCAN_DEPTH = 6
 // invalid sequences while preserving any leading BOM for fence matching.
 const HOST_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
+// A TOML string written on one line, its content: basic ("…") with no tab
+// or other control character and no escape but \b \t \n \f \r \" \\ and
+// \uXXXX, or literal ('…' or '''…'''), as Codex writes them; undefined for
+// any other value, a basic one between triple quotes among them.
+const tomlString = (value: string) => {
+  const basic = value.match(/^"((?:[^"\\\u0000-\u001f\u007f]|\\[btnfr"\\]|\\u[0-9A-Fa-f]{4})*)"$/)
+  if (basic !== null) {
+    return JSON.parse(`"${basic[1]}"`) as string
+  }
+  const literal = value.match(/^'([^']*)'$/) ?? value.match(/^'''(.*)'''$/)
+  if (literal !== null && !literal[1]!.includes("'''")) {
+    return literal[1]
+  }
+}
+
+// The skills Codex's own config.toml turns on or off, in the order it
+// lists them: each a `[[skills.config]]` header alone on its line, as Codex
+// writes it, and under it only blank lines, comments and `path = "…"` (an
+// absolute path, the file as Codex finds it, with no . or .. segment, which
+// Codex takes out before it resolves links) or `name = "…"`, with
+// `enabled = true` or `false`, one key a line, as `key = value`. Codex lets
+// the last entry naming a skill, by its file or its name, decide. A config
+// that is not there, cannot be read or is not UTF-8 lists none; so does one
+// writing the skills table in any other way, its key escaped among them,
+// or an entry in any other way:
+// an entry Deck cannot read could turn a skill back on.
+const codexSkillConfig = async (home: string) => {
+  const text = await readFile(join(home, '.codex', 'config.toml'))
+    .then(bytes => HOST_UTF8.decode(bytes))
+    .catch(() => undefined)
+  if (text === undefined) {
+    return []
+  }
+  const lines = text.split(/(?<=\n)/)
+  const { inside, isOpen } = scan(lines)
+  const entries: { path?: string; name?: string; enabled?: boolean }[] = []
+  let entry: (typeof entries)[number] | undefined
+  let root = true
+  const complete = () =>
+    entry === undefined || ((entry.path === undefined) !== (entry.name === undefined) && entry.enabled !== undefined)
+  for (const [n, raw] of lines.entries()) {
+    const line = raw.replace(/\r?\n$/, '')
+    if (inside.has(n)) {
+      if (entry !== undefined) {
+        return []
+      }
+    } else if (/^\s*\[/.test(line)) {
+      if (!complete()) {
+        return []
+      }
+      entry = undefined
+      root = false
+      if (line === '[[skills.config]]') {
+        entry = {}
+        entries.push(entry)
+      } else if ([undefined, 'skills'].includes(keyAt(line.replace(/^\s*\[\[?/, ''))?.parts[0])) {
+        return []
+      }
+    } else if (entry !== undefined) {
+      if (/^\s*(?:#.*)?$/.test(line)) {
+        continue
+      }
+      const field = line.match(/^(path|name|enabled) = (.*)$/)
+      const key = field?.[1] as 'path' | 'name' | 'enabled' | undefined
+      if (key === undefined || entry[key] !== undefined) {
+        return []
+      }
+      const value = field![2]!
+      if (key === 'enabled') {
+        if (value !== 'true' && value !== 'false') {
+          return []
+        }
+        entry.enabled = value === 'true'
+      } else {
+        const content = tomlString(value)
+        // Codex takes out . and .. before it resolves links, Deck after.
+        if (content === undefined || (key === 'path' && (!isAbsolute(content) || /(?:^|\/)\.\.?(?:\/|$)/.test(content)))) {
+          return []
+        }
+        entry[key] = content
+      }
+    } else if (root && keyAt(line)?.parts[0] === 'skills') {
+      return []
+    }
+  }
+
+  return isOpen || !complete() ? [] : (entries as { path?: string; name?: string; enabled: boolean }[])
+}
+
 // Every skill file the host finds itself under `directories` and loads, its
 // links resolved, with the name the host knows it by: its frontmatter's
 // `name`, or when that is empty the name of its folder, links resolved. The
@@ -481,7 +571,26 @@ const scanHost = async (directories: string[], workspace: string, home: string) 
     }
   }
 
-  return found
+  // A skill Codex's config turns off is not one Codex finds: the last entry
+  // naming it, by its file, links resolved, or by its name, decides.
+  const last = { file: new Map<string, { at: number; enabled: boolean }>(), name: new Map<string, { at: number; enabled: boolean }>() }
+  for (const [at, { path, name, enabled }] of (await codexSkillConfig(home)).entries()) {
+    if (path !== undefined) {
+      const file = await realpath(path).catch(() => undefined)
+      if (file !== undefined) {
+        last.file.set(file, { at, enabled })
+      }
+    } else {
+      last.name.set(name!, { at, enabled })
+    }
+  }
+
+  return found.filter(({ name, file }) => {
+    const [byFile, byName] = [last.file.get(file), last.name.get(name)]
+    const decides = (byFile?.at ?? -1) > (byName?.at ?? -1) ? byFile : byName
+
+    return decides?.enabled !== false
+  })
 }
 
 // What the host finds under its name, as the Skill Source's file at `file`

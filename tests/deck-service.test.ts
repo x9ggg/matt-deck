@@ -2,7 +2,7 @@
 // calls it: a real child process speaking MCP over stdio.
 import { execFile, spawn } from 'node:child_process'
 import { mkdtempSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -3628,6 +3628,224 @@ test('started for Codex, deck_skills says a skill is several where Codex finds m
     ['implement', 'several'],
     ['tdd', 'different'],
   ])
+})
+
+// The user's Codex config, as written.
+const codexConfig = async (user: string, text: string | Uint8Array) => {
+  await mkdir(join(user, '.codex'), { recursive: true })
+  await writeFile(join(user, '.codex', 'config.toml'), text)
+}
+
+// A Skill Source in ~/my-skills whose every skill Codex finds linked from
+// ~/.agents/skills: ask-matt alone, implement beside another implement in
+// ~/.codex/skills, tdd and wayfinder alone; and the Deck for Codex to ask.
+const codexLinkedSkills = async (t: any) => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/my-skills' })
+  const source = join(user, 'my-skills')
+  const userSkills = join(user, '.agents', 'skills')
+  await mkdir(userSkills, { recursive: true })
+  for (const name of ['ask-matt', 'implement', 'tdd', 'wayfinder']) {
+    await skillFile(source, name, `${name} 的说明。`)
+    await symlink(join(source, name), join(userSkills, name))
+  }
+  await skillFile(join(user, '.codex', 'skills'), 'implement', 'Another implement.')
+  const deck = () => {
+    const codex = startDeck(dir, { HOME: user }, 'codex')
+    t.after(codex.stop)
+    return codex
+  }
+
+  return { dir, user, source, deck }
+}
+
+test('started for Codex, deck_skills finds no copy of a skill Codex\'s config disables, and of two of a name, the one it leaves', async t => {
+  const { dir, user, source, deck } = await codexLinkedSkills(t)
+  // As Codex writes it: by the file, its links resolved, and by the name;
+  // a path holding a quote Codex writes as a literal string. And as written
+  // by hand, by the file as Codex finds it, through the link.
+  await codexConfig(
+    user,
+    [
+      '[[skills.config]]',
+      `path = "${join(source, 'ask-matt', 'SKILL.md')}"`,
+      'enabled = false',
+      '',
+      '[[skills.config]]',
+      `path = '${join(user, '.codex', 'skills', 'implement', 'SKILL.md')}'`,
+      'enabled = false',
+      '',
+      '[[skills.config]]',
+      'name = "tdd"',
+      'enabled = false',
+      '',
+      '[[skills.config]]',
+      `path = "${join(user, '.agents', 'skills', 'wayfinder', 'SKILL.md')}"`,
+      'enabled = false',
+      '',
+    ].join('\n'),
+  )
+  const disablesSource = await codexLinkedSkills(t)
+  await codexConfig(
+    disablesSource.user,
+    `[[skills.config]]\npath = '''${join(disablesSource.source, 'implement', 'SKILL.md')}'''\nenabled = false\n`,
+  )
+
+  assert.deepEqual(copies(await deck().callTool('deck_skills')), [
+    ['ask-matt', 'missing'],
+    ['implement', 'same'],
+    ['tdd', 'missing'],
+    ['wayfinder', 'missing'],
+  ])
+  assert.deepEqual(copies(await disablesSource.deck().callTool('deck_skills')), [
+    ['ask-matt', 'same'],
+    ['implement', 'different'],
+    ['tdd', 'same'],
+    ['wayfinder', 'same'],
+  ])
+  // Claude Code reads no Codex config.
+  const claudeCode = startDeck(dir, { HOME: user })
+  t.after(claudeCode.stop)
+  assert.deepEqual(
+    (await claudeCode.callTool('deck_skills')).structuredContent.skills.map(({ name, call }: any) => [name, call]),
+    [
+      ['ask-matt', '/ask-matt'],
+      ['implement', '/implement'],
+      ['tdd', '/tdd'],
+      ['wayfinder', '/wayfinder'],
+    ],
+  )
+})
+
+test('started for Codex, deck_setup_survey says Codex calls no ask-matt or no implement its config disables, offered or existing', async t => {
+  const askMatt = await codexLinkedSkills(t)
+  await rm(join(askMatt.user, '.codex', 'skills'), { recursive: true })
+  await codexConfig(askMatt.user, `[[skills.config]]\nname = "ask-matt"\nenabled = false\n`)
+  const implement = await codexLinkedSkills(t)
+  await rm(join(implement.user, '.codex', 'skills'), { recursive: true })
+  await codexConfig(implement.user, `[[skills.config]]\npath = "${join(implement.source, 'implement', 'SKILL.md')}"\nenabled = false\n`)
+  const neither = await codexLinkedSkills(t)
+  await rm(join(neither.user, '.codex', 'skills'), { recursive: true })
+
+  const [a, b, c] = await Promise.all([askMatt, implement, neither].map(({ deck }) => deck().callTool('deck_setup_survey')))
+
+  const marks = (result: any) => [
+    result.structuredContent.existing.hostCallsAskMatt,
+    result.structuredContent.existing.hostCallsImplement,
+    result.structuredContent.skillSources.map((each: any) => [each.path, each.hostCallsAskMatt, each.hostCallsImplement]),
+  ]
+  assert.deepEqual(marks(a), [false, true, [['~/.agents/skills', false, true]]])
+  assert.deepEqual(marks(b), [true, false, [['~/.agents/skills', true, false]]])
+  assert.deepEqual(marks(c), [true, true, [['~/.agents/skills', true, true]]])
+})
+
+test('started for Codex, deck_skills reads a long Codex config in time growing with its length, still finding what it disables', async t => {
+  const { user, source, deck } = await codexLinkedSkills(t)
+  const codex = deck()
+  const block = (n: number) =>
+    `[tables.t${n}]\nkey = "a \\" [b] { c } # d"\nnotes = """\n[[skills.config]]\nname = "tdd"\nenabled = false\n"""\n` +
+    `[[skills.config]]\nname = "nothing-${n}"\nenabled = false\n# ${'[ '.repeat(20)}\n\n` +
+    `[[skills.config]]\npath = "${join(source, `nothing-${n}`, 'SKILL.md')}"\nenabled = true\n\n`
+  const timed = async (blocks: number) => {
+    const text = Array.from({ length: blocks }, (_, n) => block(n)).join('')
+    await codexConfig(user, `[[skills.config]]\nname = "wayfinder"\nenabled = false\n\n${text}`)
+    const start = await codex.cpuMs()
+    const result = await codex.callTool('deck_skills')
+    return { ms: (await codex.cpuMs()) - start, result }
+  }
+  // The first read warms the Deck service up.
+  await timed(1000)
+  const short = await timed(4000)
+  const long = await timed(16000)
+
+  assert.deepEqual(copies(long.result), [
+    ['ask-matt', 'same'],
+    ['implement', 'several'],
+    ['tdd', 'same'],
+    ['wayfinder', 'missing'],
+  ])
+  // Four times as long: linear time takes about four times as long, and
+  // quadratic sixteen.
+  assert.ok(long.ms < short.ms * 8 + 100, `${short.ms} ms, then ${long.ms} ms`)
+})
+
+test('started for Codex, deck_skills finds a skill as before where Codex\'s config turns it on, names no enabled or names another file, or is written in a way Deck does not read, or is not there, a directory or not UTF-8', async t => {
+  const entry = (path: string, enabled = 'enabled = false') => `[[skills.config]]\npath = "${path}"\n${enabled}\n`
+  const off = (u: string) => entry(join(u, 'my-skills', 'ask-matt', 'SKILL.md'))
+  const configs: ((u: string) => string | Uint8Array | null)[] = [
+    // Turned on, no enabled, another file.
+    u => entry(join(u, 'my-skills', 'ask-matt', 'SKILL.md'), 'enabled = true'),
+    u => `${off(u)}\n${entry(join(u, 'my-skills', 'ask-matt', 'SKILL.md'), 'enabled = true')}`,
+    u => `[[skills.config]]\nname = "ask-matt"\nenabled = false\n\n${entry(join(u, 'my-skills', 'ask-matt', 'SKILL.md'), 'enabled = true')}`,
+    u => entry(join(u, 'my-skills', 'ask-matt', 'SKILL.md'), ''),
+    u => entry(join(u, 'my-skills', 'tdd', 'SKILL.md')).replace('tdd', 'nothing'),
+    u => entry(join(u, 'my-skills', 'ask-matt')),
+    // Written another way: inline table, dotted keys, header quoted or
+    // spaced or commented, the text in a multi-line string, a path relative
+    // or with ~, keys spaced otherwise, a comment after a value, both keys.
+    u => `skills = { config = [{ path = "${join(u, 'my-skills', 'ask-matt', 'SKILL.md')}", enabled = false }] }\n`,
+    u => `skills.config = [{ path = "${join(u, 'my-skills', 'ask-matt', 'SKILL.md')}", enabled = false }]\n`,
+    u => `[skills]\nconfig = [{ path = "${join(u, 'my-skills', 'ask-matt', 'SKILL.md')}", enabled = false }]\n`,
+    u => off(u).replace('[[skills.config]]', '[[ skills.config ]]'),
+    u => off(u).replace('[[skills.config]]', '[["skills".config]]'),
+    u => off(u).replace('[[skills.config]]', '[[skills."config"]]'),
+    u => off(u).replace('[[skills.config]]', ' [[skills.config]]'),
+    u => off(u).replace('[[skills.config]]', '[[skills.config]] # off'),
+    u => `notes = """\n${off(u)}"""\n`,
+    u => `notes = '''\n${off(u)}'''\n`,
+    () => entry('my-skills/ask-matt/SKILL.md'),
+    () => entry('~/my-skills/ask-matt/SKILL.md'),
+    u => off(u).replace('enabled = false', 'enabled=false'),
+    u => off(u).replace('path = ', 'path  = '),
+    u => off(u).replace('enabled = false', 'enabled = false # off'),
+    u => off(u).replace('enabled = false', '"enabled" = false'),
+    u => off(u).replace('enabled = false', 'name = "ask-matt"\nenabled = false'),
+    u => off(u).replace('path = "', 'path = "\\/'),
+    // A Deck cannot read, read as a whole: an entry it reads, and after it
+    // one it does not, which may turn it back on.
+    u => `${off(u)}\n${entry(join(u, 'my-skills', 'ask-matt', 'SKILL.md'), 'enabled = true').replace('[[skills.config]]', '[[ skills.config ]]')}`,
+    // A path with . or .. in it, which Codex takes out before it resolves
+    // links: through a link, the two land apart.
+    u => entry(`${join(u, 'L')}/../ask-matt/SKILL.md`),
+    u => entry(`${join(u, 'my-skills')}/./ask-matt/SKILL.md`),
+    // The skills table written with an escape in its key, after an entry
+    // Deck reads: it may turn the skill back on.
+    u => `${off(u)}\n${entry(join(u, 'my-skills', 'ask-matt', 'SKILL.md'), 'enabled = true').replace('[[skills.config]]', '[["\\u0073kills".config]]')}`,
+    u => `"\\u0073kills".config = [{ path = "${join(u, 'my-skills', 'ask-matt', 'SKILL.md')}", enabled = true }]\n${off(u)}`,
+    u => `${off(u)}\n[["skills" . config]]\npath = "${join(u, 'my-skills', 'ask-matt', 'SKILL.md')}"\nenabled = true\n`,
+    // Not there, not UTF-8.
+    () => null,
+    u => Buffer.concat([Buffer.from(off(u)), Buffer.from([0xff, 0x0a])]),
+  ]
+  const setups = []
+  for (const config of configs) {
+    const linked = await codexLinkedSkills(t)
+    await mkdir(join(linked.source, 'sub'))
+    await symlink(join(linked.source, 'sub'), join(linked.user, 'L'))
+    const text = config(linked.user)
+    if (text !== null) {
+      await codexConfig(linked.user, text)
+    }
+    setups.push(linked)
+  }
+  const directory = await codexLinkedSkills(t)
+  await mkdir(join(directory.user, '.codex', 'config.toml'), { recursive: true })
+  setups.push(directory)
+
+  const results = await Promise.all(setups.map(({ deck }) => deck().callTool('deck_skills')))
+
+  for (const [index, result] of results.entries()) {
+    assert.equal(result.isError, false, `config ${index}`)
+    assert.deepEqual(
+      copies(result),
+      [
+        ['ask-matt', 'same'],
+        ['implement', 'several'],
+        ['tdd', 'same'],
+        ['wayfinder', 'same'],
+      ],
+      `config ${index}`,
+    )
+  }
 })
 
 test('started for Codex, deck_skills finds a skill by the name its file gives, as Codex does, whatever its folder is called', async t => {
