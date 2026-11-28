@@ -740,6 +740,28 @@ test('started for Codex, deck_setup_survey keeps apart copies sharing their ask-
   ])
 })
 
+test('started for Codex, deck_setup_survey takes a file whose name Codex reads past a line break for no second ask-matt or implement where the broken lines hold no description, and for one where they hold one', async t => {
+  for (const separator of ['\r', '\u0085', ' ', ' ']) {
+    const user = await home()
+    const source = join(user, '.agents', 'skills')
+    await skill(source, 'ask-matt')
+    await skill(source, 'implement')
+    const codexSkills = join(user, '.codex', 'skills')
+    await rawSkill(codexSkills, 'other-ask', `---\nx: 1${separator}name: ask-matt\n---\n`)
+    await rawSkill(codexSkills, 'other-implement', `---\nx: 1${separator}name: implement${separator}description: Works\n---\n`)
+    const codex = startDeck(await workspace(), { HOME: user }, 'codex')
+    t.after(codex.stop)
+
+    const result = await codex.callTool('deck_setup_survey')
+
+    assert.deepEqual(
+      result.structuredContent.skillSources,
+      [{ type: 'directory', path: '~/.agents/skills', hostCallsAskMatt: true, hostCallsImplement: false }],
+      JSON.stringify(separator),
+    )
+  }
+})
+
 test('started for Codex, in one home a Skill Source holding two implements and two ask-matts is called by Codex, by deck_setup_survey and by deck_skills alike, where Codex links only the second of each, and not where it links both', async t => {
   const user = await home()
   const dir = await workspace(JSON.stringify({ taskSource: { type: 'github-issues' }, skillSource: { type: 'directory', path: '~/my-skills' } }))

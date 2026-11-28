@@ -252,7 +252,7 @@ Deck 在 Codex 桌面应用上的有些行为，两个测试接缝（Deck 服务
 - 应看到：**要核对**：卡片按宽度排，每张不窄于 152px，标签页约 638px 宽时一行三张（`docs/codex-tab-layout.md`；宽度不同时写下标签页的宽和一行几张）；同一行的卡片等高（#71）；关系那一行太长时折成几行、写全，不截，这张卡片和同一行的卡片跟着一起变高（#105，在无头浏览器里量过）。
 - 做：在“技能”里往下滚，点一个技能的“原文”，再点“返回”。
 - 应看到：**要核对**：原文从顶上开始；返回后回到离开时的位置（#72，在无头浏览器里看到过）。
-- 做：在 Configured Project 里建两个技能文件夹：`.agents/skills/collide/SKILL.md` 是 `---`、`name: collide`、`description: Works`、`---`，下面一行正文 `这是 collide`；`.agents/skills/other/SKILL.md` 的 frontmatter 只有一行 `x: 1<回车>name: collide`，没有 description（用 `printf -- '---\nx: 1\rname: collide\n---\n' > .agents/skills/other/SKILL.md` 写）。新建一个会话，发 `$collide 说出你读到的技能正文的第一行`，看完删掉这两个文件夹。
+- 做：在 Configured Project 里建两个技能文件夹：`.agents/skills/collide/SKILL.md` 是 `---`、`name: collide`、`description: Works`、`---`，下面一行正文 `这是 collide`；`.agents/skills/other/SKILL.md` 的 frontmatter 只有一行 `x: 1<回车>name: collide`，没有 description（用 `printf -- '---\nx: 1\rname: collide\n---\n' > .agents/skills/other/SKILL.md` 写）。建完之后退出并重新打开桌面应用，再新建一个会话：Codex 按目录缓存技能列表，项目里原来没有 `.agents/skills` 时，不重启的话新建的会话里也可能一个都不列，`$collide` 就调不到，这一步就看不出要核对的事（`codex-cli 0.172.0` 的 app-server 上量到的，桌面应用里没有核对）。在新会话里发 `$collide 说出你读到的技能正文的第一行`，看完删掉这两个文件夹。
 - 应看到：**要核对**：`$collide` 注入的是 `collide` 那一份，`other` 那一份 Codex 不加载，不算同名的第二份（#147；`codex-cli 0.172.0` 的 `skills/list` 只登记 `collide`、给 `other` 报 `missing field description`，桌面应用自带的 Codex 是否一样没有核对）。注入的不是它、或者说调不到的，照实写下。
 
 ## 10. 卸载，再装
