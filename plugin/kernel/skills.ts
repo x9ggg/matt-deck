@@ -145,19 +145,25 @@ const simpleField = (raw: string) => {
 
 // True only when the entire frontmatter uses simple YAML lines Deck can
 // interpret reliably (blank lines, comments, unindented `key: value` fields,
-// and indented continuations owned by a preceding field) and `description` is
-// absent or evaluates to Rust whitespace alone. Complex YAML (explicit keys,
-// flow mappings, leading indentation, escapes, duplicate `description` keys)
-// returns false so Codex's own skill loader is not undercounted.
-const hasConfirmedBlankDescription = (frontmatter: string[]) => {
+// and indented continuations owned by a preceding field) and Codex refuses
+// it: `description` is absent, evaluates to Rust whitespace alone or is an
+// unquoted null (`~`, `null`, `Null`, `NULL`); `name` is written twice; or a
+// blank line opens with a tab, which YAML takes for indentation. Complex YAML
+// (explicit keys, flow mappings, leading indentation, escapes, duplicate
+// `description` keys) returns false so Codex's own skill loader is not
+// undercounted.
+const isConfirmedUnloaded = (frontmatter: string[]) => {
   let lastKey: string | undefined
   let inBlock = false
   let allowIndent = false
   let seenDescription = false
+  let seenName = false
+  let refused = false
   let descriptionState: 'absent' | 'blank' | 'nonblank' = 'absent'
 
   for (const line of frontmatter) {
     if (!/[^ \t]/.test(line)) {
+      refused ||= line[0] === '\t'
       continue
     }
     // YAML breaks a line at a carriage return, U+0085 and the Unicode line
@@ -227,14 +233,20 @@ const hasConfirmedBlankDescription = (frontmatter: string[]) => {
         return false
       }
       seenDescription = true
-      descriptionState = parsed.inBlock || isRustBlank(parsed.value) ? 'blank' : 'nonblank'
+      const raw = trimAsciiSpace(after)
+      descriptionState =
+        parsed.inBlock || isRustBlank(parsed.value) || raw === '~' || raw === 'null' || raw === 'Null' || raw === 'NULL' ? 'blank' : 'nonblank'
+    }
+    if (key === 'name') {
+      refused ||= seenName
+      seenName = true
     }
     lastKey = key
     inBlock = parsed.inBlock
     allowIndent = parsed.allowIndent
   }
 
-  return descriptionState !== 'nonblank'
+  return refused || descriptionState !== 'nonblank'
 }
 
 // The name Codex loads a skill file in `folder` by, or undefined when Codex
@@ -314,7 +326,17 @@ const codexName = (text: string, folder: string) => {
     }
   }
   const name = fieldsOf(readable ? pieces : frontmatter).name || folder
-  if ((readable ? noDescription : hasConfirmedBlankDescription(frontmatter)) || [...name].length > 64) {
+  // YAML refuses these characters anywhere, and Codex's second try at a
+  // frontmatter it cannot parse drops none of them but a vertical tab or
+  // form feed in the spaces ending a line.
+  const refusedCharacter = frontmatter.some(line => {
+    if (/[\u0000-\u0008\u000E-\u001F\u007F-\u0084\u0086-\u009F\uFFFE\uFFFF]/.test(line)) {
+      return true
+    }
+    const at = line.search(/[\u000B\u000C]/)
+    return at >= 0 && /\P{White_Space}/u.test(line.slice(at + 1))
+  })
+  if (refusedCharacter || (readable ? noDescription : isConfirmedUnloaded(frontmatter)) || [...name].length > 64) {
     return undefined
   }
 

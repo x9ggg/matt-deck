@@ -4504,6 +4504,44 @@ test('started for Codex, deck_skills judges a file\'s description past a line br
   }
 })
 
+test('started for Codex, deck_skills takes for a file Codex does not load one whose description is null, whose name is written twice, or that holds a character YAML refuses or a line of a tab and spaces', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  const writings = {
+    'd-tilde': 'name: d-tilde\ndescription: ~',
+    'd-null': 'name: d-null\ndescription: null',
+    'd-null-title': 'name: d-null-title\ndescription: Null',
+    'd-null-upper': 'name: d-null-upper\ndescription: NULL\t',
+    'n-twice': 'name: n-twice\nname: n-twice\ndescription: Works',
+    'n-twice-apart': 'name: n-twice-apart\ndescription: Works\nname:',
+    'c-form-feed': 'name: c-form-feed\nx: a\u000cb\ndescription: Works',
+    'c-in-key': 'name: c-in-key\nx\u0001y: a\ndescription: Works',
+    'c-in-comment': 'name: c-in-comment\n# a\u007f\ndescription: Works',
+    'c-in-quotes': 'name: c-in-quotes\nx: "a\u009f"\ndescription: Works',
+    't-alone': 'name: t-alone\n\t\ndescription: Works',
+    't-and-spaces': 'name: t-and-spaces\nx: |\n  a\n\t  \ndescription: Works',
+    // These Codex loads.
+    'q-tilde': 'name: q-tilde\ndescription: "~"',
+    'q-null': "name: q-null\ndescription: 'null'",
+    nullable: 'name: nullable\ndescription: nullable',
+    // Codex quotes a value holding a colon and a space and drops the spaces
+    // ending it, a vertical tab among them; a blank line opening with a space
+    // between two fields is no indentation.
+    'c-dropped': 'name: c-dropped\nx: a: b\u000b\ndescription: Works',
+    't-after-space': 'name: t-after-space\n \t\ndescription: Works',
+  }
+  for (const [folder, frontmatter] of Object.entries(writings)) {
+    await rawSkill(source, folder, `---\n${frontmatter}\n---\n`)
+  }
+  const deck = startDeck(dir, { HOME: user }, 'codex')
+  t.after(deck.stop)
+
+  assert.deepEqual(
+    Object.fromEntries(copies(await deck.callTool('deck_skills'))),
+    Object.fromEntries(Object.keys(writings).map(folder => [folder, ['q-tilde', 'q-null', 'nullable', 'c-dropped', 't-after-space'].includes(folder) ? 'same' : 'missing'])),
+  )
+})
+
 test('started for Codex, deck_skills counts a description broken inside any other way as having one, as it cannot tell whether Codex loads it', async t => {
   const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
   const source = join(user, '.agents', 'skills')
