@@ -9760,3 +9760,37 @@ test('of two skills of one name both Codex calls, one row\'s "预填" pressed tu
   await page.click([...document.querySelectorAll('.dk-bar button')].find(each => text(each) === '返回')!)
   assert.deepEqual([first, second].map(each => [text(prefillOf(each.call)), prefillOf(each.call)!.disabled]), [['预填', false], ['预填', false]])
 })
+
+test('a skill\'s "预填" that could prefill as it was pressed says "已填入", off, for its 5 seconds though a read meanwhile finds Codex no longer calls it', async t => {
+  let listed: object[] = SKILLS
+  const page = await openSkills((name, args) => deckWithGrills(listed)(name, args))
+  t.after(page.close)
+  const { document } = page
+  const button = () => skillRowOf(document, IMPLEMENT).querySelector('button')!
+
+  await pressed(page, button)
+  listed = SKILLS.map(skill => (skill.name === 'implement' ? { ...skill, copy: 'different' } : skill))
+  await page.click(document.querySelector('.dk-head > button'))
+  assert.deepEqual([text(button()), button().disabled], ['已填入', true])
+  assert.equal(text(skillRowOf(document, IMPLEMENT).querySelector('.dk-why')), 'Codex 里的不是同一份，不能预填。')
+
+  await page.advance(5_000)
+  assert.deepEqual([text(button()), button().disabled], ['预填', true])
+})
+
+test('a skill\'s text\'s "预填" that could prefill as it was pressed says "已填入", off, for its 5 seconds though a read meanwhile finds the skill gone', async t => {
+  let listed: object[] = SKILLS
+  const page = await openSkills((name, args) => deckWithGrills(listed)(name, args))
+  t.after(page.close)
+  const { document } = page
+  const button = () => [...document.querySelectorAll<HTMLButtonElement>('.dk-bar button')].find(each => ['预填', '已填入'].includes(text(each)!))!
+  await page.click(skillRowOf(document, IMPLEMENT))
+
+  await pressed(page, button)
+  listed = SKILLS.filter(skill => skill.name !== 'implement')
+  await page.click(document.querySelector('.dk-head > button'))
+  assert.deepEqual([text(button()), button().disabled], ['已填入', true])
+
+  await page.advance(5_000)
+  assert.deepEqual([text(button()), button().disabled], ['预填', true])
+})

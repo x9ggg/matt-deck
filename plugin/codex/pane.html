@@ -1645,7 +1645,7 @@ button.dk-row{color:inherit}
   const drawPrefill = button => {
     const under = prefilling.get(button.dataset.prefill)
     button.disabled = button.prefillOff() || under !== undefined
-    button.textContent = under?.filled && !(button.unfilledWhileOff && button.prefillOff()) ? '已填入' : button.dataset.label
+    button.textContent = under?.filled && !button.unfilledUnder?.(under) ? '已填入' : button.dataset.label
   }
   const showPrefills = () => {
     for (const button of document.querySelectorAll('[data-prefill]')) drawPrefill(button)
@@ -1659,7 +1659,9 @@ button.dk-row{color:inherit}
   // counts while nothing filled in the same since.
   const prefill = async (key, label, text) => {
     closeResult()
-    const asked = { filled: false }
+    // The skills as read when it began, by which a skill's "预填" that could
+    // not prefill then does not say "已填入".
+    const asked = { filled: false, skills: skillsListed }
     prefilled.set(key, asked)
     prefilling.set(key, asked)
     showPrefills()
@@ -2215,9 +2217,10 @@ button.dk-row{color:inherit}
     const listed = () => skillsListed.find(each => each.path === skill.path)
     const button = smallButton('预填', 'dk-btn--go')
     // Its 5 seconds go by the skill's name, as what it fills in does; the
-    // row of a file Codex does not call, off besides, does not say "已填入"
-    // for another file of the name. Only the skills' prefills are so.
-    button.unfilledWhileOff = true
+    // row of a file Codex did not call as the prefill began does not say
+    // "已填入" for another file of the name. One that could, read otherwise
+    // since, says it as every button does.
+    button.unfilledUnder = asked => asked.skills.find(each => each.path === skill.path)?.copy !== 'same'
     return prefiller(button, `skill:${skill.name}`, () => (listed() ?? skill).call, () => listed()?.copy !== 'same')
   }
 
