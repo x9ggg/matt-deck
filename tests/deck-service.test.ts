@@ -374,11 +374,22 @@ test('deck_setup_survey takes an installed_plugins.json that is not JSON for no 
 
 test('deck_setup_survey takes an installed_plugins.json whose plugins are not an object for no plugins installed, and passes over a plugin\'s records that are not a list or lack installPath, finding the others', async t => {
   const dir = await workspace()
-  const files = ['{"plugins": []}', '{"plugins": "mattpocock-skills"}', '{"plugins": null}', 'null', '[]', '3']
+  // Each home also holds a Matt skills plugin, which only the list of
+  // install records names, as a list would be read by its indexes.
+  const mattOf = (user: string) => join(user, '.claude', 'plugins', 'cache', 'official', 'mattpocock-skills', '1.3.1')
+  const files = [
+    (user: string) => JSON.stringify({ plugins: [[{ scope: 'user', installPath: mattOf(user) }]] }),
+    () => '{"plugins": []}',
+    () => '{"plugins": "mattpocock-skills"}',
+    () => '{"plugins": null}',
+    () => 'null',
+    () => '[]',
+    () => '3',
+  ]
   const users = await Promise.all(files.map(() => home()))
   for (const [index, text] of files.entries()) {
-    await mkdir(join(users[index]!, '.claude', 'plugins'), { recursive: true })
-    await writeFile(join(users[index]!, '.claude', 'plugins', 'installed_plugins.json'), text)
+    await skill(join(mattOf(users[index]!), 'skills', 'engineering'), 'ask-matt')
+    await writeFile(join(users[index]!, '.claude', 'plugins', 'installed_plugins.json'), text(users[index]!))
     await skill(join(users[index]!, '.agents', 'skills'), 'ask-matt')
   }
   const mixed = await home()
@@ -411,6 +422,27 @@ test('deck_setup_survey takes an installed_plugins.json whose plugins are not an
   assert.deepEqual(results.at(-2)!.structuredContent.skillSources, [{ type: 'plugin', name: 'mattpocock-skills' }])
   assert.deepEqual(results.at(-1)!.structuredContent.skillSources, [
     { type: 'plugin', name: 'mattpocock-skills', hostCallsAskMatt: false, hostCallsImplement: false },
+  ])
+})
+
+test('deck_setup_survey takes a ~/.claude/plugins that is a file for no plugins installed, on either host', async t => {
+  const dir = await workspace()
+  const user = await home()
+  await skill(join(user, '.agents', 'skills'), 'ask-matt')
+  await mkdir(join(user, '.claude'), { recursive: true })
+  await writeFile(join(user, '.claude', 'plugins'), 'not a directory')
+  const claudeCode = startDeck(dir, { HOME: user })
+  const codex = startDeck(dir, { HOME: user }, 'codex')
+  t.after(claudeCode.stop)
+  t.after(codex.stop)
+
+  const [forClaudeCode, forCodex] = await Promise.all([claudeCode, codex].map(deck => deck.callTool('deck_setup_survey')))
+
+  assert.equal(forClaudeCode.isError, false)
+  assert.equal(forCodex.isError, false)
+  assert.deepEqual(forClaudeCode.structuredContent.skillSources, [{ type: 'directory', path: '~/.agents/skills' }])
+  assert.deepEqual(forCodex.structuredContent.skillSources, [
+    { type: 'directory', path: '~/.agents/skills', hostCallsAskMatt: true, hostCallsImplement: false },
   ])
 })
 
