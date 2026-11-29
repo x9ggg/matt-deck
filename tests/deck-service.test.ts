@@ -3704,6 +3704,117 @@ test('deck_skill and deck_execute find implement by its quoted name trimmed, in 
   }
 })
 
+// Names Codex reads in four more writings (#156), by folder, with the name
+// Codex knows each by.
+const CODEX_FOUR_WRITINGS = {
+  'w-double-comment': ['name: "c1" # c', 'c1'],
+  'w-single-comment': ["name: 'c3' # c", 'c3'],
+  'w-double-hash': ['name: "c2"# c', 'c2'],
+  'w-single-hash': ["name: 'x3'# c", 'x3'],
+  'w-tab-comment': ['name: "c4"\t# c', 'c4'],
+  'w-padded-comment': ['name: " p2 " # c', 'p2'],
+  'w-blank-comment': ['name: "\\t" # c', 'w-blank-comment'],
+  'w-escape-comment': ["name: 'p''s' # c", "p's"],
+  'w-head-comment': ['name: | # c\n  h1', 'h1'],
+  'w-head-strip-comment': ['name: |- # c\n  x1', 'x1'],
+  'w-head-indent': ['name: |2\n  h2', 'h2'],
+  'w-head-fold-indent-strip': ['name: >2-\n  h3', 'h3'],
+  'w-head-indent-one': ['name: |1\n x2', 'x2'],
+  'w-head-strip-indent': ['name: |-2\n    h4', 'h4'],
+  'w-head-hash': ['name: |#c\n  h5', 'h5'],
+  'w-escape-hex': ['name: "e1\\x41"', 'e1A'],
+  'w-escape-unicode': ['name: "e3\\u0041"', 'e3A'],
+  'w-escape-long': ['name: "e4\\U0000002D"', 'e4-'],
+  'w-escape-newline': ['name: "x6\\n"', 'x6'],
+  'w-escape-space': ['name: "x7\\ "', 'x7'],
+  'w-escape-tab-inside': ['name: "e2\\tz"', 'e2 z'],
+  'w-escape-comment-hex': ['name: " kp\\x41 " # c', 'kpA'],
+  'w-shallow-comment': ['name: |\n    s1\n  # c', 's1'],
+  'w-shallow-comment-field': ['name: |\n    s2\n  # c\nother: 1', 's2'],
+  'w-shallow-comment-comments': ['name: |-\n    s3\n  # c\n  # d', 's3'],
+  'w-shallow-head-indent': ['name: |4\n    s4\n  # c', 's4'],
+  'w-head-indent-deep-blank': ['name: |2\n     \n  zid', 'zid'],
+  'w-comment-break-blank': ['name: "c5" # c\n  \u0085', 'c5'],
+  'w-block-break-blank': ['name: | # c\n  h6\n  \u2028\n  more', 'h6 more'],
+}
+
+test('deck_skills reads a name as Codex does where it is quoted and followed by a comment, a block whose head has a comment or an indentation digit, a double quote holding YAML\'s other escapes, or a block ended by a comment line indented less than it, on either host', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  for (const [folder, [name]] of Object.entries(CODEX_FOUR_WRITINGS)) {
+    await rawSkill(source, folder, `---\n${name}\ndescription: Works\n---\n`)
+  }
+  const codex = startDeck(dir, { HOME: user }, 'codex')
+  const claudeCode = startDeck(dir, { HOME: user })
+  t.after(codex.stop)
+  t.after(claudeCode.stop)
+
+  const fromCodex = Object.fromEntries((await codex.callTool('deck_skills')).structuredContent.skills.map(({ path, name, copy }: any) => [path.split('/').at(-2), [name, copy]]))
+  const fromClaudeCode = Object.fromEntries((await claudeCode.callTool('deck_skills')).structuredContent.skills.map(({ path, name }: any) => [path.split('/').at(-2), name]))
+
+  assert.deepEqual(fromCodex, Object.fromEntries(Object.entries(CODEX_FOUR_WRITINGS).map(([folder, [, name]]) => [folder, [name, /^[A-Za-z0-9_:-]+$/.test(name!) ? 'same' : 'missing']])))
+  assert.deepEqual(fromClaudeCode, Object.fromEntries(Object.entries(CODEX_FOUR_WRITINGS).map(([folder, [, name]]) => [folder, name])))
+})
+
+test('started for Codex, deck_skills reads a name as before where, in those four writings, YAML would not read it: an indented line of text after the value ends, a block\'s line indented less than its digit, a deeper blank line over it, or an escape YAML does not know', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  // Codex refuses each, or knows it by no name Deck reads; read as before,
+  // Deck finds no copy of it.
+  const asBefore = {
+    'b-comment-then-text': ['name: "b1" # c\n  more', '"b1" # c'],
+    'b-comment-then-comment-text': ['name: "b2" # c\n# d\n  more', '"b2" # c'],
+    'b-head-comment-then-text': ['name: | # c\n  b3\n# d\n  more', '|'],
+    'b-head-indent-under': ['name: |2\n  b4\n more', '|2'],
+    'b-head-indent-first-under': ['name: |2\n b5', '|2'],
+    'b-head-deep-blank': ['name: | # c\n      \n  b6', '|'],
+    'b-shallow-then-text': ['name: |\n    b7\n  # c\n    more', 'b7 # c more'],
+    'b-shallow-then-shallow-text': ['name: |\n    b8\n  # c\n  more', 'b8 # c more'],
+    'b-shallow-tab': ['name: |\n    b9\n\t# c', 'b9 # c'],
+    'b-escape-unknown': ['name: "b10\\z"', 'b10\\z'],
+    'b-escape-bad-hex': ['name: "b11\\xZZ"', 'b11\\xZZ'],
+    'b-escape-surrogate': ['name: "b12\\ud83d"', 'b12\\ud83d'],
+    'b-quote-then-text': ['name: "b13" x', '"b13" x'],
+    'b-head-nine': ['name: |9\n  b14', '|9'],
+    'b-head-two-chomps': ['name: |--\n  b15', '|--'],
+    'b-head-text': ['name: | x\n  b16', '| x'],
+  }
+  for (const [folder, [name]] of Object.entries(asBefore)) {
+    await rawSkill(source, folder, `---\n${name}\ndescription: Works\n---\n`)
+  }
+  const deck = startDeck(dir, { HOME: user }, 'codex')
+  t.after(deck.stop)
+
+  const result = Object.fromEntries((await deck.callTool('deck_skills')).structuredContent.skills.map(({ path, name, copy }: any) => [path.split('/').at(-2), [name, copy]]))
+
+  assert.deepEqual(result, Object.fromEntries(Object.entries(asBefore).map(([folder, [, name]]) => [folder, [name, 'missing']])))
+})
+
+test('started for Codex, deck_skills reads a name as before in five writings Codex reads otherwise: no space after the colon, U+00A0 beside a quote, U+0085 before a comment, U+FEFF ending a block\'s line, and an unquoted value going on below', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  // As 1c51b77 read each.
+  const asBefore = {
+    'k-no-space-colon': ['name:k1:', 'k1:'],
+    'k-no-space': ['name:k2', 'k2'],
+    'k-no-space-quoted': ['name:"x4"', 'x4'],
+    'u-nbsp-before': ['name:  "u1"', 'u1'],
+    'u-nbsp-after': ['name: "u2" ', 'u2'],
+    'l-next-line-comment': ['name: \u0085l1 # c', 'l1'],
+    'l-byte-order-mark-block': ['name: |\n  l2﻿\n# c', 'l2'],
+    'm-goes-on': ['name: m5\n  more', 'm5'],
+  }
+  for (const [folder, [name]] of Object.entries(asBefore)) {
+    await rawSkill(source, folder, `---\n${name}\ndescription: Works\n---\n`)
+  }
+  const deck = startDeck(dir, { HOME: user }, 'codex')
+  t.after(deck.stop)
+
+  const result = Object.fromEntries((await deck.callTool('deck_skills')).structuredContent.skills.map(({ path, name, copy }: any) => [path.split('/').at(-2), [name, copy]]))
+
+  assert.deepEqual(result, Object.fromEntries(Object.entries(asBefore).map(([folder, [, name]]) => [folder, [name, 'same']])))
+})
+
 test('deck_skill, deck_execute, deck_ask and deck_setup_survey find implement and ask-matt by the names read as Codex reads them, on either host', async t => {
   const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
   const source = join(user, '.agents', 'skills')

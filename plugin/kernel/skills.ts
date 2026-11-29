@@ -56,9 +56,29 @@ const resolveDirectory = (path: string, workspace: string, home: string) =>
 // quoted, `''` in single quotes is `'`, and `\"` and `\\` in double quotes
 // are `"` and `\`; quoted, it is trimmed of Rust's whitespace at both ends and
 // joined at single spaces.
+// And in four more (#156): quoted and followed by a comment; under a block
+// head with a comment or an indentation digit; double quoted holding YAML's
+// other escapes; a block ended by a comment line indented less than it. In
+// these the name is read as before where YAML would not read it so: an
+// indented line of text once the value has ended, a block's line indented
+// less than its content, a blank line deeper than its first where no digit gives its indentation, a line break of
+// another kind, or an escape YAML does not know.
 const fieldsOf = (lines: string[]) => {
   const fields: Record<string, string> = {}
   let block: string | undefined
+  // The name read in those four writings, and where its value stands: in a
+  // block, its content indented by blockIndent spaces once known, or ended.
+  let asCodex: string | undefined
+  let asCodexState: 'block' | 'ended' | undefined
+  let blockIndent: number | undefined
+  let contentSeen = false
+  let deepestBlank = 0
+  // YAML's escapes in double quotes of a single character.
+  const escapes: Record<string, string> = { '0': '\0', a: '\x07', b: '\b', t: '\t', '\t': '\t', n: '\n', v: '\v', f: '\f', r: '\r', e: '\x1b', ' ': ' ', '"': '"', '/': '/', '\\': '\\', N: '\x85', _: '\xa0', L: '\u2028', P: '\u2029' }
+  const asBefore = () => {
+    asCodex = undefined
+    asCodexState = undefined
+  }
   for (const line of lines) {
     // A field is a key, a colon and a value trimmed of whitespace at both ends;
     // a value holding a carriage return or a Unicode line or paragraph
@@ -66,7 +86,41 @@ const fieldsOf = (lines: string[]) => {
     const colon = line.indexOf(':')
     const key = colon > 0 ? line.slice(0, colon) : ''
     const value = line.slice(colon + 1).trim()
-    if (colon > 0 && /^[\w-]+$/.test(key) && !/[\r\u2028\u2029]/.test(value)) {
+    const isField = colon > 0 && /^[\w-]+$/.test(key) && !/[\r\u2028\u2029]/.test(value)
+    if (isField) {
+      asCodexState = undefined
+    } else if (asCodexState !== undefined) {
+      const spaces = /^ */.exec(line)![0].length
+      const rest = line.slice(spaces)
+      // A line of spaces, tabs and YAML's line breaks alone is a blank one.
+      if (!/[^ \t\r\u0085\u2028\u2029]/.test(line)) {
+        deepestBlank = asCodexState === 'block' && !contentSeen ? Math.max(deepestBlank, spaces) : deepestBlank
+      } else if (/[\r\u0085\u2028\u2029]/.test(line)) {
+        asBefore()
+      } else if (asCodexState === 'ended') {
+        if (!/^[ \t]*#/.test(line)) {
+          asBefore()
+        }
+      } else if (spaces === 0 || rest[0] === '\t') {
+        if (line[0] === '#') {
+          asCodexState = 'ended'
+        } else {
+          asBefore()
+        }
+      } else if (spaces >= (blockIndent ?? spaces) && !(!contentSeen && blockIndent === undefined && deepestBlank > spaces)) {
+        contentSeen = true
+        blockIndent ??= spaces
+        const trimmed = line.trim()
+        if (trimmed !== '') {
+          asCodex = asCodex === '' ? trimmed : `${asCodex} ${trimmed}`
+        }
+      } else if (rest[0] === '#' && contentSeen) {
+        asCodexState = 'ended'
+      } else {
+        asBefore()
+      }
+    }
+    if (isField) {
       block = /^[>|][+-]?$/.test(value) ? key : undefined
       const quote = value[0]
       const quoted = value.length >= 2 && (quote === '"' || quote === "'") && value.at(-1) === quote
@@ -105,6 +159,54 @@ const fieldsOf = (lines: string[]) => {
           fields.name = ''
         }
       }
+      if (key === 'name') {
+        asBefore()
+        blockIndent = undefined
+        contentSeen = false
+        deepestBlank = 0
+      }
+      // A block's head: `>` or `|`, a digit of 1 to 9 and a `+` or `-`, in
+      // either order, either or both left out, then a comment or nothing.
+      const head = /^[>|](?:([1-9])[+-]?|[+-]([1-9])?)?(?:[ \t]*#.*)?$/.exec(value)
+      if (key === 'name' && (line[colon + 1] === ' ' || line[colon + 1] === '\t') && trimAsciiSpace(line.slice(colon + 1)) === value) {
+        if (head) {
+          asCodex = ''
+          asCodexState = 'block'
+          const digit = head[1] ?? head[2]
+          blockIndent = digit === undefined ? undefined : Number(digit)
+        } else if ((quote === '"' || quote === "'") && !/[\r\u0085\u2028\u2029]/.test(line)) {
+          // The quote closes at the first quote mark not escaped: `''` in
+          // single quotes, a backslash and the character after it in double.
+          let close = 1
+          while (close < value.length && !(value[close] === quote && !(quote === "'" && value[close + 1] === "'"))) {
+            close += (quote === "'" && value[close] === "'") || (quote === '"' && value[close] === '\\') ? 2 : 1
+          }
+          const inner = value.slice(1, close)
+          let read: string | undefined = quote === "'" ? inner.replaceAll("''", "'") : ''
+          // YAML's escapes in double quotes; one it does not know, a hex digit
+          // missing or a code point no character's leaves the name as before.
+          for (let at = 0; quote === '"' && read !== undefined && at < inner.length; at++) {
+            if (inner[at] !== '\\') {
+              read += inner[at]
+              continue
+            }
+            const escape = inner[++at]!
+            const digits = escape === 'x' ? 2 : escape === 'u' ? 4 : escape === 'U' ? 8 : 0
+            const hex = inner.slice(at + 1, at + 1 + digits)
+            const point = parseInt(hex, 16)
+            if (digits > 0 && new RegExp(`^[0-9a-fA-F]{${digits}}$`).test(hex) && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)) {
+              read += String.fromCodePoint(point)
+              at += digits
+            } else {
+              read = digits === 0 && escape in escapes ? read + escapes[escape] : undefined
+            }
+          }
+          if (close < value.length && /^(?:[ \t]*#.*)?$/.test(value.slice(close + 1)) && read !== undefined) {
+            asCodex = read.split(/\p{White_Space}+/u).filter(Boolean).join(' ')
+            asCodexState = 'ended'
+          }
+        }
+      }
     } else if (line[0] === '#') {
       block = undefined
     } else if (block !== undefined) {
@@ -113,6 +215,9 @@ const fieldsOf = (lines: string[]) => {
         fields[block] = fields[block] === '' ? trimmed : `${fields[block]} ${trimmed}`
       }
     }
+  }
+  if (asCodex !== undefined) {
+    fields.name = asCodex
   }
 
   return fields
