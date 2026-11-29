@@ -3799,6 +3799,12 @@ test('started for Codex, deck_skills reads a name as before where, in those four
     // Lines Deck cannot judge Codex's loading by.
     'b-unjudged-alias': ['name: "b34" # c\nx: *nope', '"b34" # c'],
     'b-unjudged-directive': ['name: | # c\n  b35\nx: %a', '|'],
+    'b-other-field-break': ['name: "b38" # c\nm: a\u2028b', '"b38" # c'],
+    'b-tab-after-break': ['name: | # c\n  b39\n#\n  \u2029\t', '|'],
+    // Codex calls these by the name it reads, but Deck cannot judge a line
+    // breaking at U+0085 so, and reads the name as before.
+    'c-block-line-ends-next-line': ['name: |2\n  c1\u0085', '|2'],
+    'c-quote-blank-next-line': ['name: "c2" # c\n  \u0085', '"c2" # c'],
   }
   for (const [folder, [name]] of Object.entries(asBefore)) {
     await rawSkill(source, folder, `---\n${name}\ndescription: Works\n---\n`)
@@ -3821,6 +3827,7 @@ test('started for Codex, deck_skills takes a file Codex does not load for one wh
     'u-head-comment-tab-line': 'name: | # c\n  u4\ndescription: Works\n\t',
     'u-comment-then-comment-text': 'name: "u5" # c\ndescription: Works\nz: t\n# c\n  more',
     'u-shallow-quoted-blank': 'name: |\n    u6\n  # c\ndescription: "  "',
+    'u-head-quote-name-twice': "name: | # c\n  it's\nname: u7\ndescription: Works",
   }
   for (const [folder, frontmatter] of Object.entries(writings)) {
     await rawSkill(source, folder, `---\n${frontmatter}\n---\n`)
@@ -3828,9 +3835,12 @@ test('started for Codex, deck_skills takes a file Codex does not load for one wh
   const deck = startDeck(dir, { HOME: user }, 'codex')
   t.after(deck.stop)
 
-  const result = Object.fromEntries((await deck.callTool('deck_skills')).structuredContent.skills.map(({ path, copy }: any) => [path.split('/').at(-2), copy]))
+  const result = Object.fromEntries((await deck.callTool('deck_skills')).structuredContent.skills.map(({ path, name, copy }: any) => [path.split('/').at(-2), [name, copy]]))
 
-  assert.deepEqual(result, Object.fromEntries(Object.keys(writings).map(folder => [folder, 'missing'])))
+  // Judged, the name is read as Codex would, but for the tab line, which
+  // leaves it as before.
+  const names: Record<string, string> = { 'u-comment-no-description': 'u1', 'u-escape-blank-description': 'u2c', 'u-digit-null-description': 'u3', 'u-head-comment-tab-line': '|', 'u-comment-then-comment-text': 'u5', 'u-shallow-quoted-blank': 'u6', 'u-head-quote-name-twice': 'u7' }
+  assert.deepEqual(result, Object.fromEntries(Object.keys(writings).map(folder => [folder, [names[folder], 'missing']])))
 })
 
 test('deck_skill and deck_execute find implement by its name read in one of those four writings, in a folder of another name, and call it by that name, on either host', async t => {

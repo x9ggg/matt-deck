@@ -58,11 +58,15 @@ const resolveDirectory = (path: string, workspace: string, home: string) =>
 // joined at single spaces.
 // And in four more (#156): quoted and followed by a comment; under a block
 // head with a comment or an indentation digit; double quoted holding YAML's
-// other escapes; a block ended by a comment line indented less than it. In
-// these the name is read as before where YAML would not read it so: an
-// indented line of text once the value has ended, a block's line indented
-// less than its content, a blank line deeper than its first where no digit gives its indentation, a line break of
-// another kind, or an escape YAML does not know.
+// other escapes; a block ended by a comment line indented less than it. These
+// hold only where isConfirmedUnloaded can judge the whole frontmatter, no line
+// or piece of one past a line break opens with spaces and a tab, and no line
+// holds a line break YAML takes beside anything but blanks. The name is read
+// as before too where YAML would not read it so: an indented line of text once
+// the value has ended, a block's line indented less than its content or with
+// a byte order mark at an end, a blank line deeper than a block's first where
+// no digit gives its indentation or one over it holding a line break, a value
+// holding a line break, or an escape YAML does not know.
 // YAML's escapes of a single character in double quotes.
 const ESCAPES: Record<string, string> = { '0': '\0', a: '\x07', b: '\b', t: '\t', '\t': '\t', n: '\n', v: '\v', f: '\f', r: '\r', e: '\x1b', ' ': ' ', '"': '"', '/': '/', '\\': '\\', N: '\x85', _: '\xa0', L: '\u2028', P: '\u2029' }
 
@@ -241,11 +245,15 @@ key === 'name' && trimAsciiSpace(line.slice(colon + 1)) === value ? nameShape(va
       }
     }
   }
-  // Only where isConfirmedUnloaded can judge the whole frontmatter and no
-  // line opens with spaces and a tab, which YAML may refuse where Deck cannot
-  // tell, so that a file Codex does not load is not taken for one it calls by
-  // this name.
-  if (asCodex !== undefined && !lines.some(line => /^ *\t/.test(line)) && isConfirmedUnloaded(lines) !== undefined) {
+  // Only where isConfirmedUnloaded can judge the whole frontmatter, no line
+  // or piece of one past a line break YAML takes opens with spaces and a tab,
+  // and no line holds such a break beside anything but blanks, all of which
+  // YAML may refuse where Deck cannot tell; so a file Codex does not load is
+  // not taken for one it calls by this name.
+  const unsure = lines.some(
+    line => line.split(/[\r\u0085\u2028\u2029]/).some(piece => /^ *\t/.test(piece)) || (/[\r\u0085\u2028\u2029]/.test(line) && /[^ \t\r\u0085\u2028\u2029]/.test(line)),
+  )
+  if (asCodex !== undefined && !unsure && isConfirmedUnloaded(lines) !== undefined) {
     fields.name = asCodex
   }
 
@@ -418,7 +426,9 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
       return undefined
     }
     // A name in a writing of #156 its line holds whole, as fieldsOf reads it.
-    const shape = key === 'name' && trimAsciiSpace(after) === after.trim() ? nameShape(trimAsciiSpace(after)) : undefined
+    // A space JavaScript trims and YAML does not can end such a value only in
+    // its comment, so the writing stands whatever lies there.
+    const shape = key === 'name' ? nameShape(trimAsciiSpace(after)) : undefined
     const parsed =
       simpleField(trimAsciiSpace(after)) ??
       (shape === undefined ? undefined : { value: shape.head ? '' : shape.name, inBlock: shape.head, allowIndent: shape.head, flow: false })
