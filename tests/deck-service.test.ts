@@ -3830,6 +3830,7 @@ test('started for Codex, deck_skills takes a file Codex does not load for one wh
     'u-head-quote-name-twice': "name: | # c\n  it's\nname: u7\ndescription: Works",
     // A name written twice, the first ending in a space JavaScript trims and
     // YAML does not, beside a flow value: Deck cannot say Codex loads it.
+    'u-twice-flow': 'name: "first" # c\nname: "u13" # second\ndescription: Works\nz: [a]',
     'u-twice-nbsp-flow': 'name: "first" # end\u00a0\nname: "u9" # second\ndescription: Works\nz: [a]',
     'u-twice-head-flow': 'name: | # end\u00a0\n  first\nname: "u10" # second\ndescription: Works\nz: [a]',
     'u-twice-escape-flow': 'name: "fir\\x73t"\u00a0\nname: "u11" # second\ndescription: Works\nz: [a]',
@@ -3846,7 +3847,7 @@ test('started for Codex, deck_skills takes a file Codex does not load for one wh
 
   // Codex does not load them, so the name is read as before: the four
   // writings are read only in a file Deck judges Codex loads.
-  const names: Record<string, string> = { 'u-comment-no-description': '"u1" # c', 'u-escape-blank-description': 'u2\\x63', 'u-digit-null-description': '|2', 'u-head-comment-tab-line': '|', 'u-comment-then-comment-text': '"u5" # c', 'u-shallow-quoted-blank': 'u6 # c', 'u-head-quote-name-twice': 'u7', 'u-twice-nbsp-flow': '"u9" # second', 'u-twice-head-flow': '"u10" # second', 'u-twice-escape-flow': '"u11" # second', 'u-other-field-break': '"u12" # c' }
+  const names: Record<string, string> = { 'u-comment-no-description': '"u1" # c', 'u-escape-blank-description': 'u2\\x63', 'u-digit-null-description': '|2', 'u-head-comment-tab-line': '|', 'u-comment-then-comment-text': '"u5" # c', 'u-shallow-quoted-blank': 'u6 # c', 'u-head-quote-name-twice': 'u7', 'u-twice-flow': '"u13" # second', 'u-twice-nbsp-flow': '"u9" # second', 'u-twice-head-flow': '"u10" # second', 'u-twice-escape-flow': '"u11" # second', 'u-other-field-break': '"u12" # c' }
   assert.deepEqual(result, Object.fromEntries(Object.keys(writings).map(folder => [folder, [names[folder], 'missing']])))
 })
 
