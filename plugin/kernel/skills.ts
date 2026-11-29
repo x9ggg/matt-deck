@@ -148,7 +148,10 @@ const simpleField = (raw: string) => {
 // and indented continuations owned by a preceding field) and Codex refuses
 // it: `description` is absent, evaluates to Rust whitespace alone or is an
 // unquoted null (`~`, `null`, `Null`, `NULL`); `name` is written twice; or a
-// blank line opens with a tab, which YAML takes for indentation. Complex YAML
+// blank line opens with a tab, which YAML takes for indentation. These last
+// three it takes so only where no line may lie inside a value going on over
+// it: no field's value is in flow, and no indented line outside a block
+// holds a quote, `[`, `{`, `|`, `>` or `?`. Complex YAML
 // (explicit keys, flow mappings, leading indentation, escapes, duplicate
 // `description` keys) returns false so Codex's own skill loader is not
 // undercounted.
@@ -159,6 +162,8 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
   let seenDescription = false
   let seenName = false
   let refused = false
+  let unsure = false
+  let nullDescription = false
   let descriptionState: 'absent' | 'blank' | 'nonblank' = 'absent'
 
   for (const line of frontmatter) {
@@ -192,7 +197,10 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
       if (!allowIndent) {
         return false
       }
-      if (lastKey === 'description' && !isRustBlank(line)) {
+      unsure ||= !inBlock && /["'[{|>?]/.test(line)
+      // A null goes on in what YAML takes for text, some Unicode spaces too,
+      // which Codex then joins to it.
+      if (lastKey === 'description' && (nullDescription ? /[^ \t]/.test(line) : !isRustBlank(line))) {
         descriptionState = 'nonblank'
       }
       continue
@@ -234,19 +242,21 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
       }
       seenDescription = true
       const raw = trimAsciiSpace(after)
-      descriptionState =
-        parsed.inBlock || isRustBlank(parsed.value) || raw === '~' || raw === 'null' || raw === 'Null' || raw === 'NULL' ? 'blank' : 'nonblank'
+      nullDescription = raw === '~' || raw === 'null' || raw === 'Null' || raw === 'NULL'
+      descriptionState = parsed.inBlock || isRustBlank(parsed.value) || nullDescription ? 'blank' : 'nonblank'
     }
     if (key === 'name') {
       refused ||= seenName
       seenName = true
     }
+    unsure ||= parsed.flow
     lastKey = key
     inBlock = parsed.inBlock
     allowIndent = parsed.allowIndent
   }
 
-  return refused || descriptionState !== 'nonblank'
+  const blankAsBefore = descriptionState === 'absent' || (descriptionState === 'blank' && !nullDescription)
+  return blankAsBefore || (!unsure && (refused || descriptionState === 'blank'))
 }
 
 // The name Codex loads a skill file in `folder` by, or undefined when Codex

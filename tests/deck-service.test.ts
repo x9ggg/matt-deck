@@ -4504,6 +4504,46 @@ test('started for Codex, deck_skills judges a file\'s description past a line br
   }
 })
 
+test('started for Codex, deck_skills judges a null description, a name written twice or a blank line opening with a tab as before where a value may go on over it: a flow value, an indented line opening a quote or a flow, or a null description going on in other spaces', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  // Each Codex loads: the tab line or the second name lies inside a value.
+  const writings: Record<string, string> = {}
+  const opens = ['[a, # ]', '[a, "]', "[a, ']", '[ # ]', '[a,\t# ]', '[[a], # ]', '["]', '{a: b, # }', '{a: "}']
+  for (const [n, open] of opens.entries()) {
+    const close = open.includes('"') ? '"' : open.includes("'") ? "'" : ''
+    const end = open[0] === '[' ? ']' : '}'
+    writings[`flow-tab-${n}`] = `name: flow-tab-${n}\nx: ${open}\n\t\ny: b${close}${end}\ndescription: Works`
+    writings[`flow-name-${n}`] = `x: ${open}\nname: b${close}${end}\nname: flow-name-${n}\ndescription: Works`
+    writings[`flow-null-${n}`] = `name: flow-null-${n}\nx: ${open}\ndescription: ~\ny: b${close}${end}\ndescription: Works`
+  }
+  writings['indented-quote-tab'] = 'name: indented-quote-tab\nx:\n  "a\n\t\n  b"\ndescription: Works'
+  writings['indented-flow-name'] = 'x:\n  - [a,\nname: b]\nname: indented-flow-name\ndescription: Works'
+  writings['indented-single-tab'] = "name: indented-single-tab\nmetadata:\n  short-description: 'a\n\t\n  b'\ndescription: Works"
+  writings['indented-brace-tab'] = 'name: indented-brace-tab\nx:\n  {a: b,\n\t\n  c: d}\ndescription: Works'
+  for (const space of ['\u00a0', '\u1680', '\u2000', '\u200a', '\u202f', '\u205f', '\u3000']) {
+    const folder = `null-on-${space.charCodeAt(0).toString(16)}`
+    writings[folder] = `name: ${folder}\ndescription: ~\n  ${space}`
+  }
+  for (const [folder, frontmatter] of Object.entries(writings)) {
+    await rawSkill(source, folder, `---\n${frontmatter}\n---\n`)
+  }
+  // Codex does not load these, nor does Deck take it to.
+  await rawSkill(source, 'null-on-spaces', '---\nname: null-on-spaces\ndescription: ~\n  \n---\n')
+  await rawSkill(source, 'tab-after-quote', '---\nname: tab-after-quote\nx: "a"\n\t\ndescription: Works\n---\n')
+  const deck = startDeck(dir, { HOME: user }, 'codex')
+  t.after(deck.stop)
+
+  const result = Object.fromEntries(copies(await deck.callTool('deck_skills')))
+
+  assert.deepEqual(
+    Object.keys(writings).filter(folder => result[folder] !== 'same'),
+    [],
+    JSON.stringify(result),
+  )
+  assert.deepEqual([result['null-on-spaces'], result['tab-after-quote']], ['missing', 'missing'])
+})
+
 test('started for Codex, deck_skills takes for a file Codex does not load one whose description is null, whose name is written twice, or that holds a character YAML refuses or a line of a tab and spaces', async t => {
   const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
   const source = join(user, '.agents', 'skills')
