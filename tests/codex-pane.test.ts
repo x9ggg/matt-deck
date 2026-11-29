@@ -10021,24 +10021,85 @@ test('a "执行" the Deck service answers late, its button having the focus back
 })
 
 test('a prefill answered late leaves the focus where the person had moved it, before the answer or after, or where the window gave it to the Host', async t => {
-  for (const when of ['before', 'after', 'host']) {
-    const page = await openPage({ answer: deckAt('/work/matt-deck'), answerMessage: () => undefined })
-    t.after(page.close)
-    const { document, window } = page
-    const elsewhere = tabNamed(document, '任务') as HTMLElement
+  for (const [place, open, found] of PRESSED.filter(([where]) => ['a row\'s "执行"', 'a skill\'s "预填"'].includes(where))) {
+    for (const when of ['before', 'after', 'host']) {
+      const where = `${place}, ${when}`
+      const page = await open(() => undefined)
+      t.after(page.close)
+      const { document, window } = page
+      const elsewhere = tabNamed(document, '任务') as HTMLElement
 
-    await pressed(page, () => rowExecute(document, 70))
+      await pressed(page, () => found(page))
+      await page.advance(10_000)
+      assert.deepEqual(hasFocus(page, found(page)), [true, false], where)
+      if (when === 'before') elsewhere.focus()
+      if (when === 'host') window.dispatchEvent(new window.FocusEvent('blur'))
+      await pastAFrame()
+      await page.respond(prefillsSent(page).at(-1), { result: {} })
+      await pastAFrame()
+      if (when === 'after') elsewhere.focus()
+      if (when === 'host') window.dispatchEvent(new window.FocusEvent('focus'))
+      await page.advance(5_000)
+      if (when === 'host') assert.notEqual(document.activeElement, found(page), where)
+      else assert.equal(document.activeElement, elsewhere, where)
+    }
+  }
+})
+
+test('a "执行" answered late with the focus on the asking\'s "接管" for its Task leaves the focus to the asking\'s rules: the asking gone meanwhile, nothing takes it', async t => {
+  const deck = deckThatOccupies()
+  const page = await openPage({ answer: deck.answer, answerMessage: () => undefined })
+  t.after(page.close)
+  const { document } = page
+
+  await pressed(page, () => rowExecute(document, 70))
+  await page.advance(10_000)
+  // Taken by another Session meanwhile, it is asked to be taken over.
+  const [ready] = deck.groups.ready.splice(0, 1)
+  deck.groups.inProgress.push({ ...ready!, occupant: OTHER_CODEX, occupantHost: 'codex', occupantShort: '77e0aa15', isOrphaned: false })
+  await page.click(document.querySelector('.dk-head > button'))
+  await page.click(rowButton(document, 70, '接管'))
+  ;(askButton(document, '接管') as HTMLElement).focus()
+  await pastAFrame()
+  await page.respond(prefillsSent(page).at(-1), { result: {} })
+  await pastAFrame()
+  assert.deepEqual(askShown(page)?.buttons, ['已填入（停用）', '取消'])
+  assert.notEqual(document.activeElement, document.querySelector('[data-takeover="confirm"]'))
+  // Released by that Session, the asking is gone.
+  deck.groups.inProgress.pop()
+  await page.click(document.querySelector('.dk-head > button'))
+  assert.equal(askShown(page), undefined)
+  await page.advance(5_000)
+  assert.equal(document.activeElement, document.body)
+})
+
+test('the Recommendation\'s "执行这个 Task" taken over, its Execute Prompt answered late by the Deck service or the Host, has the focus back once on again, 5 seconds after', async t => {
+  for (const late of ['the Deck service', 'the Host']) {
+    const deck = deckThatOccupies()
+    const recommending = deckThatRecommends()
+    const page = await openPage({
+      answer: (name, args) => (['deck_ask', 'deck_recommendation'].includes(name) ? recommending.answer(name, args) : name === 'deck_execute' && late === 'the Deck service' ? undefined : deck.answer(name, args)),
+      answerMessage: (params: any) => (late === 'the Host' && params.content[0].text === executePromptOf(69) ? undefined : { result: {} }),
+    })
+    t.after(page.close)
+    const { document } = page
+    const execute = () => document.querySelector('.dk-rec [data-execute]')
+    await page.click(tabNamed(document, '下一步'))
+    await page.click(button(page, '我现在该做什么'))
+    recommending.reported.set('request-1', { ...RECOMMENDATION, task: 69 })
+    await page.advance(2_000)
+    await page.click(execute())
+
+    await pressed(page, () => askButton(document, '接管'))
     await page.advance(10_000)
-    assert.deepEqual(hasFocus(page, rowExecute(document, 70)), [true, false], when)
-    if (when === 'before') elsewhere.focus()
-    if (when === 'host') window.dispatchEvent(new window.FocusEvent('blur'))
+    assert.deepEqual(hasFocus(page, execute()), [true, false], late)
     await pastAFrame()
-    await page.respond(prefillsSent(page).at(-1), { result: {} })
+    if (late === 'the Deck service') await page.respond(page.sent.filter(message => message.params?.name === 'deck_execute').at(-1), { result: answered({ ok: true, prompt: executePromptOf(69) }) })
+    else await page.respond(prefillsSent(page).at(-1), { result: {} })
     await pastAFrame()
-    if (when === 'after') elsewhere.focus()
-    if (when === 'host') window.dispatchEvent(new window.FocusEvent('focus'))
+    assert.deepEqual([text(execute()), (execute() as HTMLButtonElement).disabled], ['已填入', true], late)
+    assert.notEqual(document.activeElement, execute(), late)
     await page.advance(5_000)
-    if (when === 'host') assert.notEqual(document.activeElement, rowExecute(document, 70), when)
-    else assert.equal(document.activeElement, elsewhere, when)
+    assert.deepEqual(hasFocus(page, execute()), [true, false], late)
   }
 })
