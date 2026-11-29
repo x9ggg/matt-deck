@@ -136,11 +136,15 @@ const findSkillSources = async (
     if (scope !== 'user' && projectPath !== workspace) {
       continue
     }
-    const files = (await ifExists(() => readdir(join(installPath, 'skills'), { recursive: true }))) ?? []
-    const file = files.find(file => file === `${MARKER}/SKILL.md` || file.endsWith(`/${MARKER}/SKILL.md`))
-    if (file !== undefined) {
-      found.push({ source: { type: 'plugin', name }, marker: await realpath(join(installPath, 'skills', file)) })
-    }
+    // A plugin whose skills directory or ask-matt file cannot be read, for
+    // whatever reason, is no copy; the others still are.
+    try {
+      const files = await readdir(join(installPath, 'skills'), { recursive: true })
+      const file = files.find(file => file === `${MARKER}/SKILL.md` || file.endsWith(`/${MARKER}/SKILL.md`))
+      if (file !== undefined) {
+        found.push({ source: { type: 'plugin', name }, marker: await realpath(join(installPath, 'skills', file)) })
+      }
+    } catch {}
   }
 
   if (!markHostCalls) {

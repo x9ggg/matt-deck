@@ -425,6 +425,66 @@ test('deck_setup_survey takes an installed_plugins.json whose plugins are not an
   ])
 })
 
+test('deck_setup_survey passes over a plugin whose skills directory or ask-matt file cannot be read, whatever the reason, still finding the other copies, on either host', async t => {
+  const dir = await workspace()
+  // Each home holds a broken plugin `bad` beside a Matt skills plugin
+  // `good` and a copy in ~/.agents/skills.
+  const broken: ((user: string) => Promise<string>)[] = [
+    async user => {
+      await writeFile(join(user, 'afile'), 'x')
+      return join(user, 'afile')
+    },
+    async user => {
+      await mkdir(join(user, 'bad'))
+      await writeFile(join(user, 'bad', 'skills'), 'x')
+      return join(user, 'bad')
+    },
+    async user => {
+      await symlink(join(user, 'loop'), join(user, 'loop'))
+      return join(user, 'loop')
+    },
+    async () => `/${'a'.repeat(5000)}`,
+    async () => '/tmp/a\u0000b',
+    async user => {
+      // Its ask-matt file is a link to nothing.
+      await mkdir(join(user, 'bad', 'skills', 'ask-matt'), { recursive: true })
+      await symlink(join(user, 'nothing'), join(user, 'bad', 'skills', 'ask-matt', 'SKILL.md'))
+      return join(user, 'bad')
+    },
+  ]
+  const users = await Promise.all(broken.map(() => home()))
+  for (const [index, make] of broken.entries()) {
+    const user = users[index]!
+    const good = join(user, 'good')
+    await skill(join(good, 'skills'), 'ask-matt')
+    await skill(join(user, '.agents', 'skills'), 'ask-matt')
+    await installedPlugins(user, {
+      'bad@acme': [{ scope: 'user', installPath: await make(user) }],
+      'good@acme': [{ scope: 'user', installPath: good }],
+    })
+  }
+  const decks = users.flatMap(user => [startDeck(dir, { HOME: user }), startDeck(dir, { HOME: user }, 'codex')])
+  for (const deck of decks) {
+    t.after(deck.stop)
+  }
+
+  const results = await Promise.all(decks.map(deck => deck.callTool('deck_setup_survey')))
+
+  for (const [index] of users.entries()) {
+    const [forClaudeCode, forCodex] = [results[index * 2]!, results[index * 2 + 1]!]
+    assert.equal(forClaudeCode.isError, false, `home ${index}`)
+    assert.equal(forCodex.isError, false, `home ${index}`)
+    assert.deepEqual(forClaudeCode.structuredContent.skillSources, [
+      { type: 'directory', path: '~/.agents/skills' },
+      { type: 'plugin', name: 'good' },
+    ])
+    assert.deepEqual(forCodex.structuredContent.skillSources, [
+      { type: 'directory', path: '~/.agents/skills', hostCallsAskMatt: true, hostCallsImplement: false },
+      { type: 'plugin', name: 'good', hostCallsAskMatt: false, hostCallsImplement: false },
+    ])
+  }
+})
+
 test('deck_setup_survey takes a ~/.claude/plugins that is a file for no plugins installed, on either host', async t => {
   const dir = await workspace()
   const user = await home()
@@ -4892,6 +4952,132 @@ test('a plugin Skill Source whose installed_plugins.json is not JSON is a plugin
   assert.equal(forClaudeCode.structuredContent.existing.configured, true)
   assert.equal(forCodex.structuredContent.existing.hostCallsAskMatt, false)
   assert.equal(forCodex.structuredContent.existing.hostCallsImplement, false)
+})
+
+test('a plugin install record whose installPath is not absolute is passed over: deck_setup_survey does not offer the plugin, and deck_skills, deck_skill, deck_execute and deck_ask say it is not installed, never reading the Workspace, on either host', async t => {
+  const notInstalled = { ok: false, failure: { kind: 'missing', message: 'the plugin bad is not installed' } }
+  for (const installPath of ['', '.', 'skills/..']) {
+    const { dir, user } = await withSkillSource({ type: 'plugin', name: 'bad' })
+    // The Workspace, where the Deck service runs, holds skills a relative
+    // path would reach.
+    await skillFile(join(dir, 'skills'), 'ask-matt', '问下一步该做什么。')
+    await skillFile(join(dir, 'skills'), 'implement', '开始做一个 Task。')
+    await installedPlugins(user, { 'bad@acme': [{ scope: 'user', installPath }] })
+    const claudeCode = startDeck(dir, { HOME: user })
+    const codex = startDeck(dir, { HOME: user }, 'codex')
+    t.after(claudeCode.stop)
+    t.after(codex.stop)
+
+    for (const deck of [claudeCode, codex]) {
+      const surveyed = await deck.callTool('deck_setup_survey')
+      assert.equal(surveyed.isError, false, `installPath ${JSON.stringify(installPath)}`)
+      assert.deepEqual(surveyed.structuredContent.skillSources, [], `installPath ${JSON.stringify(installPath)}`)
+      const listed = await deck.callTool('deck_skills')
+      const read = await deck.callTool('deck_skill', { name: 'ask-matt' })
+      const executed = await deck.callTool('deck_execute', { task: 1 })
+      const asked = await deck.callTool('deck_ask')
+      for (const result of [listed, read, executed, asked]) {
+        assert.equal(result.isError, false, `installPath ${JSON.stringify(installPath)}`)
+        assert.deepEqual(result.structuredContent, notInstalled, `installPath ${JSON.stringify(installPath)}`)
+      }
+    }
+  }
+})
+
+test('a plugin recorded both with an installPath that is not absolute and with one that is is read from the absolute one, on either host', async t => {
+  const { dir, user } = await withSkillSource({ type: 'plugin', name: 'matt' })
+  await skillFile(join(dir, 'skills'), 'wayfinder', '在 Workspace 里。')
+  await skillFile(join(dir, 'skills'), 'ask-matt', '在 Workspace 里。')
+  const installed = join(user, 'matt')
+  await skillFile(join(installed, 'skills'), 'ask-matt', '问下一步该做什么。')
+  await installedPlugins(user, {
+    'matt@acme': [
+      { scope: 'user', installPath: '.' },
+      { scope: 'user', installPath: installed },
+    ],
+  })
+  const claudeCode = startDeck(dir, { HOME: user })
+  const codex = startDeck(dir, { HOME: user }, 'codex')
+  t.after(claudeCode.stop)
+  t.after(codex.stop)
+
+  for (const deck of [claudeCode, codex]) {
+    const listed = await deck.callTool('deck_skills')
+    assert.equal(listed.isError, false)
+    assert.deepEqual(
+      listed.structuredContent.skills.map((skill: { name: string; path: string }) => [skill.name, skill.path]),
+      [['ask-matt', '~/matt/skills/ask-matt/SKILL.md']],
+    )
+  }
+  // The survey offers the plugin once, as its absolute record holds it.
+  const [forClaudeCode, forCodex] = await Promise.all([claudeCode, codex].map(deck => deck.callTool('deck_setup_survey')))
+  assert.deepEqual(forClaudeCode.structuredContent.skillSources, [{ type: 'plugin', name: 'matt' }])
+  assert.deepEqual(forCodex.structuredContent.skillSources, [{ type: 'plugin', name: 'matt', hostCallsAskMatt: false, hostCallsImplement: false }])
+})
+
+test('a plugin Skill Source whose installPath is a link loop, too long, holds a NUL or cannot be read ends deck_skills, deck_skill, deck_execute and deck_ask in a tool error naming the system\'s reason, and one whose installPath is a file has no skills directory', async t => {
+  const cases: [(user: string) => Promise<string>, RegExp][] = [
+    [
+      async user => {
+        await symlink(join(user, 'loop'), join(user, 'loop'))
+        return join(user, 'loop')
+      },
+      /ELOOP/,
+    ],
+    [async () => `/${'a'.repeat(5000)}`, /ENAMETOOLONG/],
+    [async () => '/tmp/a\u0000b', /null bytes/],
+  ]
+  if (process.getuid?.() !== 0) {
+    cases.push([
+      async user => {
+        await mkdir(join(user, 'locked', 'skills'), { recursive: true })
+        await chmod(join(user, 'locked', 'skills'), 0o000)
+        t.after(() => chmod(join(user, 'locked', 'skills'), 0o755))
+        return join(user, 'locked')
+      },
+      /EACCES/,
+    ])
+  }
+  for (const [make, reason] of cases) {
+    const { dir, user } = await withSkillSource({ type: 'plugin', name: 'bad' })
+    await installedPlugins(user, { 'bad@acme': [{ scope: 'user', installPath: await make(user) }] })
+    const deck = startDeck(dir, { HOME: user })
+    t.after(deck.stop)
+
+    const results = [
+      await deck.callTool('deck_skills'),
+      await deck.callTool('deck_skill', { name: 'ask-matt' }),
+      await deck.callTool('deck_execute', { task: 1 }),
+      await deck.callTool('deck_ask'),
+    ]
+
+    for (const result of results) {
+      assert.equal(result.isError, true, String(reason))
+      assert.match(result.content[0].text, reason)
+    }
+  }
+  // Its installPath is a file, or its skills is.
+  for (const make of [
+    async (user: string) => {
+      await writeFile(join(user, 'afile'), 'x')
+      return join(user, 'afile')
+    },
+    async (user: string) => {
+      await mkdir(join(user, 'bad'))
+      await writeFile(join(user, 'bad', 'skills'), 'x')
+      return join(user, 'bad')
+    },
+  ]) {
+    const { dir, user } = await withSkillSource({ type: 'plugin', name: 'bad' })
+    await installedPlugins(user, { 'bad@acme': [{ scope: 'user', installPath: await make(user) }] })
+    const deck = startDeck(dir, { HOME: user })
+    t.after(deck.stop)
+
+    assert.deepEqual((await deck.callTool('deck_skills')).structuredContent, {
+      ok: false,
+      failure: { kind: 'missing', message: 'the plugin bad has no skills directory' },
+    })
+  }
 })
 
 test('deck_skill reads one skill\'s file under its frontmatter, and says so of a name it does not hold', async t => {

@@ -387,7 +387,7 @@ const codexName = (text: string, folder: string) => {
 // Every plugin install Claude Code records, by the plugin's name, never by
 // its versioned cache path. A record file that is not there or not JSON, or
 // whose `plugins` is not an object of arrays, records none; a record without
-// a string installPath is passed over.
+// an absolute installPath is passed over, as Claude Code writes only those.
 export const installedPlugins = async (home: string) => {
   let installed: string | undefined
   try {
@@ -407,7 +407,7 @@ export const installedPlugins = async (home: string) => {
 
   return Object.entries(plugins).flatMap(([key, installs]) =>
     (Array.isArray(installs) ? installs : [])
-      .filter(install => typeof install?.installPath === 'string')
+      .filter(install => typeof install?.installPath === 'string' && isAbsolute(install.installPath))
       .map(({ scope, projectPath, installPath }: { scope: unknown; projectPath: unknown; installPath: string }) => ({
         name: key.split('@')[0]!,
         scope,
