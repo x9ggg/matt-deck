@@ -123,6 +123,13 @@ const freshUnlocks = () => ({
 let unlocks = freshUnlocks()
 let isPaneOpen = false
 
+// The order of task reads within the current Session lifetime: a slower read
+// started earlier never overwrites the Tasks or checkedAt of a newer read,
+// and replacing the object on session end or /clear retires reads from the
+// previous Session.
+const freshTaskReads = () => ({ started: 0, applied: 0 })
+let taskReads = freshTaskReads()
+
 const allTasks = (list: TaskList) => [...list.containers, ...Object.values(list.groups).flat()]
 
 const announceClosed = async ($: EngineInterface, list: TaskList, watching: typeof unlocks, order: number) => {
@@ -186,6 +193,9 @@ const loadConfig = async ($: EngineInterface): Promise<ConfigView> => {
 const loadTasks = async ($: EngineInterface, refresh: boolean) => {
   const watching = unlocks
   const order = ++watching.started
+  const reads = taskReads
+  const readOrder = ++reads.started
+  const startedSession = $.session.id()
   const deck = await $.mcp.connect('deck')
   let answer: DeckTasksAnswer
   if (!deck.isConnected) {
@@ -197,8 +207,16 @@ const loadTasks = async ($: EngineInterface, refresh: boolean) => {
       : JSON.parse(result.content[0]!.text!)
   }
   const checkedAt = await $.clock.now()
+  const sessionId = await $.session.id()
+  if (reads !== taskReads || readOrder <= reads.applied || sessionId !== (await startedSession)) {
+    return
+  }
+  reads.applied = readOrder
 
   await update($, view, current => {
+    if (reads !== taskReads || readOrder < reads.applied) {
+      return current
+    }
     const before = current.tasks.status === 'loading' ? undefined : current.tasks.list
     const tasks: TasksView = answer.ok
       ? { status: 'loaded', list: answer }
@@ -206,7 +224,7 @@ const loadTasks = async ($: EngineInterface, refresh: boolean) => {
 
     return { ...current, tasks, checkedAt }
   })
-  if (answer.ok && (await $.session.id()) !== endedSession) {
+  if (answer.ok && reads === taskReads && readOrder >= reads.applied && sessionId !== endedSession) {
     await announceClosed($, answer, watching, order)
   }
 }
@@ -566,6 +584,7 @@ const readSession = ($: EngineInterface, sessionId: string, isStart = false) => 
       if ((await $.session.id()) !== sessionId) {
         return
       }
+      taskReads = freshTaskReads()
       await update($, view, current => ({ ...current, sessionId, config }))
       const isFirst = isStartDue
       isStartDue = false
@@ -743,6 +762,7 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     endedSession = e.sessionId
     unlocks = freshUnlocks()
+    taskReads = freshTaskReads()
     if (e.reason === 'clear') {
       await update($, ask, current => (current.status === 'held' ? { ...current, status: 'none' as const } : current))
     }

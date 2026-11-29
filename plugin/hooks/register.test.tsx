@@ -4447,3 +4447,92 @@ test('the Recommendation\'s "执行这个 Task" goes by what the list says of th
   expect((await ui.find({ key: 'execute' }))?.text).toBe('执行这个 Task')
   await ui.unmount()
 })
+
+for (const staleKind of ['older tasks', 'an older failure'] as const) {
+  test(`a slower earlier task read resolving with ${staleKind} after a newer refresh does not overwrite the Tasks or checkedAt`, async ($, on) => {
+    const initial = tasks({ ready: [task(15, '配置技能'), task(17, '安装')] })
+    const fresh = tasks({ ready: [task(15, '配置技能')], done: [task(17, '安装', { isOpen: false })] })
+    // 59s before +60s: freshness is "刚刚" at +60s, and turns "1 分钟前" if checkedAt is overwritten at +65s.
+    ;(fresh.structuredContent as { fetchedAt: number }).fetchedAt = NOW + 1_000
+    let answer: Answer | Promise<Answer> = initial
+    const seen = engine(on, { config: { structuredContent: CONFIGURED, isError: false }, tasks: () => answer })
+    await start($)
+    await seen.clock.settle()
+
+    // At +60s, the timed read starts and waits; pressing r starts a newer refresh that answers first.
+    let finishStale!: (value: Answer) => void
+    answer = new Promise<Answer>(resolve => {
+      finishStale = resolve
+    })
+    await seen.clock.advance(60_000)
+
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    answer = fresh
+    await ui.press({ key: 'refresh' })
+    await seen.clock.settle()
+    await ui.unmount()
+
+    await seen.clock.advance(5_000)
+    finishStale(
+      staleKind === 'older tasks'
+        ? initial
+        : failed('offline', 'error connecting to api.github.com'),
+    )
+    await seen.clock.settle()
+
+    const after = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    expect((await after.find({ key: 'task:17' }))?.text).toMatch(/^◆ #17 安装/)
+    expect(await texts(after)).toContain('刚刚')
+    expect(await texts(after)).not.toEqual(expect.arrayContaining([expect.stringContaining('连不上 GitHub')]))
+    await after.unmount()
+  })
+}
+
+test('a task read started before /clear resolving after /clear does not overwrite the new Session Tasks', async ($, on) => {
+  const state = clearableState(on)
+  let answer: Answer | Promise<Answer> = tasks({ ready: [task(15, '旧会话任务')] })
+  const seen = engine(on, { config: { structuredContent: CONFIGURED, isError: false }, tasks: () => answer })
+  await start($)
+  await seen.clock.settle()
+
+  // Start a timed read in the old Session that stays in flight across /clear.
+  let finishBeforeClear!: (value: Answer) => void
+  answer = new Promise<Answer>(resolve => {
+    finishBeforeClear = resolve
+  })
+  await seen.clock.advance(60_000)
+
+  let finishAfterClear!: (value: Answer) => void
+  answer = new Promise<Answer>(resolve => {
+    finishAfterClear = resolve
+  })
+  await $.session.end({ reason: 'clear', sessionId: 'a1b2c3d4-session', resume: { id: 'a1b2c3d4-session' } } as never)
+  state.clear()
+  seen.sessionId = '2c9f224f-cleared'
+  await seen.clock.settle()
+
+  // Stale response from the old Session arrives while the new Session's read is still in flight.
+  finishBeforeClear(tasks({ ready: [task(99, '不该出现的旧任务')] }))
+  await seen.clock.settle()
+
+  const loading = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(loading)).toContain('正在读取 Task…')
+  expect(await loading.find({ key: 'task:99' })).toBeUndefined()
+  await loading.unmount()
+
+  // New Session's own read answers and renders cleanly, and later refreshes still work.
+  finishAfterClear(tasks({ ready: [task(21, '新会话任务')] }))
+  await seen.clock.settle()
+
+  const fresh = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await fresh.find({ type: 'Text', text: /2c9f224f/ })).toBeDefined()
+  expect((await fresh.find({ key: 'task:21' }))?.text).toMatch(/^◇ #21 新会话任务/)
+  answer = tasks({ done: [task(21, '新会话任务', { isOpen: false })] })
+  await fresh.press({ key: 'refresh' })
+  await seen.clock.settle()
+  await fresh.unmount()
+
+  const updated = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect((await updated.find({ key: 'task:21' }))?.text).toMatch(/^◆ #21 新会话任务/)
+  await updated.unmount()
+})
