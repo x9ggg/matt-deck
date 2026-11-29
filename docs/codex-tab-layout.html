@@ -769,7 +769,7 @@ body{margin:0;color:var(--ink);font-family:var(--font-sans);font-size:14px;line-
   </section>
   <section class="shot" id="tasks-takeover-failed">
     <h3>没有接管成<code>#tasks-takeover-failed</code></h3>
-    <p>转给了第三个 Session、Task 已关闭，或者提示收起之后才没接管成：结果提示在标签页下面说原因，焦点回到那一行的按钮上。</p>
+    <p>转给了第三个 Session、Task 已关闭或不在了，或者提示收起之后才没接管成：结果提示在标签页下面说原因。提示因本次结果收起时，重新读到后焦点回到点开提示那一处现在的动作按钮上，没有动作按钮（例如 Task 已关闭）或按钮停用时落到那一行或那张卡片上（焦点已移到别处或当时页面窗口失焦时不拉回）；提示在之前因换标签页、进出详情先收起的，换标签页焦点不动，进出详情照“进入和返回”的规则放，不放回点开提示的位置。</p>
     <div class="shot__frame"><div class="dk-pane">
       <div class="dk-top">
       <header class="dk-head">
