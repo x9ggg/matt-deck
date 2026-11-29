@@ -75,7 +75,17 @@ const fieldsOf = (lines: string[]) => {
       // reads as it stands.
       if (key === 'name' && block === undefined && trimAsciiSpace(line.slice(colon + 1)) === value) {
         const comment = quote === '"' || quote === "'" ? -1 : line.slice(colon + 1).search(/[ \t]#/)
-        const name = comment < 0 ? fields.name! : line.slice(colon + 1, colon + 1 + comment).trim()
+        // Before a comment, what Rust takes for whitespace is trimmed off,
+        // which a byte order mark is not, as JavaScript's trim takes it.
+        let start = colon + 1
+        let end = colon + 1 + comment
+        while (start < end && isRustBlank(line[start]!)) {
+          start++
+        }
+        while (end > start && isRustBlank(line[end - 1]!)) {
+          end--
+        }
+        const name = comment < 0 ? fields.name! : line.slice(start, end)
         fields.name =
           quote === "'" && quoted
             ? name.replaceAll("''", "'")

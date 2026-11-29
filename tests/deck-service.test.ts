@@ -3518,6 +3518,9 @@ const CODEX_READ_NAMES = {
   'n-nbsp-quoted-nbsp': ['name: \u00a0"\u00a0"\ndescription: Works', '\u00a0'],
   'n-nbsp-single-nbsp': ["name: \u00a0'\u00a0'\ndescription: Works", '\u00a0'],
   'n-feff-comment': ['name: \ufeffx # c\ndescription: Works', 'x # c'],
+  'n-quoted-blank-nbsp': ['name: " "\u00a0\ndescription: Works', ' '],
+  // Before a comment, Rust's whitespace is trimmed off, which U+FEFF is not.
+  'n-feff-before-comment': ['name: x\ufeff # c\ndescription: Works', 'x\ufeff'],
 }
 
 test('started for Codex, deck_skills reads a name as Codex does: a comment after it left out, a block\'s unindented comment line too, none written as ~, null or quoted blanks, and quotes\' escapes read', async t => {
