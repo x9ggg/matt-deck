@@ -4536,3 +4536,49 @@ test('a task read started before /clear resolving after /clear does not overwrit
   expect((await updated.find({ key: 'task:21' }))?.text).toMatch(/^◆ #21 新会话任务/)
   await updated.unmount()
 })
+
+test('the top does not show an Orphaned Task held by this Session as executing, in both placements, while a live one still shows', async ($, on) => {
+  let answer = tasks({
+    inProgress: [
+      task(16, '失联任务', { occupant: 'a1b2c3d4-session', isOrphaned: true }),
+    ],
+  })
+  const seen = engine(on, { config: { structuredContent: CONFIGURED, isError: false }, tasks: () => answer })
+  await start($)
+  await seen.clock.settle()
+
+  const dockedOrphaned = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  const dockedOrphanedText = (await texts(dockedOrphaned)).join('')
+  expect(dockedOrphanedText).toContain('本 Session 没有在执行 Task')
+  expect(dockedOrphanedText).not.toContain('▶ #16')
+  expect((await dockedOrphaned.find({ key: 'task:16' }))?.text).toMatch(/^▲ #16 失联任务/)
+  await dockedOrphaned.unmount()
+
+  const inlineOrphaned = await $.ui.mount({ ...INLINE, surface: 'terminal' })
+  expect((await texts(inlineOrphaned)).join('')).not.toContain('▶ #16')
+  await inlineOrphaned.unmount()
+
+  // With a non-orphaned Task held by this Session alongside the Orphaned one, the top shows the live Task.
+  answer = tasks({
+    inProgress: [
+      task(16, '失联任务', { occupant: 'a1b2c3d4-session', isOrphaned: true }),
+      task(18, '进行中任务', { occupant: 'a1b2c3d4-session', isOrphaned: false }),
+    ],
+  })
+  const refresher = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  await refresher.press({ key: 'refresh' })
+  await seen.clock.settle()
+  await refresher.unmount()
+
+  const dockedLive = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  const dockedLiveText = (await texts(dockedLive)).join('')
+  expect(dockedLiveText).toContain('本 Session ▶ #18 进行中任务')
+  expect(dockedLiveText).not.toContain('▶ #16')
+  await dockedLive.unmount()
+
+  const inlineLive = await $.ui.mount({ ...INLINE, surface: 'terminal' })
+  const inlineLiveText = (await texts(inlineLive)).join('')
+  expect(inlineLiveText).toContain('▶ #18')
+  expect(inlineLiveText).not.toContain('▶ #16')
+  await inlineLive.unmount()
+})

@@ -377,7 +377,7 @@ export const drawPane = (
   const taskGlyph = (task: Task, group: Group, dim = false) => markGlyph(taskMark(task, group, dim))
   const status = (task: Task, group: Group) => statusOf(task, group, view.sessionId)
   // This Session's Task in progress, for the top.
-  const executing = list?.groups.inProgress.find(task => task.occupant === view.sessionId)
+  const executing = list?.groups.inProgress.find(task => task.occupant === view.sessionId && !task.isOrphaned)
 
   // The filter's five items, the chosen one bold and underlined.
   const filterItems = (only?: Filter) =>
