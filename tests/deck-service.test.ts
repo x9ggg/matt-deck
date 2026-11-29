@@ -4661,6 +4661,8 @@ test('started for Codex, deck_skills takes for a file Codex does not load one wh
     'q-tilde': 'name: q-tilde\ndescription: "~"',
     'q-null': "name: q-null\ndescription: 'null'",
     nullable: 'name: nullable\ndescription: nullable',
+    // Null is these four writings alone, its case among them.
+    'd-null-mixed': 'name: d-null-mixed\ndescription: nULL',
     // Codex quotes a value holding a colon and a space and drops the spaces
     // ending it, a vertical tab among them; a blank line opening with a space
     // between two fields is no indentation.
@@ -4675,7 +4677,7 @@ test('started for Codex, deck_skills takes for a file Codex does not load one wh
 
   assert.deepEqual(
     Object.fromEntries(copies(await deck.callTool('deck_skills'))),
-    Object.fromEntries(Object.keys(writings).map(folder => [folder, ['q-tilde', 'q-null', 'nullable', 'c-dropped', 't-after-space'].includes(folder) ? 'same' : 'missing'])),
+    Object.fromEntries(Object.keys(writings).map(folder => [folder, ['q-tilde', 'q-null', 'nullable', 'd-null-mixed', 'c-dropped', 't-after-space'].includes(folder) ? 'same' : 'missing'])),
   )
 })
 
