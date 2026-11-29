@@ -452,6 +452,16 @@ test('deck_setup_survey passes over a plugin whose skills directory or ask-matt 
       return join(user, 'bad')
     },
   ]
+  if (process.getuid?.() !== 0) {
+    broken.push(async user => {
+      // Its skills directory cannot be read.
+      await mkdir(join(user, 'bad', 'skills', 'ask-matt'), { recursive: true })
+      await writeFile(join(user, 'bad', 'skills', 'ask-matt', 'SKILL.md'), '---\nname: ask-matt\n---\n')
+      await chmod(join(user, 'bad', 'skills'), 0o000)
+      t.after(() => chmod(join(user, 'bad', 'skills'), 0o755))
+      return join(user, 'bad')
+    })
+  }
   const users = await Promise.all(broken.map(() => home()))
   for (const [index, make] of broken.entries()) {
     const user = users[index]!
@@ -4984,38 +4994,40 @@ test('a plugin install record whose installPath is not absolute is passed over: 
   }
 })
 
-test('a plugin recorded both with an installPath that is not absolute and with one that is is read from the absolute one, on either host', async t => {
-  const { dir, user } = await withSkillSource({ type: 'plugin', name: 'matt' })
-  await skillFile(join(dir, 'skills'), 'wayfinder', '在 Workspace 里。')
-  await skillFile(join(dir, 'skills'), 'ask-matt', '在 Workspace 里。')
-  const installed = join(user, 'matt')
-  await skillFile(join(installed, 'skills'), 'ask-matt', '问下一步该做什么。')
-  await installedPlugins(user, {
-    'matt@acme': [
+test('a plugin recorded both with an installPath that is not absolute and with one that is is read from the absolute one, whichever comes first, on either host', async t => {
+  for (const absoluteFirst of [false, true]) {
+    const { dir, user } = await withSkillSource({ type: 'plugin', name: 'matt' })
+    await skillFile(join(dir, 'skills'), 'wayfinder', '在 Workspace 里。')
+    await skillFile(join(dir, 'skills'), 'ask-matt', '在 Workspace 里。')
+    const installed = join(user, 'matt')
+    await skillFile(join(installed, 'skills'), 'ask-matt', '问下一步该做什么。')
+    const records = [
       { scope: 'user', installPath: '.' },
       { scope: 'user', installPath: installed },
-    ],
-  })
-  const claudeCode = startDeck(dir, { HOME: user })
-  const codex = startDeck(dir, { HOME: user }, 'codex')
-  t.after(claudeCode.stop)
-  t.after(codex.stop)
+    ]
+    await installedPlugins(user, { 'matt@acme': absoluteFirst ? records.reverse() : records })
+    const claudeCode = startDeck(dir, { HOME: user })
+    const codex = startDeck(dir, { HOME: user }, 'codex')
+    t.after(claudeCode.stop)
+    t.after(codex.stop)
 
-  for (const deck of [claudeCode, codex]) {
-    const listed = await deck.callTool('deck_skills')
-    assert.equal(listed.isError, false)
-    assert.deepEqual(
-      listed.structuredContent.skills.map((skill: { name: string; path: string }) => [skill.name, skill.path]),
-      [['ask-matt', '~/matt/skills/ask-matt/SKILL.md']],
-    )
+    for (const deck of [claudeCode, codex]) {
+      const listed = await deck.callTool('deck_skills')
+      assert.equal(listed.isError, false, `absolute first: ${absoluteFirst}`)
+      assert.deepEqual(
+        listed.structuredContent.skills.map((skill: { name: string; path: string }) => [skill.name, skill.path]),
+        [['ask-matt', '~/matt/skills/ask-matt/SKILL.md']],
+        `absolute first: ${absoluteFirst}`,
+      )
+    }
+    // The survey offers the plugin once, as its absolute record holds it.
+    const [forClaudeCode, forCodex] = await Promise.all([claudeCode, codex].map(deck => deck.callTool('deck_setup_survey')))
+    assert.deepEqual(forClaudeCode.structuredContent.skillSources, [{ type: 'plugin', name: 'matt' }])
+    assert.deepEqual(forCodex.structuredContent.skillSources, [{ type: 'plugin', name: 'matt', hostCallsAskMatt: false, hostCallsImplement: false }])
   }
-  // The survey offers the plugin once, as its absolute record holds it.
-  const [forClaudeCode, forCodex] = await Promise.all([claudeCode, codex].map(deck => deck.callTool('deck_setup_survey')))
-  assert.deepEqual(forClaudeCode.structuredContent.skillSources, [{ type: 'plugin', name: 'matt' }])
-  assert.deepEqual(forCodex.structuredContent.skillSources, [{ type: 'plugin', name: 'matt', hostCallsAskMatt: false, hostCallsImplement: false }])
 })
 
-test('a plugin Skill Source whose installPath is a link loop, too long, holds a NUL or cannot be read ends deck_skills, deck_skill, deck_execute and deck_ask in a tool error naming the system\'s reason, and one whose installPath is a file has no skills directory', async t => {
+test('a plugin Skill Source whose installPath is a link loop, too long, holds a NUL or cannot be read ends deck_skills, deck_skill, deck_execute and deck_ask in a tool error naming the system\'s reason, and one whose installPath is a file has no skills directory, on either host', async t => {
   const cases: [(user: string) => Promise<string>, RegExp][] = [
     [
       async user => {
@@ -5041,19 +5053,21 @@ test('a plugin Skill Source whose installPath is a link loop, too long, holds a 
   for (const [make, reason] of cases) {
     const { dir, user } = await withSkillSource({ type: 'plugin', name: 'bad' })
     await installedPlugins(user, { 'bad@acme': [{ scope: 'user', installPath: await make(user) }] })
-    const deck = startDeck(dir, { HOME: user })
-    t.after(deck.stop)
+    for (const host of ['claude-code', 'codex']) {
+      const deck = startDeck(dir, { HOME: user }, host)
+      t.after(deck.stop)
 
-    const results = [
-      await deck.callTool('deck_skills'),
-      await deck.callTool('deck_skill', { name: 'ask-matt' }),
-      await deck.callTool('deck_execute', { task: 1 }),
-      await deck.callTool('deck_ask'),
-    ]
+      const results = [
+        await deck.callTool('deck_skills'),
+        await deck.callTool('deck_skill', { name: 'ask-matt' }),
+        await deck.callTool('deck_execute', { task: 1 }),
+        await deck.callTool('deck_ask'),
+      ]
 
-    for (const result of results) {
-      assert.equal(result.isError, true, String(reason))
-      assert.match(result.content[0].text, reason)
+      for (const result of results) {
+        assert.equal(result.isError, true, `${reason} on ${host}`)
+        assert.match(result.content[0].text, reason)
+      }
     }
   }
   // Its installPath is a file, or its skills is.
@@ -5070,13 +5084,15 @@ test('a plugin Skill Source whose installPath is a link loop, too long, holds a 
   ]) {
     const { dir, user } = await withSkillSource({ type: 'plugin', name: 'bad' })
     await installedPlugins(user, { 'bad@acme': [{ scope: 'user', installPath: await make(user) }] })
-    const deck = startDeck(dir, { HOME: user })
-    t.after(deck.stop)
+    for (const host of ['claude-code', 'codex']) {
+      const deck = startDeck(dir, { HOME: user }, host)
+      t.after(deck.stop)
 
-    assert.deepEqual((await deck.callTool('deck_skills')).structuredContent, {
-      ok: false,
-      failure: { kind: 'missing', message: 'the plugin bad has no skills directory' },
-    })
+      assert.deepEqual((await deck.callTool('deck_skills')).structuredContent, {
+        ok: false,
+        failure: { kind: 'missing', message: 'the plugin bad has no skills directory' },
+      })
+    }
   }
 })
 
