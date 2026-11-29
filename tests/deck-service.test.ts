@@ -8387,3 +8387,168 @@ test('the Deck service frames stdin on LF alone across split UTF-8 and CRLF chun
   })
   assert.equal(await exited, 0)
 })
+
+test('concurrent deck_tasks reads share one gh call and a slower earlier read never poisons or clears a newer refresh cache', { timeout: 10_000 }, async t => {
+  const dir = await configured()
+  const ghDir = await realpath(await mkdtemp(join(tmpdir(), 'deck-gh-race-')))
+  const pageOf = (nodes: object[]) => [
+    {
+      data: {
+        repository: { nameWithOwner: thisRepository, issues: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } },
+      },
+    },
+  ]
+  const scriptPath = join(ghDir, 'gh-race.mjs')
+  await writeFile(
+    scriptPath,
+    `import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const dir = process.env.FAKE_GH_DIR
+const countFile = join(dir, 'count')
+const callsFile = join(dir, 'calls.log')
+const index = existsSync(countFile) ? Number(readFileSync(countFile, 'utf8')) + 1 : 1
+writeFileSync(countFile, String(index))
+appendFileSync(callsFile, JSON.stringify({ index, args: process.argv.slice(2) }) + '\\n')
+writeFileSync(join(dir, 'started-' + index), '')
+
+const waitFile = join(dir, 'wait-' + index)
+const releaseFile = join(dir, 'release-' + index)
+if (existsSync(waitFile)) {
+  const deadline = Date.now() + 5000
+  while (!existsSync(releaseFile) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
+const answer = JSON.parse(readFileSync(join(dir, 'answer-' + index + '.json'), 'utf8'))
+if (answer.stdout !== undefined) process.stdout.write(JSON.stringify(answer.stdout))
+if (answer.stderr !== undefined) process.stderr.write(answer.stderr)
+process.exitCode = answer.exitCode ?? 0
+`,
+  )
+  await writeFile(join(ghDir, 'gh'), `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, { mode: 0o755 })
+  const waitFor = async (file: string) => {
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline) {
+      try {
+        await readFile(file)
+        return
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    throw new Error(`Timed out waiting for ${file}`)
+  }
+  const ghCalls = async () =>
+    (await readFile(join(ghDir, 'calls.log'), 'utf8'))
+      .split('\n')
+      .filter(line => line !== '')
+      .map(line => JSON.parse(line))
+
+  // Call 1 (slow, gated) returns #3 OPEN; Call 2 (fast refresh) returns #3 CLOSED.
+  await writeFile(join(ghDir, 'wait-1'), '')
+  await writeFile(join(ghDir, 'answer-1.json'), JSON.stringify({ stdout: pageOf([issue({ number: 3 })]) }))
+  await writeFile(
+    join(ghDir, 'answer-2.json'),
+    JSON.stringify({ stdout: pageOf([issue({ number: 3, state: 'CLOSED', closedAt: '2026-11-12T09:00:00Z' })]) }),
+  )
+
+  const clock = await fakeClock(1_000_000)
+  const deck = startDeck(dir, { HOME: await home(), PATH: ghDir, FAKE_GH_DIR: ghDir, ...clock.env })
+  t.after(deck.stop)
+
+  // Two concurrent non-refresh reads coalesce onto Call 1 (only one gh process).
+  const slowA = deck.callTool('deck_tasks')
+  await waitFor(join(ghDir, 'started-1'))
+  const slowB = deck.callTool('deck_tasks')
+
+  // While Call 1 is still in flight, refresh: true starts Call 2 and settles the cache with #3 CLOSED.
+  const refreshed = await deck.callTool('deck_tasks', { refresh: true })
+  assert.deepEqual(numbers(refreshed.structuredContent.groups.done), [3])
+  assert.equal((await ghCalls()).length, 2)
+
+  // Now Call 1 finishes late with stale #3 OPEN; it must not poison the cache.
+  await writeFile(join(ghDir, 'release-1'), '')
+  const [resA, resB] = await Promise.all([slowA, slowB])
+  assert.deepEqual(numbers(resA.structuredContent.groups.ready), [3])
+  assert.deepEqual(numbers(resB.structuredContent.groups.ready), [3])
+
+  const cached = await deck.callTool('deck_tasks')
+  assert.deepEqual(numbers(cached.structuredContent.groups.done), [3])
+  assert.equal((await ghCalls()).length, 2)
+
+  // Past cache expiry: a slower earlier read that FAILS after a newer refresh succeeds must not clear the cache.
+  await clock.set(1_020_000)
+  await writeFile(join(ghDir, 'wait-3'), '')
+  await writeFile(join(ghDir, 'answer-3.json'), JSON.stringify({ exitCode: 1, stderr: 'error connecting to api.github.com\n' }))
+  await writeFile(join(ghDir, 'answer-4.json'), JSON.stringify({ stdout: pageOf([issue({ number: 5 })]) }))
+
+  const slowFail = deck.callTool('deck_tasks')
+  await waitFor(join(ghDir, 'started-3'))
+  const freshOk = await deck.callTool('deck_tasks', { refresh: true })
+  assert.deepEqual(numbers(freshOk.structuredContent.groups.ready), [5])
+
+  await writeFile(join(ghDir, 'release-3'), '')
+  const failedResult = await slowFail
+  assert.equal(failedResult.structuredContent.ok, false)
+  assert.equal(failedResult.structuredContent.failure.kind, 'offline')
+
+  const stillCached = await deck.callTool('deck_tasks')
+  assert.equal(stillCached.structuredContent.ok, true)
+  assert.deepEqual(numbers(stillCached.structuredContent.groups.ready), [5])
+  assert.equal((await ghCalls()).length, 4)
+})
+
+test('deck_tasks turns empty, null-repository, and invalid-JSON GraphQL answers into a failed Task Source answer', async t => {
+  const dir = await configured()
+  const gh = await fakeGh()
+  const deck = startDeck(dir, { HOME: await home(), ...gh.env })
+  t.after(deck.stop)
+
+  const cases: { name: string; raw: string; match: RegExp }[] = [
+    {
+      name: 'single object with null repository and GraphQL error',
+      raw: JSON.stringify({ data: { repository: null }, errors: [{ message: 'Could not resolve to a Repository' }] }),
+      match: /Could not resolve to a Repository/,
+    },
+    {
+      name: 'slurped page with null repository and GraphQL error',
+      raw: JSON.stringify([{ data: { repository: null }, errors: [{ message: 'Repository moved permanently' }] }]),
+      match: /Repository moved permanently/,
+    },
+    {
+      name: 'empty page list',
+      raw: '[]',
+      match: /empty/i,
+    },
+    {
+      name: 'null repository without errors',
+      raw: JSON.stringify([{ data: { repository: null } }]),
+      match: /repository/i,
+    },
+    {
+      name: 'invalid JSON',
+      raw: '{ not json',
+      match: /JSON/i,
+    },
+  ]
+
+  // Replace fake-gh wrapper with one emitting raw stdout from raw.txt so invalid JSON can be tested too.
+  const rawScript = join(gh.env.PATH, 'gh-raw.mjs')
+  await writeFile(
+    rawScript,
+    `import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+process.stdout.write(readFileSync(join(process.env.FAKE_GH_DIR, 'raw.txt'), 'utf8'))
+`,
+  )
+  await writeFile(join(gh.env.PATH, 'gh'), `#!/bin/sh\nexec "${process.execPath}" "${rawScript}" "$@"\n`, { mode: 0o755 })
+
+  for (const item of cases) {
+    await writeFile(join(gh.env.PATH, 'raw.txt'), item.raw)
+    const result = await deck.callTool('deck_tasks', { refresh: true })
+    assert.equal(result.isError, false, item.name)
+    assert.equal(result.structuredContent.ok, false, item.name)
+    assert.equal(result.structuredContent.failure.kind, 'failed', item.name)
+    assert.match(result.structuredContent.failure.message, item.match, item.name)
+  }
+})

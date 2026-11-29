@@ -539,6 +539,84 @@ type ViewedIssue = {
   assignees: { login: string }[]
 }
 
+type GraphqlPage = {
+  data?: {
+    repository?: {
+      nameWithOwner?: unknown
+      issues?: { nodes?: unknown } | null
+    } | null
+  } | null
+  errors?: unknown
+}
+
+const graphqlErrors = (payload: unknown): string[] => {
+  if (typeof payload !== 'object' || payload === null || !Array.isArray((payload as GraphqlPage).errors)) {
+    return []
+  }
+
+  return ((payload as GraphqlPage).errors as unknown[])
+    .map(error =>
+      typeof error === 'object' && error !== null && typeof (error as { message?: unknown }).message === 'string'
+        ? (error as { message: string }).message.trim()
+        : '',
+    )
+    .filter(message => message !== '')
+}
+
+const parseGraphqlPages = (stdout: string): { identity: string; nodes: IssueNode[] } => {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(stdout)
+  } catch (error: any) {
+    throw new TaskSourceError('failed', `gh returned invalid JSON: ${error.message}`)
+  }
+  if (!Array.isArray(parsed)) {
+    const messages = graphqlErrors(parsed)
+    throw new TaskSourceError(
+      'failed',
+      messages.length > 0
+        ? `GitHub GraphQL error: ${messages.join('; ')}`
+        : 'gh returned an unexpected GraphQL response: expected a list of pages',
+    )
+  }
+  if (parsed.length === 0) {
+    throw new TaskSourceError('failed', 'gh returned an empty GraphQL response')
+  }
+  const nodes: IssueNode[] = []
+  let identity: string | undefined
+  for (const page of parsed) {
+    const data = typeof page === 'object' && page !== null ? (page as GraphqlPage).data : undefined
+    const repository = typeof data === 'object' && data !== null ? data.repository : undefined
+    const nameWithOwner =
+      typeof repository === 'object' && repository !== null && typeof repository.nameWithOwner === 'string'
+        ? repository.nameWithOwner
+        : undefined
+    const pageNodes =
+      typeof repository === 'object' &&
+      repository !== null &&
+      typeof repository.issues === 'object' &&
+      repository.issues !== null &&
+      Array.isArray(repository.issues.nodes)
+        ? (repository.issues.nodes as IssueNode[])
+        : undefined
+    if (nameWithOwner === undefined || nameWithOwner === '' || pageNodes === undefined) {
+      const messages = parsed.flatMap(graphqlErrors)
+      throw new TaskSourceError(
+        'failed',
+        messages.length > 0
+          ? `GitHub GraphQL error: ${messages.join('; ')}`
+          : 'gh returned a GraphQL response without repository issues',
+      )
+    }
+    identity ??= nameWithOwner
+    for (const node of pageNodes) {
+      nodes.push(node)
+    }
+  }
+
+  return { identity: identity!, nodes }
+}
+
 export const githubIssues = (workspace: string): TaskSource => ({
   readOne: async number => {
     const stdout = await gh(workspace, [
@@ -577,13 +655,8 @@ export const githubIssues = (workspace: string): TaskSource => ({
       '-f',
       `query=${QUERY}`,
     ])
-    const pages: { data: { repository: { nameWithOwner: string; issues: { nodes: IssueNode[] } } } }[] =
-      JSON.parse(stdout)
-
-    const identity = pages[0]!.data.repository.nameWithOwner
-    const tasks = pages
-      .flatMap(page => page.data.repository.issues.nodes)
-      .map(node => {
+    const { identity, nodes } = parseGraphqlPages(stdout)
+    const tasks = nodes.map(node => {
         // A parent or blocker in another repository is not this
         // repository's issue of the same number; it is taken as if GitHub
         // had not given it.

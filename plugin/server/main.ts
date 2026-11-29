@@ -42,29 +42,65 @@ const workspace = workspaceAt(process.cwd())
 
 // The last read of the Task Source, answered again to a read that does not
 // ask for a fresh one for this long from the time it ended; it is fetched
-// as of the time it began. A read that fails empties it: the read after it
-// reaches the Task Source again instead of answering with what was read
-// before the failure. Occupancy is not cached: every answer has it as the
-// local state holds it then, whichever Session recorded it.
+// as of the time it began. A read that fails empties it unless a newer read
+// has already settled: the read after it reaches the Task Source again
+// instead of answering with what was read before the failure. Occupancy is
+// not cached: every answer has it as the local state holds it then,
+// whichever Session recorded it.
 const TASKS_CACHE_MS = 15_000
-let cachedRead: { source: SourceRead; fetchedAt: number; endedAt: number } | undefined
+type CachedRead = { source: SourceRead; fetchedAt: number; endedAt: number }
+let cachedRead: CachedRead | undefined
+let readGeneration = 0
+let settledGeneration = 0
+let inFlight: { generation: number; read: Promise<CachedRead> } | undefined
 
 // The Task Source's identity as the last read named it. It outlives the
 // cache: a report is kept by it while the Task Source cannot be read.
 let knownIdentity: string | undefined
 
 // The Task Source as read last, or read now when `refresh` asks for it or
-// the cache is too old. Throws a TaskSourceError.
-const readSource = async (refresh: boolean) => {
+// the cache is too old. Concurrent non-refresh reads share the read already
+// under way; an older read finishing after a newer one never overwrites or
+// empties the cache it settled. Throws a TaskSourceError.
+const readSource = (refresh: boolean): Promise<CachedRead> => {
   const now = Date.now()
-  if (refresh || cachedRead === undefined || now - cachedRead.endedAt >= TASKS_CACHE_MS) {
-    cachedRead = undefined
-    const source = await githubIssues(workspace).read()
-    cachedRead = { source, fetchedAt: now, endedAt: Date.now() }
-    knownIdentity = cachedRead.source.identity
+  if (!refresh) {
+    if (inFlight !== undefined) {
+      return inFlight.read
+    }
+    if (cachedRead !== undefined && now - cachedRead.endedAt < TASKS_CACHE_MS) {
+      return Promise.resolve(cachedRead)
+    }
   }
+  const generation = ++readGeneration
+  const read: Promise<CachedRead> = (async () => {
+    try {
+      const source = await githubIssues(workspace).read()
+      const result: CachedRead = { source, fetchedAt: now, endedAt: Date.now() }
+      if (generation > settledGeneration) {
+        cachedRead = result
+        settledGeneration = generation
+        knownIdentity = source.identity
+      } else {
+        knownIdentity ??= source.identity
+      }
 
-  return cachedRead
+      return result
+    } catch (error) {
+      if (generation > settledGeneration) {
+        cachedRead = undefined
+        settledGeneration = generation
+      }
+      throw error
+    } finally {
+      if (inFlight?.generation === generation) {
+        inFlight = undefined
+      }
+    }
+  })()
+  inFlight = { generation, read }
+
+  return read
 }
 
 // The Tasks of a read, with the Occupancies of its open Tasks, Orphaned or
