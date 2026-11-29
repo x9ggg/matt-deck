@@ -51,10 +51,11 @@ const resolveDirectory = (path: string, workspace: string, home: string) =>
 // The `key: value` fields of a frontmatter's lines. A value written as a
 // block (`>` or `|`, then indented lines) is read as one line: the Pane lists
 // a description on one; an unindented comment line ends it.
-// A name is read as Codex reads it in four more ways: unquoted, from a space
+// A name is read as Codex reads it in five more ways: unquoted, from a space
 // or tab and `#` on it is a comment; `~` or null, or quoted blanks, is none written;
 // quoted, `''` in single quotes is `'`, and `\"` and `\\` in double quotes
-// are `"` and `\`.
+// are `"` and `\`; quoted, it is trimmed of Rust's whitespace at both ends and
+// joined at single spaces.
 const fieldsOf = (lines: string[]) => {
   const fields: Record<string, string> = {}
   let block: string | undefined
@@ -92,6 +93,12 @@ const fieldsOf = (lines: string[]) => {
             : quote === '"' && quoted
               ? name.replace(/\\(["\\])/g, '$1')
               : name
+        // Codex trims a quoted name of what Rust takes for whitespace at both
+        // ends, U+0085 among it and a byte order mark not, and joins it at
+        // single spaces.
+        if (quoted) {
+          fields.name = fields.name.split(/\p{White_Space}+/u).filter(Boolean).join(' ')
+        }
         // A space YAML does not trim, as JavaScript does, makes no null.
         const raw = trimAsciiSpace(comment < 0 ? line.slice(colon + 1) : line.slice(colon + 1, colon + 1 + comment))
         if ((quoted && isRustBlank(name)) || (!quoted && (raw === '~' || raw === 'null' || raw === 'Null' || raw === 'NULL'))) {

@@ -3644,6 +3644,46 @@ test('deck_skills for Claude Code reads a name as Codex does, and calls it by th
   assert.equal(result.structuredContent.skills.find((skill: any) => skill.name === 'e-description-block-ends').description, 'Works')
 })
 
+// Quoted names Codex trims of what Rust takes for whitespace at both ends,
+// U+0085 among it and U+FEFF not, and joins at single spaces (#151), by
+// folder, with the name Codex knows each by.
+const CODEX_TRIMMED_NAMES = {
+  'q-double-both': ['name: " q1 "', 'q1'],
+  'q-single-both': ["name: ' q2 '", 'q2'],
+  'q-lead': ['name: " q3"', 'q3'],
+  'q-trail': ['name: "q4 "', 'q4'],
+  'q-nbsp': ["name: 'q5\u00a0'", 'q5'],
+  'q-ideographic': ['name: "\u3000q6"', 'q6'],
+  'q-tabs': ['name: "\tq7\t"', 'q7'],
+  'q-next-line': ['name: "q9\u0085"', 'q9'],
+  'q-escape': ['name: " p3\\"x "', 'p3"x'],
+  'q-single-escape': ["name: ' p6''x '", "p6'x"],
+  'q-inner': ['name: " q8  x "', 'q8 x'],
+  'q-inner-tab': ['name: "p1\ta"', 'p1 a'],
+  'q-byte-order-mark': ['name: "q10\ufeff"', 'q10\ufeff'],
+  'q-64': [`name: " ${'a'.repeat(64)} "`, 'a'.repeat(64)],
+}
+
+test('deck_skills reads a quoted name trimmed at both ends of what Rust takes for whitespace and joined at single spaces, as Codex does, on either host, judging its 64 characters so', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  for (const [folder, [name]] of Object.entries(CODEX_TRIMMED_NAMES)) {
+    await rawSkill(source, folder, `---\n${name}\ndescription: Works\n---\n`)
+  }
+  await rawSkill(source, 'q-65', `---\nname: " ${'b'.repeat(65)} "\ndescription: Works\n---\n`)
+  const codex = startDeck(dir, { HOME: user }, 'codex')
+  const claudeCode = startDeck(dir, { HOME: user })
+  t.after(codex.stop)
+  t.after(claudeCode.stop)
+
+  const fromCodex = Object.fromEntries((await codex.callTool('deck_skills')).structuredContent.skills.map(({ path, name, copy }: any) => [path.split('/').at(-2), [name, copy]]))
+  const fromClaudeCode = Object.fromEntries((await claudeCode.callTool('deck_skills')).structuredContent.skills.map(({ path, name }: any) => [path.split('/').at(-2), name]))
+
+  const expected = Object.fromEntries(Object.entries(CODEX_TRIMMED_NAMES).map(([folder, [, name]]) => [folder, [name, /^[A-Za-z0-9_:-]+$/.test(name!) ? 'same' : 'missing']]))
+  assert.deepEqual(fromCodex, { ...expected, 'q-65': ['b'.repeat(65), 'missing'] })
+  assert.deepEqual(fromClaudeCode, { ...Object.fromEntries(Object.entries(expected).map(([folder, [name]]) => [folder, name])), 'q-65': 'b'.repeat(65) })
+})
+
 test('deck_skill, deck_execute, deck_ask and deck_setup_survey find implement and ask-matt by the names read as Codex reads them, on either host', async t => {
   const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
   const source = join(user, '.agents', 'skills')
