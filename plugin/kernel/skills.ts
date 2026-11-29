@@ -196,9 +196,12 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
   let refused = false
   let unsure = false
   let nullDescription = false
-  // A field with a value on its line, not in flow, then an unindented comment
-  // line: an indented line of text after them, before the next field, is one
-  // YAML cannot read. (Under a quoted value no indented line is read at all.)
+  // A field with a value on its line, then an unindented comment line: an
+  // indented line of text after them, before the next field, is one YAML
+  // cannot read. A value, or an indented line, of spaces, tabs and the line
+  // breaks YAML takes (a carriage return, U+0085, the Unicode line and
+  // paragraph separators) alone is empty, or blank, to YAML. (Under a quoted
+  // value or a flow no indented line is read at all.)
   let valued = false
   let commented = false
   let brokenAfterComment = false
@@ -236,7 +239,7 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
         return false
       }
       unsure ||= !inBlock && /["'[{|>?]/.test(line)
-      brokenAfterComment ||= valued && commented
+      brokenAfterComment ||= valued && commented && /[^ \t\r\u0085\u2028\u2029]/.test(line)
       // A null goes on in what YAML takes for text, some Unicode spaces too,
       // which Codex then joins to it.
       if (lastKey === 'description' && (nullDescription ? /[^ \t]/.test(line) : !isRustBlank(line))) {
@@ -293,7 +296,7 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
     lastKey = key
     inBlock = parsed.inBlock
     allowIndent = parsed.allowIndent
-    valued = parsed.inBlock || (parsed.value !== '' && !parsed.flow)
+    valued = parsed.inBlock || /[^ \t\r\u0085\u2028\u2029]/.test(parsed.value)
     commented = false
   }
 

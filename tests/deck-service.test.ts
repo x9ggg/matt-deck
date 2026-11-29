@@ -4787,6 +4787,25 @@ test('started for Codex, deck_skills takes for a file Codex does not load one wh
     'l-empty-text': 'name: l-empty-text\nx:\n# c\n  more\ndescription: Works',
     'l-empty-list': 'name: l-empty-list\nx:\n# c\n  - a\ndescription: Works',
     'l-flow-open': 'name: l-flow-open\nx: [a,\n# c\n  b]\ndescription: Works',
+    // A value of a line break alone, a carriage return, U+0085 or a Unicode
+    // line or paragraph separator, is an empty one to YAML; an indented line
+    // of one alone is a blank line.
+    'l-value-next-line': 'name: l-value-next-line\nmetadata: \u0085\n# c\n  short-description: hi\ndescription: Works',
+    'l-value-line-separator': 'name: l-value-line-separator\nx:  \n# c\n  more\ndescription: Works',
+    'l-value-paragraph-separator': 'name: l-value-paragraph-separator\nx:  \n# c\n  - a\ndescription: Works',
+    'l-value-carriage-returns': 'name: l-value-carriage-returns\nx: \r\r\n# c\n  more\ndescription: Works',
+    'l-description-next-line': 'name: l-description-next-line\ndescription: \u0085\n# c\n  Works',
+    'l-blank-next-line': 'name: l-blank-next-line\nx: |\n  t\n# c\n  \u0085\ndescription: Works',
+    'l-blank-line-separator': 'name: l-blank-line-separator\nx: |\n  t\n# c\n   \ndescription: Works',
+    'l-blank-carriage-returns': 'name: l-blank-carriage-returns\nx: |\n  t\n# c\n  \r\r\ndescription: Works',
+    'l-blank-name-block': 'name: |\n  l-blank-name-block\n# c\n  \u0085\ndescription: Works',
+    'l-blank-plain-metadata': 'name: l-blank-plain-metadata\nx: t\n# c\n  \u0085\nmetadata:\n  a: b\ndescription: Works',
+    // The indented line may lie inside a value going on over it: a quote or
+    // a flow opened above.
+    'l-inside-quote': 'name: l-inside-quote\ndescription: Works\nz:\n  k: "a\nx: t\n# c\n  more"',
+    'l-inside-flow': 'name: l-inside-flow\ndescription: Works\nz: [a, "b]\nx: t\n# c\n  more"]',
+    // A comment line above a field is no comment line after it.
+    'l-comment-before': '# c\nname: l-comment-before\ndescription: Works\n  on and on',
   }
   for (const [folder, frontmatter] of Object.entries({ ...refused, ...loaded })) {
     await rawSkill(source, folder, `---\n${frontmatter}\n---\n`)
