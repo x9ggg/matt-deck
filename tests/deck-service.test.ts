@@ -684,6 +684,317 @@ test('deck_setup_survey still finds other copies when ~/.agents/skills itself ca
   }
 })
 
+test('deck_setup_survey inspects only the first in-scope install record of a plugin and omits it without falling through when that record is unusable, on either host', async t => {
+  const firstRecords: [string, (user: string) => Promise<string>, boolean?][] = [
+    ['missing directory', async user => join(user, 'missing')],
+    [
+      'link loop',
+      async user => {
+        await symlink(join(user, 'loop'), join(user, 'loop'))
+        return join(user, 'loop')
+      },
+    ],
+    [
+      'readable skills without ask-matt',
+      async user => {
+        const first = join(user, 'no-ask-matt')
+        await skill(join(first, 'skills'), 'tdd')
+        return first
+      },
+    ],
+    [
+      'ask-matt/SKILL.md is a directory',
+      async user => {
+        const first = join(user, 'skill-dir')
+        await mkdir(join(first, 'skills', 'ask-matt', 'SKILL.md'), { recursive: true })
+        return first
+      },
+    ],
+    [
+      'same plugin name under two marketplace keys',
+      async user => join(user, 'missing'),
+      true,
+    ],
+  ]
+  const dir = await workspace()
+  const cases = await Promise.all(
+    firstRecords.map(async ([label, make, separateKeys]) => {
+      const user = await home()
+      const first = await make(user)
+      const second = join(user, 'second')
+      await skill(join(second, 'skills'), 'ask-matt')
+      const good = join(user, 'good')
+      await skill(join(good, 'skills'), 'ask-matt')
+      await skill(join(user, '.agents', 'skills'), 'ask-matt')
+      await skill(join(user, '.agents', 'skills'), 'implement')
+      await installedPlugins(
+        user,
+        separateKeys
+          ? {
+              'matt@first': [{ scope: 'user', installPath: first }],
+              'matt@second': [{ scope: 'user', installPath: second }],
+              'good@acme': [{ scope: 'user', installPath: good }],
+            }
+          : {
+              'matt@acme': [
+                { scope: 'user', installPath: first },
+                { scope: 'user', installPath: second },
+              ],
+              'good@acme': [{ scope: 'user', installPath: good }],
+            },
+      )
+      const claudeCode = startDeck(dir, { HOME: user })
+      const codex = startDeck(dir, { HOME: user }, 'codex')
+      t.after(claudeCode.stop)
+      t.after(codex.stop)
+
+      return { label, claudeCode, codex }
+    }),
+  )
+
+  const results = await Promise.all(
+    cases.map(async ({ label, claudeCode, codex }) => ({
+      label,
+      forClaudeCode: await claudeCode.callTool('deck_setup_survey'),
+      forCodex: await codex.callTool('deck_setup_survey'),
+    })),
+  )
+
+  for (const { label, forClaudeCode, forCodex } of results) {
+    assert.equal(forClaudeCode.isError, false, label)
+    assert.equal(forCodex.isError, false, label)
+    assert.deepEqual(
+      forClaudeCode.structuredContent.skillSources,
+      [
+        { type: 'directory', path: '~/.agents/skills' },
+        { type: 'plugin', name: 'good' },
+      ],
+      label,
+    )
+    assert.deepEqual(
+      forCodex.structuredContent.skillSources,
+      [
+        { type: 'directory', path: '~/.agents/skills', hostCallsAskMatt: true, hostCallsImplement: true },
+        { type: 'plugin', name: 'good', hostCallsAskMatt: false, hostCallsImplement: false },
+      ],
+      label,
+    )
+  }
+})
+
+test('deck_setup_survey lists a plugin with two valid in-scope install records once, marking Codex calls from the first record, on either host', async t => {
+  for (const linkFirst of [true, false]) {
+    const dir = await workspace(
+      JSON.stringify({ taskSource: { type: 'github-issues' }, skillSource: { type: 'plugin', name: 'matt' } }),
+    )
+    const user = await home()
+    const first = join(user, 'first')
+    const second = join(user, 'second')
+    await rawSkill(join(first, 'skills'), 'ask-matt', '---\nname: ask-matt\ndescription: First ask-matt.\n---\n')
+    await rawSkill(join(first, 'skills'), 'implement', '---\nname: implement\ndescription: First implement.\n---\n')
+    await rawSkill(join(second, 'skills'), 'ask-matt', '---\nname: ask-matt\ndescription: Second ask-matt.\n---\n')
+    await rawSkill(join(second, 'skills'), 'implement', '---\nname: implement\ndescription: Second implement.\n---\n')
+    // Link one record's skills under a subfolder of ~/.agents/skills so Codex
+    // finds and loads that copy while ~/.agents/skills itself is not offered.
+    await mkdir(join(user, '.agents', 'skills'), { recursive: true })
+    await symlink(join(linkFirst ? first : second, 'skills'), join(user, '.agents', 'skills', 'matt-copy'))
+    await installedPlugins(user, {
+      'matt@acme': [
+        { scope: 'user', installPath: first },
+        { scope: 'user', installPath: second },
+      ],
+    })
+    const claudeCode = startDeck(dir, { HOME: user })
+    const codex = startDeck(dir, { HOME: user }, 'codex')
+    t.after(claudeCode.stop)
+    t.after(codex.stop)
+
+    const [forClaudeCode, forCodex, listed] = await Promise.all([
+      claudeCode.callTool('deck_setup_survey'),
+      codex.callTool('deck_setup_survey'),
+      codex.callTool('deck_skills'),
+    ])
+
+    assert.equal(forClaudeCode.isError, false, `linkFirst=${linkFirst}`)
+    assert.equal(forCodex.isError, false, `linkFirst=${linkFirst}`)
+    assert.deepEqual(forClaudeCode.structuredContent.skillSources, [{ type: 'plugin', name: 'matt' }], `linkFirst=${linkFirst}`)
+    assert.deepEqual(
+      forCodex.structuredContent.skillSources,
+      [{ type: 'plugin', name: 'matt', hostCallsAskMatt: linkFirst, hostCallsImplement: linkFirst }],
+      `linkFirst=${linkFirst}`,
+    )
+    assert.deepEqual(
+      listed.structuredContent.skills.map((s: { name: string; path: string }) => [s.name, s.path]),
+      [
+        ['ask-matt', '~/first/skills/ask-matt/SKILL.md'],
+        ['implement', '~/first/skills/implement/SKILL.md'],
+      ],
+      `linkFirst=${linkFirst}`,
+    )
+  }
+})
+
+test('deck_setup_survey skips another project\'s install record so a later user record is still offered and read by deck_skills, on either host', async t => {
+  for (const [label, makeOther] of [
+    [
+      'other project holds no ask-matt',
+      async (user: string) => {
+        const elsewhere = join(user, 'elsewhere')
+        await skill(join(elsewhere, 'skills'), 'other')
+        return elsewhere
+      },
+    ],
+    [
+      'other project is a link loop',
+      async (user: string) => {
+        await symlink(join(user, 'loop'), join(user, 'loop'))
+        return join(user, 'loop')
+      },
+    ],
+  ] as const) {
+    const dir = await workspace(
+      JSON.stringify({ taskSource: { type: 'github-issues' }, skillSource: { type: 'plugin', name: 'matt' } }),
+    )
+    const user = await home()
+    const elsewhere = await makeOther(user)
+    const second = join(user, 'second')
+    await skill(join(second, 'skills'), 'ask-matt')
+    await installedPlugins(user, {
+      'matt@acme': [
+        { scope: 'project', projectPath: '/somewhere/else', installPath: elsewhere },
+        { scope: 'user', installPath: second },
+      ],
+    })
+    const claudeCode = startDeck(dir, { HOME: user })
+    const codex = startDeck(dir, { HOME: user }, 'codex')
+    t.after(claudeCode.stop)
+    t.after(codex.stop)
+
+    const [forClaudeCode, forCodex, skillsClaudeCode, skillsCodex] = await Promise.all([
+      claudeCode.callTool('deck_setup_survey'),
+      codex.callTool('deck_setup_survey'),
+      claudeCode.callTool('deck_skills'),
+      codex.callTool('deck_skills'),
+    ])
+
+    assert.equal(forClaudeCode.isError, false, label)
+    assert.equal(forCodex.isError, false, label)
+    assert.deepEqual(forClaudeCode.structuredContent.skillSources, [{ type: 'plugin', name: 'matt' }], label)
+    assert.deepEqual(
+      forCodex.structuredContent.skillSources,
+      [{ type: 'plugin', name: 'matt', hostCallsAskMatt: false, hostCallsImplement: false }],
+      label,
+    )
+    for (const listed of [skillsClaudeCode, skillsCodex]) {
+      assert.equal(listed.isError, false, label)
+      assert.deepEqual(
+        listed.structuredContent.skills.map((s: { name: string; path: string }) => [s.name, s.path]),
+        [['ask-matt', '~/second/skills/ask-matt/SKILL.md']],
+        label,
+      )
+    }
+  }
+})
+
+test('deck_setup_survey omits a directory or plugin candidate whose ask-matt/SKILL.md is a directory, unreadable file, or FIFO without hanging, on either host', { timeout: 10_000 }, async t => {
+  const shapes: [string, (target: string) => Promise<void>][] = [
+    ['directory', async target => { await mkdir(target, { recursive: true }) }],
+    [
+      'FIFO',
+      async target => {
+        await exec('mkfifo', [target])
+      },
+    ],
+  ]
+  if (process.getuid?.() !== 0) {
+    shapes.push([
+      'unreadable file',
+      async target => {
+        await writeFile(target, '---\nname: ask-matt\ndescription: Hidden.\n---\n')
+        await chmod(target, 0o000)
+        t.after(() => chmod(target, 0o644))
+      },
+    ])
+  }
+  const dir = await workspace()
+
+  // Directory candidates (~/.claude/skills and ~/.agents/skills) beside good plugin.
+  for (const dirRel of ['.claude', '.agents']) {
+    for (const [shape, makeTarget] of shapes) {
+      const user = await home()
+      const askDir = join(user, dirRel, 'skills', 'ask-matt')
+      await mkdir(askDir, { recursive: true })
+      await makeTarget(join(askDir, 'SKILL.md'))
+      const good = join(user, 'good')
+      await skill(join(good, 'skills'), 'ask-matt')
+      await installedPlugins(user, { 'good@acme': [{ scope: 'user', installPath: good }] })
+      const claudeCode = startDeck(dir, { HOME: user })
+      const codex = startDeck(dir, { HOME: user }, 'codex')
+      t.after(claudeCode.stop)
+      t.after(codex.stop)
+
+      const [forClaudeCode, forCodex] = await Promise.all([
+        claudeCode.callTool('deck_setup_survey'),
+        codex.callTool('deck_setup_survey'),
+      ])
+
+      const label = `~/${dirRel}/skills ask-matt/SKILL.md ${shape}`
+      assert.equal(forClaudeCode.isError, false, label)
+      assert.equal(forCodex.isError, false, label)
+      assert.deepEqual(forClaudeCode.structuredContent.skillSources, [{ type: 'plugin', name: 'good' }], label)
+      assert.deepEqual(
+        forCodex.structuredContent.skillSources,
+        [{ type: 'plugin', name: 'good', hostCallsAskMatt: false, hostCallsImplement: false }],
+        label,
+      )
+    }
+  }
+
+  // Plugin candidates beside ~/.agents/skills and good plugin.
+  for (const [shape, makeTarget] of shapes) {
+    const user = await home()
+    const bad = join(user, 'bad')
+    await mkdir(join(bad, 'skills', 'ask-matt'), { recursive: true })
+    await makeTarget(join(bad, 'skills', 'ask-matt', 'SKILL.md'))
+    const good = join(user, 'good')
+    await skill(join(good, 'skills'), 'ask-matt')
+    await skill(join(user, '.agents', 'skills'), 'ask-matt')
+    await installedPlugins(user, {
+      'bad@acme': [{ scope: 'user', installPath: bad }],
+      'good@acme': [{ scope: 'user', installPath: good }],
+    })
+    const claudeCode = startDeck(dir, { HOME: user })
+    const codex = startDeck(dir, { HOME: user }, 'codex')
+    t.after(claudeCode.stop)
+    t.after(codex.stop)
+
+    const [forClaudeCode, forCodex] = await Promise.all([
+      claudeCode.callTool('deck_setup_survey'),
+      codex.callTool('deck_setup_survey'),
+    ])
+
+    const label = `plugin ask-matt/SKILL.md ${shape}`
+    assert.equal(forClaudeCode.isError, false, label)
+    assert.equal(forCodex.isError, false, label)
+    assert.deepEqual(
+      forClaudeCode.structuredContent.skillSources,
+      [
+        { type: 'directory', path: '~/.agents/skills' },
+        { type: 'plugin', name: 'good' },
+      ],
+      label,
+    )
+    assert.deepEqual(
+      forCodex.structuredContent.skillSources,
+      [
+        { type: 'directory', path: '~/.agents/skills', hostCallsAskMatt: true, hostCallsImplement: false },
+        { type: 'plugin', name: 'good', hostCallsAskMatt: false, hostCallsImplement: false },
+      ],
+      label,
+    )
+  }
+})
+
 test('started for Codex, deck_setup_survey also finds the copies of Matt skills in the Workspace\'s Codex skill directories', async t => {
   const dir = await workspace()
   const user = await home()

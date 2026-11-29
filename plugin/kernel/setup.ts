@@ -1,6 +1,6 @@
 // Task kernel: what the configure skill needs to know before it asks the
 // user anything.
-import { readdir, readFile, realpath } from 'node:fs/promises'
+import { open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import { readProjectConfig } from './config.ts'
@@ -105,17 +105,37 @@ const hostCallsOf = async (
   }
 }
 
+// Resolves `path` when it is a readable regular file, following links. Checking
+// `stat` before opening keeps a FIFO or device from blocking the survey.
+const readableFile = async (path: string): Promise<string | undefined> => {
+  try {
+    const resolved = await realpath(path)
+    if (!(await stat(resolved)).isFile()) {
+      return undefined
+    }
+    const handle = await open(resolved, 'r')
+    await handle.close()
+
+    return resolved
+  } catch {
+    return undefined
+  }
+}
+
 // Every copy of Matt skills found on this machine, each once: a directory
 // linking its skills from another one is the same copy, named where it was
 // found first. `hostDirectories` are where the host finds skills itself,
 // offered after the user-level ones, written as a Skill Source's path is:
-// `~/...` under the home, or relative to the Workspace. With
-// `markHostCalls`, a copy is the same only when its ask-matt files and its
-// implement files, known by the names their files give, are too, as sets
-// with links resolved; each copy also says whether the host, calling ask-matt and
-// implement by their names from those directories, calls this copy's. The
-// copies whose both it calls come first, then those whose ask-matt it calls,
-// each in the order found.
+// `~/...` under the home, or relative to the Workspace. Each candidate must
+// hold a readable regular `ask-matt/SKILL.md`; for a plugin, only its first
+// install record in scope — the one `locate` in skills.ts reads — is checked,
+// so each plugin name is listed at most once and never falls through to later
+// records. With `markHostCalls`, a copy is the same only when its ask-matt
+// files and its implement files, known by the names their files give, are too,
+// as sets with links resolved; each copy also says whether the host, calling
+// ask-matt and implement by their names from those directories, calls this
+// copy's. The copies whose both it calls come first, then those whose ask-matt
+// it calls, each in the order found.
 const findSkillSources = async (
   workspace: string,
   home: string,
@@ -126,24 +146,35 @@ const findSkillSources = async (
 
   for (const dir of [...SKILL_DIRECTORIES, ...hostDirectories]) {
     const root = dir.startsWith('~/') ? join(home, dir.slice(2)) : join(workspace, dir)
-    // A skill directory whose ask-matt file cannot be resolved, for whatever
-    // reason, is no copy; the others still are.
-    try {
-      found.push({ source: { type: 'directory', path: dir }, marker: await realpath(join(root, MARKER, 'SKILL.md')) })
-    } catch {}
+    // A skill directory whose ask-matt file cannot be resolved or is not a
+    // readable regular file, for whatever reason, is no copy; the others still
+    // are.
+    const marker = await readableFile(join(root, MARKER, 'SKILL.md'))
+    if (marker !== undefined) {
+      found.push({ source: { type: 'directory', path: dir }, marker })
+    }
   }
 
+  const seenPlugins = new Set<string>()
   for (const { name, scope, projectPath, installPath } of await installedPlugins(home)) {
     if (scope !== 'user' && projectPath !== workspace) {
       continue
     }
-    // A plugin whose skills directory or ask-matt file cannot be read, for
-    // whatever reason, is no copy; the others still are.
+    // Only the first record in scope for a plugin name — the one locate in
+    // skills.ts reads — counts; if it cannot be read or holds no readable
+    // regular ask-matt file, the plugin is omitted without falling through.
+    if (seenPlugins.has(name)) {
+      continue
+    }
+    seenPlugins.add(name)
     try {
       const files = await readdir(join(installPath, 'skills'), { recursive: true })
       const file = files.find(file => file === `${MARKER}/SKILL.md` || file.endsWith(`/${MARKER}/SKILL.md`))
       if (file !== undefined) {
-        found.push({ source: { type: 'plugin', name }, marker: await realpath(join(installPath, 'skills', file)) })
+        const marker = await readableFile(join(installPath, 'skills', file))
+        if (marker !== undefined) {
+          found.push({ source: { type: 'plugin', name }, marker })
+        }
       }
     } catch {}
   }
