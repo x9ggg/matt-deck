@@ -50,7 +50,7 @@ const resolveDirectory = (path: string, workspace: string, home: string) =>
 
 // The `key: value` fields of a frontmatter's lines. A value written as a
 // block (`>` or `|`, then indented lines) is read as one line: the Pane lists
-// a description on one; an unindented comment line under it is none of it.
+// a description on one; an unindented comment line ends it.
 // A name is read as Codex reads it in four more ways: unquoted, from a space
 // or tab and `#` on it is a comment; `~` or null, or quoted blanks, is none written;
 // quoted, `''` in single quotes is `'`, and `\"` and `\\` in double quotes
@@ -79,11 +79,15 @@ const fieldsOf = (lines: string[]) => {
             : quote === '"' && quoted
               ? name.replace(/\\(["\\])/g, '$1')
               : name
-        if ((quoted && isRustBlank(name)) || (!quoted && (name === '~' || name === 'null' || name === 'Null' || name === 'NULL'))) {
+        // A space YAML does not trim, as JavaScript does, makes no null.
+        const raw = trimAsciiSpace(comment < 0 ? line.slice(colon + 1) : line.slice(colon + 1, colon + 1 + comment))
+        if ((quoted && isRustBlank(name)) || (!quoted && (raw === '~' || raw === 'null' || raw === 'Null' || raw === 'NULL'))) {
           fields.name = ''
         }
       }
-    } else if (block !== undefined && line[0] !== '#') {
+    } else if (line[0] === '#') {
+      block = undefined
+    } else if (block !== undefined) {
       const trimmed = line.trim()
       if (trimmed !== '') {
         fields[block] = fields[block] === '' ? trimmed : `${fields[block]} ${trimmed}`

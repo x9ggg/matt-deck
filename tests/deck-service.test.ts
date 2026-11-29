@@ -3506,6 +3506,11 @@ const CODEX_READ_NAMES = {
   'n-quoted-tab': ['name: "\t"\ndescription: Works', 'n-quoted-tab'],
   'n-double-escape': ['name: "nd\\"q\\\\"\ndescription: Works', 'nd"q\\'],
   'n-single-escape': ["name: 'ns''q'\ndescription: Works", "ns'q"],
+  'n-quoted-ideographic': ['name: "\u3000"\ndescription: Works', 'n-quoted-ideographic'],
+  // A space YAML does not trim is part of the value, so no null; Codex then
+  // trims it off the name.
+  'n-null-nbsp': ['name: null\u00a0\ndescription: Works', 'null'],
+  'n-tilde-ideographic': ['name: \u3000~\ndescription: Works', '~'],
 }
 
 test('started for Codex, deck_skills reads a name as Codex does: a comment after it left out, a block\'s unindented comment line too, none written as ~, null or quoted blanks, and quotes\' escapes read', async t => {
@@ -3520,8 +3525,8 @@ test('started for Codex, deck_skills reads a name as Codex does: a comment after
 
   const result = await deck.callTool('deck_skills')
 
-  // A name holding a quote is one $ cannot call.
-  const expected = Object.values(CODEX_READ_NAMES).map(([, name]) => [name, /['"\\]/.test(name!) ? 'missing' : 'same'])
+  // A name holding a character $ does not take is one it cannot call.
+  const expected = Object.values(CODEX_READ_NAMES).map(([, name]) => [name, /^[A-Za-z0-9_:-]+$/.test(name!) ? 'same' : 'missing'])
   assert.deepEqual(copies(result), [...expected, ['d-block-comment', 'same']].sort((a, b) => (a[0]! < b[0]! ? -1 : 1)))
   assert.equal(result.structuredContent.skills.find((skill: any) => skill.name === 'd-block-comment').description, 'Works')
 })
@@ -3539,6 +3544,9 @@ test('deck_skills for Claude Code reads a name as Codex does, and calls it by th
     'e-nullable': ['name: nullable\ndescription: Works', 'nullable'],
     'e-quoted-tilde': ['name: "~"\ndescription: Works', '~'],
     'e-description-comment': ['name: e-description-comment\ndescription: Works # c', 'e-description-comment'],
+    // An unindented comment line ends the block: what follows it is no part.
+    'e-block-ends': ['name: |\n  eb\n# c\n  more\ndescription: Works', 'eb'],
+    'e-description-block-ends': ['name: e-description-block-ends\ndescription: |\n  Works\n# c\n  more', 'e-description-block-ends'],
   }
   for (const [folder, [frontmatter]] of Object.entries(asBefore)) {
     await rawSkill(source, folder, `---\n${frontmatter}\n---\n`)
@@ -3553,6 +3561,32 @@ test('deck_skills for Claude Code reads a name as Codex does, and calls it by th
     [...Object.values(CODEX_READ_NAMES), ...Object.values(asBefore)].map(([, name]) => [name, `/${name}`]).sort((a, b) => (a[0]! < b[0]! ? -1 : 1)),
   )
   assert.equal(result.structuredContent.skills.find((skill: any) => skill.name === 'e-description-comment').description, 'Works # c')
+  assert.equal(result.structuredContent.skills.find((skill: any) => skill.name === 'e-description-block-ends').description, 'Works')
+})
+
+test('deck_skill, deck_execute, deck_ask and deck_setup_survey find implement and ask-matt by the names read as Codex reads them, on either host', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  await rawSkill(source, 'implement', '---\nname: implement # starts a Task\ndescription: Starts a Task.\n---\n')
+  await rawSkill(source, 'ask-matt', '---\nname: |\n  ask-matt\n# the next step\ndescription: Asks for the next step.\n---\n')
+  const gh = await fakeGh()
+  await gh.issues([issue({ number: 7, title: 'Something', labels: ['ready-for-agent'] })])
+  const claudeCode = startDeck(dir, { ...gh.env, HOME: user })
+  const codex = startDeck(dir, { ...gh.env, HOME: user }, 'codex')
+  t.after(claudeCode.stop)
+  t.after(codex.stop)
+
+  for (const [deck, prefix] of [[claudeCode, '/'], [codex, '$']] as const) {
+    const read = await deck.callTool('deck_skill', { name: 'implement' })
+    const executed = await deck.callTool('deck_execute', { task: 7 })
+    const asked = await deck.callTool('deck_ask')
+    assert.equal(read.structuredContent.ok, true, prefix)
+    assert.equal(read.structuredContent.skill.name, 'implement', prefix)
+    assert.deepEqual(executed.structuredContent, { ok: true, prompt: executePrompt(`${prefix}implement`, 7) })
+    assert.equal(asked.structuredContent.call, `${prefix}ask-matt`)
+  }
+  const surveyed = await codex.callTool('deck_setup_survey')
+  assert.deepEqual([surveyed.structuredContent.existing.hostCallsAskMatt, surveyed.structuredContent.existing.hostCallsImplement], [true, true])
 })
 
 test('deck_skills calls the skills of a plugin Skill Source with the plugin prefix, from every folder of it', async t => {
