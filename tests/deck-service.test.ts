@@ -8285,3 +8285,105 @@ test('local state runs in WAL mode so read-only tools read cleanly while a write
     assert.equal(read.structuredContent.recommendation.nextStep, `步骤 ${index}`)
   }
 })
+
+test('the Deck service reads a tools/call holding unescaped U+2028 and U+2029 without splitting it', { timeout: 5_000 }, async t => {
+  const dir = await configured()
+  const deck = startDeck(dir, { HOME: await home() })
+  t.after(deck.stop)
+
+  const nextStep = '第一行\u2028第二行\u2029第三行'
+  const reason = '原因\u2028含段落分隔\u2029字符'
+  const saved = await deck.callTool('deck_recommend', {
+    requestId: 'unicode-sep',
+    task: 3,
+    nextStep,
+    skill: '/tdd',
+    reason,
+    blockers: '',
+  })
+
+  assert.equal(saved.isError, false)
+  const read = await deck.callTool('deck_recommendation', { requestId: 'unicode-sep' })
+  assert.deepEqual(read.structuredContent, {
+    found: true,
+    recommendation: { task: 3, nextStep, skill: '/tdd', reason, blockers: '' },
+  })
+})
+
+test('the Deck service frames stdin on LF alone across split UTF-8 and CRLF chunks, notifications, invalid JSON and EOF', { timeout: 5_000 }, async t => {
+  const dir = await configured()
+  const child = spawn(process.execPath, [SERVER, '--host', 'claude-code'], {
+    cwd: dir,
+    env: { ...process.env, HOME: await home() },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  })
+  t.after(() => child.kill('SIGKILL'))
+
+  const replies: any[] = []
+  let unread = ''
+  let wake: (() => void) | undefined
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    const lines = (unread + chunk).split('\n')
+    unread = lines.pop()!
+    for (const line of lines.filter(each => each !== '')) {
+      replies.push(JSON.parse(line))
+      wake?.()
+      wake = undefined
+    }
+  })
+  const nextReply = async () => {
+    while (replies.length === 0) {
+      await new Promise<void>(resolve => {
+        wake = resolve
+      })
+    }
+    return replies.shift()!
+  }
+
+  // Notification needs no reply; invalid JSON answers -32700 Parse error.
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\r\n`)
+  child.stdin.write('{ not json\n')
+  assert.deepEqual(await nextReply(), { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
+
+  // Split right inside the 3-byte UTF-8 sequence of U+2028 (e2 80 a8), and split CRLF across chunks.
+  const nextStep = 'a\u2028b\u2029c'
+  const callBytes = Buffer.from(
+    `${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'deck_recommend',
+        arguments: { requestId: 'chunked', task: 5, nextStep, skill: '/tdd', reason: 'ok', blockers: '' },
+      },
+    })}\r\n`,
+    'utf8',
+  )
+  const sepAt = callBytes.indexOf(Buffer.from([0xe2, 0x80, 0xa8]))
+  assert.ok(sepAt > 0)
+  child.stdin.write(callBytes.subarray(0, sepAt + 2))
+  child.stdin.write(callBytes.subarray(sepAt + 2, callBytes.length - 1))
+  child.stdin.write(callBytes.subarray(callBytes.length - 1))
+
+  const saved = await nextReply()
+  assert.equal(saved.id, 1)
+  assert.equal(saved.result.isError, false)
+
+  // Final non-empty message without a trailing LF is still answered before EOF exit.
+  const exited = new Promise<number | null>(resolve => child.once('exit', code => resolve(code)))
+  child.stdin.end(
+    JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'deck_recommendation', arguments: { requestId: 'chunked' } },
+    }),
+  )
+  const read = await nextReply()
+  assert.equal(read.id, 2)
+  assert.deepEqual(read.result.structuredContent, {
+    found: true,
+    recommendation: { task: 5, nextStep, skill: '/tdd', reason: 'ok', blockers: '' },
+  })
+  assert.equal(await exited, 0)
+})

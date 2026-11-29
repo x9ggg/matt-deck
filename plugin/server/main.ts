@@ -7,7 +7,6 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { createInterface } from 'node:readline'
 
 import { readProjectConfig, writeProjectConfig } from '../kernel/config.ts'
 import { hookReceivedAt, receiveHookCall } from '../kernel/hook.ts'
@@ -1005,7 +1004,7 @@ const handle = async (method: string, params: any): Promise<object> => {
 
 const send = (message: object) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
 
-createInterface({ input: process.stdin }).on('line', async line => {
+const receive = async (line: string) => {
   let message
   try {
     message = JSON.parse(line)
@@ -1014,7 +1013,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     return
   }
   // Notifications (no id) need no answer.
-  if (message.id === undefined) {
+  if (message === null || typeof message !== 'object' || message.id === undefined) {
     return
   }
   try {
@@ -1022,4 +1021,26 @@ createInterface({ input: process.stdin }).on('line', async line => {
   } catch (error: any) {
     send({ id: message.id, error: { code: error.code ?? -32603, message: error.message } })
   }
-})
+}
+
+// Messages are split at newlines only, as the stdio transport writes them:
+// a JSON string may hold a Unicode line or paragraph separator (U+2028,
+// U+2029), which readline would also split at.
+let unread = ''
+process.stdin
+  .setEncoding('utf8')
+  .on('data', (chunk: string) => {
+    const lines = (unread + chunk).split('\n')
+    unread = lines.pop()!
+    for (const raw of lines) {
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+      void receive(line)
+    }
+  })
+  .on('end', () => {
+    const line = unread.endsWith('\r') ? unread.slice(0, -1) : unread
+    unread = ''
+    if (line !== '') {
+      void receive(line)
+    }
+  })
