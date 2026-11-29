@@ -7620,3 +7620,20 @@ test('deck_tasks says of each Task, Spec and Map whether it is Executable: a rea
   assert.deepEqual(executable, { 1: false, 20: false, 2: true, 3: true, 4: true, 5: true, 6: false, 7: false, 8: false, 9: false })
   assert.equal(groups.inProgress.find((each: any) => each.number === 5).isOrphaned, true)
 })
+
+test('deck_skills exposes a concise tool description covering its fields and Codex copy values on both hosts', async t => {
+  const dir = await workspace()
+  const claude = startDeck(dir)
+  const codex = startDeck(dir, {}, 'codex')
+  t.after(claude.stop)
+  t.after(codex.stop)
+
+  for (const deck of [claude, codex]) {
+    const { result: listed } = await deck.request('tools/list')
+    const skillsTool = listed.tools.find((tool: any) => tool.name === 'deck_skills')
+    assert.ok(skillsTool.description.length >= 100 && skillsTool.description.length <= 350, `length was ${skillsTool.description.length}`)
+    for (const token of ['name', 'call', 'description', 'path', 'copy', 'same', 'different', 'several', 'missing']) {
+      assert.match(skillsTool.description, new RegExp(`\\b${token}\\b`))
+    }
+  }
+})
