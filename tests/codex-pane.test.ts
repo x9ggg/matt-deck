@@ -9794,3 +9794,151 @@ test('a skill\'s text\'s "预填" that could prefill as it was pressed says "已
   await page.advance(5_000)
   assert.deepEqual([text(button()), button().disabled], ['预填', true])
 })
+
+// Entered with the focus on a control, a step has it on "返回"; gone back,
+// on that control, the one drawn since if it was drawn again (#153).
+const backOf = (document: Document) => barButton(document, '返回') as HTMLElement
+const $into = (document: Document) => document.querySelector('#into-body')
+const firstControlOf = (document: Document, panel: string) =>
+  [...document.querySelectorAll(`#${panel} button, #${panel} [data-focus]`)].find(each => each.closest('[hidden]') === null && !(each as HTMLButtonElement).disabled)
+
+test('a skill\'s "原文" pressed puts the focus on "返回", and "返回" pressed puts it back on that "原文"', async t => {
+  const page = await openSkills()
+  t.after(page.close)
+  const { document } = page
+  const raw = () => skillRowOf(document, IMPLEMENT).querySelectorAll('button')[1]!
+
+  await pressed(page, raw)
+  assert.equal(document.activeElement, backOf(document))
+  await pressed(page, () => backOf(document))
+  assert.equal(document.activeElement, raw())
+})
+
+test('a Task\'s row or a card on the wall pressed puts the focus on "返回", and "返回" pressed puts it back on that row or card', async t => {
+  for (const where of ['row', 'card']) {
+    const page = await openPage({ answer: deckAt('/work/matt-deck') })
+    t.after(page.close)
+    const { document } = page
+    if (where === 'card') await page.click(tabNamed(document, '地图'))
+    const from = () => (where === 'row' ? rowOf(document, 70) : wallCard(document, 70)!)
+
+    await pressed(page, from)
+    assert.equal(document.activeElement, backOf(document), where)
+    await pressed(page, () => backOf(document))
+    assert.equal(document.activeElement, from(), where)
+  }
+})
+
+test('drilled in from a blocker\'s row, the focus goes on "返回", then back on that row, then back on the row first entered from', async t => {
+  const page = await openPage({ answer: deckAt('/work/matt-deck') })
+  t.after(page.close)
+  const { document } = page
+  const edge = () => [...document.querySelectorAll('.dk-detail .dk-edge')].find(each => text(each)!.includes('#72'))!
+
+  await pressed(page, () => rowOf(document, 73))
+  await pressed(page, edge)
+  assert.equal(document.activeElement, backOf(document))
+  await pressed(page, () => backOf(document))
+  assert.equal(document.activeElement, edge())
+  await pressed(page, () => backOf(document))
+  assert.equal(document.activeElement, rowOf(document, 73))
+})
+
+test('gone back to a list whose row it was entered from is gone, the focus goes on the first control of the tab\'s content', async t => {
+  const tasks = structuredClone(TASKS)
+  const page = await openPage({ answer: deckAt('/work/matt-deck', true, tasks) })
+  t.after(page.close)
+  const { document } = page
+
+  await pressed(page, () => rowOf(document, 70))
+  tasks.groups.ready = tasks.groups.ready.filter((each: any) => each.number !== 70)
+  await page.click(document.querySelector('.dk-head > button'))
+  await pressed(page, () => backOf(document))
+  assert.equal(rowOf(document, 70), undefined)
+  assert.equal(document.activeElement, firstControlOf(document, 'tasks'))
+})
+
+test('entered or gone back while the window has given the focus to the Host, the page places no focus', async t => {
+  const page = await openPage({ answer: deckAt('/work/matt-deck') })
+  t.after(page.close)
+  const { document, window } = page
+
+  ;(rowOf(document, 70) as HTMLElement).focus()
+  window.dispatchEvent(new window.FocusEvent('blur'))
+  await page.click(rowOf(document, 70))
+  await pastAFrame()
+  assert.notEqual(document.activeElement, backOf(document))
+
+  window.dispatchEvent(new window.FocusEvent('focus'))
+  await page.click(backOf(document))
+  await pressed(page, () => rowOf(document, 70))
+  window.dispatchEvent(new window.FocusEvent('blur'))
+  await page.click(backOf(document))
+  await pastAFrame()
+  assert.notEqual(document.activeElement, rowOf(document, 70))
+})
+
+test('the focus put on "返回" as a step is entered stays on it as the step is read and drawn anew', async t => {
+  let title = DETAILS[70] as any
+  const page = await openPage({ answer: (name, args: any) => (name === 'deck_task' && args.number === 70 ? answered(title) : deckAt('/work/matt-deck')(name, args)) })
+  t.after(page.close)
+  const { document } = page
+
+  await pressed(page, () => rowOf(document, 70))
+  title = { ...title, title: '读到了新的标题' }
+  const before = document.querySelector('.dk-detail')
+  await page.click(document.querySelector('.dk-head > button'))
+  await pastAFrame()
+  assert.notEqual(document.querySelector('.dk-detail'), before)
+  assert.equal(document.activeElement, backOf(document))
+})
+
+test('a Task\'s detail read later than a frame keeps the focus on "返回" as it comes, and "返回" puts it back on the row\'s "详情" it was entered from', async t => {
+  const page = await openPage({ answer: (name, args: any) => (name === 'deck_task' ? undefined : deckAt('/work/matt-deck')(name, args)) })
+  t.after(page.close)
+  const { document } = page
+  const details = () => [...rowOf(document, 70).querySelectorAll('button')].find(each => text(each) === '详情')!
+
+  await pressed(page, details)
+  assert.equal(document.activeElement, backOf(document))
+  const read = page.sent.filter(message => message.params?.name === 'deck_task').at(-1)
+  await pastAFrame()
+  assert.equal(text($into(document)), '正在读取 #70…')
+  await page.respond(read, { result: answered(DETAILS[70]!) })
+  await pastAFrame()
+  assert.notEqual(text($into(document)), '正在读取 #70…')
+  assert.equal(document.activeElement, backOf(document))
+
+  await pressed(page, () => backOf(document))
+  assert.equal(document.activeElement, details())
+})
+
+test('entered with the focus on no control of the page, "返回" places none either', async t => {
+  const page = await openPage({ answer: deckAt('/work/matt-deck') })
+  t.after(page.close)
+  const { document } = page
+
+  await page.click(rowOf(document, 70))
+  await pastAFrame()
+  assert.equal(document.activeElement, document.body)
+  await page.click(backOf(document))
+  await pastAFrame()
+  assert.equal(document.activeElement, document.body)
+})
+
+test('gone back to a detail whose blocker\'s row it was entered from is gone, the focus goes on "返回"', async t => {
+  const tasks = structuredClone(TASKS)
+  const page = await openPage({ answer: deckAt('/work/matt-deck', true, tasks) })
+  t.after(page.close)
+  const { document } = page
+  const edge = () => [...document.querySelectorAll('.dk-detail .dk-edge')].find(each => text(each)!.includes('#72'))
+
+  await pressed(page, () => rowOf(document, 73))
+  await pressed(page, edge)
+  const blocked: any = tasks.groups.blocked.find((each: any) => each.number === 73)
+  blocked.blockers = blocked.blockedBy = [70]
+  await page.click(document.querySelector('.dk-head > button'))
+  await pressed(page, () => backOf(document))
+  assert.equal(edge(), undefined)
+  assert.equal(document.activeElement, backOf(document))
+})

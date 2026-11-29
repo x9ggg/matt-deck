@@ -842,26 +842,42 @@ button.dk-row{color:inherit}
   // between it and the step ('#64' of a Map View), which the way keeps.
   let into
   const chosenTab = () => tabs.find(tab => tab.getAttribute('aria-selected') === 'true').dataset.tab
+  //
+  // Entered with the focus on a control of the page, the focus goes on
+  // "返回", and back on that control as the way goes back: the one drawn
+  // since, known as `focusKey` knows it; gone or off, its row, card or
+  // skill's row; else the first control of the tab's content, or "返回" of
+  // the step gone back to. Not while the window has given the focus to the
+  // Host.
   const enter = (step, via = []) => {
+    const focused = document.activeElement
+    const from = !away && focused !== null && focused !== document.body ? focusKey(focused) : undefined
     closeTakeOver()
     closeResult()
     refocus = pressed = undefined
     into ??= { tab: chosenTab(), via, steps: [] }
-    into.steps.push({ ...step, left: window.scrollY })
+    into.steps.push({ ...step, left: window.scrollY, from })
     showPanel()
     window.scrollTo(0, 0)
+    if (from !== undefined) $('back').focus({ preventScroll: true })
     drawStep()
   }
   const back = () => {
     closeResult()
     pressed = undefined
-    const { left } = into.steps.pop()
+    const { left, from } = into.steps.pop()
     if (into.steps.length === 0) into = undefined
     showPanel()
     // What the step drew last is shown before the page scrolls to where it
     // was: a browser stops a scroll at the end of what is shown.
     drawStep()
     window.scrollTo(0, left)
+    if (from === undefined || away) return
+    const layer = into === undefined ? document.querySelector(`[data-panel="${chosenTab()}"]`) : $('into')
+    const controls = [...layer.querySelectorAll('button, [data-focus]')].filter(each => each.closest('[hidden]') === null)
+    const same = controls.find(each => focusKey(each) === from && !each.disabled)
+    const holder = controls.find(each => each.dataset.focus === from.split('/')[0] && /^(row|card|skill):/.test(each.dataset.focus))
+    ;(same ?? holder ?? (into === undefined ? controls.find(each => !each.disabled) : $('back')))?.focus({ preventScroll: true })
   }
   // What the step drew last; over it, a Task's detail holds the asking to
   // take it over, where it was asked there.
