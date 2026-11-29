@@ -4761,6 +4761,48 @@ test('started for Codex, deck_skills takes for a file Codex does not load one wh
   )
 })
 
+test('started for Codex, deck_skills takes for a file Codex does not load one where a field with a value on its line is followed by an unindented comment line and then an indented line of text, and not where only comments or blanks follow it or its value is empty or in flow', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  // Codex refuses each as invalid YAML (#152).
+  const refused = {
+    'r-name-block': 'name: |\n  r-name-block\n# c\n  more\ndescription: Works',
+    'r-name-fold': 'name: >-\n  r-name-fold\n# c\n  more\ndescription: Works',
+    'r-name-plain': 'name: r-name-plain\n# c\n  more\ndescription: Works',
+    'r-other-block': 'name: r-other-block\nx: |\n  t\n# c\n  more\ndescription: Works',
+    'r-other-plain': 'name: r-other-plain\nx: t\n# c\n  more\ndescription: Works',
+    'r-description-block': 'name: r-description-block\ndescription: |\n  Works\n# c\n  more',
+    'r-last-plain': 'name: r-last-plain\ndescription: Works\n# c\n  more',
+    'r-blank-between': 'name: |\n  r-blank-between\n\n# c\n\n  more\ndescription: Works',
+    'r-two-comments': 'name: |\n  r-two-comments\n# c\n# d\n  more\ndescription: Works',
+    'r-indented-comment-between': 'name: |\n  r-indented-comment-between\n# c\n  # d\n  more\ndescription: Works',
+    'r-field-after': 'name: |\n  r-field-after\n# c\n  x: y\ndescription: Works',
+    'r-tab-after': 'name: |\n  r-tab-after\n# c\n\tmore\ndescription: Works',
+  }
+  // Codex loads each.
+  const loaded = {
+    'l-comment-after': 'name: |\n  l-comment-after\n# c\n  # more\ndescription: Works',
+    'l-blank-after': 'name: |\n  l-blank-after\n# c\n  \ndescription: Works',
+    'l-empty-map': 'name: l-empty-map\nmetadata:\n# c\n  a: b\ndescription: Works',
+    'l-empty-text': 'name: l-empty-text\nx:\n# c\n  more\ndescription: Works',
+    'l-empty-list': 'name: l-empty-list\nx:\n# c\n  - a\ndescription: Works',
+    'l-flow-open': 'name: l-flow-open\nx: [a,\n# c\n  b]\ndescription: Works',
+  }
+  for (const [folder, frontmatter] of Object.entries({ ...refused, ...loaded })) {
+    await rawSkill(source, folder, `---\n${frontmatter}\n---\n`)
+  }
+  const deck = startDeck(dir, { HOME: user }, 'codex')
+  t.after(deck.stop)
+
+  const result = await deck.callTool('deck_skills')
+
+  const byFolder = Object.fromEntries(result.structuredContent.skills.map(({ path, copy }: any) => [path.split('/').at(-2), copy]))
+  assert.deepEqual(byFolder, {
+    ...Object.fromEntries(Object.keys(refused).map(folder => [folder, 'missing'])),
+    ...Object.fromEntries(Object.keys(loaded).map(folder => [folder, 'same'])),
+  })
+})
+
 test('started for Codex, deck_skills counts a description broken inside any other way as having one, as it cannot tell whether Codex loads it', async t => {
   const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
   const source = join(user, '.agents', 'skills')

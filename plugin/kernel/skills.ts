@@ -177,9 +177,11 @@ const simpleField = (raw: string) => {
 // interpret reliably (blank lines, comments, unindented `key: value` fields,
 // and indented continuations owned by a preceding field) and Codex refuses
 // it: `description` is absent, evaluates to Rust whitespace alone or is an
-// unquoted null (`~`, `null`, `Null`, `NULL`); `name` is written twice; or a
-// blank line opens with a tab, which YAML takes for indentation. These last
-// three it takes so only where no line may lie inside a value going on over
+// unquoted null (`~`, `null`, `Null`, `NULL`); `name` is written twice; a
+// blank line opens with a tab, which YAML takes for indentation; or a field
+// with a value on its line is followed by an unindented comment line and then,
+// before the next field, an indented line of text. These last four it takes
+// so only where no line may lie inside a value going on over
 // it: no field's value is in flow, and no indented line outside a block
 // holds a quote, `[`, `{`, `|`, `>` or `?`. Complex YAML
 // (explicit keys, flow mappings, leading indentation, escapes, duplicate
@@ -194,6 +196,12 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
   let refused = false
   let unsure = false
   let nullDescription = false
+  // A field with a value on its line, not in flow, then an unindented comment
+  // line: an indented line of text after them, before the next field, is one
+  // YAML cannot read. (Under a quoted value no indented line is read at all.)
+  let valued = false
+  let commented = false
+  let brokenAfterComment = false
   let descriptionState: 'absent' | 'blank' | 'nonblank' = 'absent'
 
   for (const line of frontmatter) {
@@ -228,6 +236,7 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
         return false
       }
       unsure ||= !inBlock && /["'[{|>?]/.test(line)
+      brokenAfterComment ||= valued && commented
       // A null goes on in what YAML takes for text, some Unicode spaces too,
       // which Codex then joins to it.
       if (lastKey === 'description' && (nullDescription ? /[^ \t]/.test(line) : !isRustBlank(line))) {
@@ -237,6 +246,7 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
     }
     if (line[0] === '#') {
       inBlock = false
+      commented = true
       continue
     }
 
@@ -283,10 +293,12 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
     lastKey = key
     inBlock = parsed.inBlock
     allowIndent = parsed.allowIndent
+    valued = parsed.inBlock || (parsed.value !== '' && !parsed.flow)
+    commented = false
   }
 
   const blankAsBefore = descriptionState === 'absent' || (descriptionState === 'blank' && !nullDescription)
-  return blankAsBefore || (!unsure && (refused || descriptionState === 'blank'))
+  return blankAsBefore || (!unsure && (refused || brokenAfterComment || descriptionState === 'blank'))
 }
 
 // The name Codex loads a skill file in `folder` by, or undefined when Codex
