@@ -3684,6 +3684,26 @@ test('deck_skills reads a quoted name trimmed at both ends of what Rust takes fo
   assert.deepEqual(fromClaudeCode, { ...Object.fromEntries(Object.entries(expected).map(([folder, [name]]) => [folder, name])), 'q-65': 'b'.repeat(65) })
 })
 
+test('deck_skill and deck_execute find implement by its quoted name trimmed, in a folder of another name, and call it by that name, on either host', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  await rawSkill(source, 'starter', '---\nname: " implement "\ndescription: Starts a Task.\n---\n')
+  const gh = await fakeGh()
+  await gh.issues([issue({ number: 7, title: 'Something', labels: ['ready-for-agent'] })])
+  const claudeCode = startDeck(dir, { ...gh.env, HOME: user })
+  const codex = startDeck(dir, { ...gh.env, HOME: user }, 'codex')
+  t.after(claudeCode.stop)
+  t.after(codex.stop)
+
+  for (const [deck, prefix] of [[claudeCode, '/'], [codex, '$']] as const) {
+    const read = await deck.callTool('deck_skill', { name: 'implement' })
+    const executed = await deck.callTool('deck_execute', { task: 7 })
+    assert.equal(read.structuredContent.ok, true, prefix)
+    assert.deepEqual([read.structuredContent.skill.name, read.structuredContent.skill.call], ['implement', `${prefix}implement`])
+    assert.deepEqual(executed.structuredContent, { ok: true, prompt: executePrompt(`${prefix}implement`, 7) })
+  }
+})
+
 test('deck_skill, deck_execute, deck_ask and deck_setup_survey find implement and ask-matt by the names read as Codex reads them, on either host', async t => {
   const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
   const source = join(user, '.agents', 'skills')
