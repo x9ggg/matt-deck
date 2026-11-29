@@ -4,7 +4,7 @@
 // a hook never received is one that may not run.
 import { statSync } from 'node:fs'
 
-import { openState, statePath } from './state.ts'
+import { hasStateTable, openState, readState, statePath } from './state.ts'
 
 // Records a call from the hook received at `now`. Two Deck services writing
 // at once keep the later time.
@@ -36,8 +36,10 @@ export const forgetHookCalls = (home: string) => {
 
 // When the last call from the hook was received, or null if none ever was.
 export const hookReceivedAt = (home: string) => {
-  const db = openState(home)
+  const db = readState(home)
+  if (db === undefined) return null
   try {
+    if (!hasStateTable(db, 'hook_calls')) return null
     const row = db.prepare('SELECT received_at FROM hook_calls').get()
     return row === undefined ? null : (row.received_at as number)
   } finally {

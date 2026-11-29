@@ -2,7 +2,7 @@
 // with the Task Snapshot it carries, and the Recommendations the agent
 // reports back, kept by request in the local state (ADR-0005).
 // Host-agnostic: it knows a Task list and a home directory.
-import { openState } from './state.ts'
+import { hasStateTable, openState, readState } from './state.ts'
 import type { Task, TaskList } from './tasks.ts'
 
 // The Tasks in a few lines for the agent: the open ones by group, the
@@ -66,8 +66,10 @@ export const saveRecommendation = (home: string, requestId: string, recommendati
 }
 
 export const readRecommendation = (home: string, requestId: string): Recommendation | undefined => {
-  const db = openState(home)
+  const db = readState(home)
+  if (db === undefined) return undefined
   try {
+    if (!hasStateTable(db, 'recommendations')) return undefined
     const row = db.prepare('SELECT recommendation FROM recommendations WHERE request_id = ?').get(requestId)
 
     return row === undefined ? undefined : JSON.parse(row.recommendation as string)

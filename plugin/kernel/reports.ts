@@ -35,11 +35,14 @@ export const saveReport = (home: string, source: string, task: number, report: R
 // Every report of the Task `task`, the first first, its Session named by
 // `nameSession` from the host its heartbeat recorded.
 export const readReports = (home: string, source: string, task: number, nameSession: NameSession) => {
-  const db = openState(home)
+  const db = readState(home)
+  if (db === undefined) return []
   try {
+    if (!hasStateTable(db, 'reports')) return []
+    const hosts = hasStateTable(db, 'session_hosts') ? 'session_hosts' : '(SELECT NULL AS session, NULL AS host)'
     return db
       .prepare(
-        'SELECT session, host, reported_at, result, evidence FROM reports LEFT JOIN session_hosts USING (session) WHERE source = ? AND task = ? ORDER BY reports.rowid',
+        `SELECT session, host, reported_at, result, evidence FROM reports LEFT JOIN ${hosts} USING (session) WHERE source = ? AND task = ? ORDER BY reports.rowid`,
       )
       .all(source, task)
       .map(row => {

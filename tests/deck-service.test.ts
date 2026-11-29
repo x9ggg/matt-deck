@@ -6234,7 +6234,11 @@ test('deck_inspect shows shared Occupancy and Orphaned status without settling o
   assert.equal(atThree.tasks.groups.inProgress.find((task: any) => task.number === 5).hasEvidence, true)
   assert.equal(atThree.tasks.groups.done[0].occupant, null)
   assert.deepEqual(await readFile(stateFile), before)
-  assert.deepEqual(await readdir(join(user, '.matt-deck')), ['deck.sqlite'])
+  const stateFiles = (await readdir(join(user, '.matt-deck'))).sort()
+  assert.deepEqual(stateFiles.filter(name => name !== 'deck.sqlite-shm' && name !== 'deck.sqlite-wal'), ['deck.sqlite'])
+  if (stateFiles.includes('deck.sqlite-wal')) {
+    assert.equal((await readFile(join(user, '.matt-deck', 'deck.sqlite-wal'))).length, 0)
+  }
 
   // Reopening it proves the inspection left the closed Task's stored Occupancy intact.
   await gh.issues([issue({ number: 9 })])
@@ -7635,5 +7639,170 @@ test('deck_skills exposes a concise tool description covering its fields and Cod
     for (const token of ['name', 'call', 'description', 'path', 'copy', 'same', 'different', 'several', 'missing']) {
       assert.match(skillsTool.description, new RegExp(`\\b${token}\\b`))
     }
+  }
+})
+
+test('deck_hook, deck_recommendation and deck_task do not create deck.sqlite when absent', async t => {
+  const user = await home()
+  const gh = await fakeGh()
+  await gh.answer({ stdout: viewed({ number: 3 }) })
+  const dir = await configured()
+  const claude = startDeck(dir, { ...gh.env, HOME: user })
+  const codex = startDeck(dir, { ...gh.env, HOME: user }, 'codex')
+  const unconfigured = startDeck(await workspace(), { ...gh.env, HOME: user }, 'codex')
+  t.after(claude.stop)
+  t.after(codex.stop)
+  t.after(unconfigured.stop)
+
+  const hook = await codex.callTool('deck_hook')
+  const hookUnconfigured = await callFrom(unconfigured, CODEX_SESSION, 'deck_hook', {})
+  const recommendation = await claude.callTool('deck_recommendation', { requestId: 'missing-request' })
+  const task = await claude.callTool('deck_task', { number: 3 })
+
+  assert.deepEqual(hook.structuredContent, { receivedAt: null })
+  assert.deepEqual(hookUnconfigured.structuredContent, { receivedAt: null })
+  assert.deepEqual(recommendation.structuredContent, { found: false })
+  assert.equal(task.structuredContent.ok, true)
+  assert.deepEqual(task.structuredContent.reports, [])
+  assert.deepEqual(await readdir(user), [])
+})
+
+test('deck_hook, deck_recommendation and deck_task read legacy rollback-journal state missing newer tables without modifying it', async t => {
+  const user = await home()
+  await mkdir(join(user, '.matt-deck'))
+  const stateFile = join(user, '.matt-deck', 'deck.sqlite')
+  const legacy = new DatabaseSync(stateFile)
+  legacy.exec('CREATE TABLE occupancies (source TEXT NOT NULL, task INTEGER NOT NULL, session TEXT NOT NULL, occupied_at INTEGER NOT NULL, PRIMARY KEY (source, task))')
+  legacy.close()
+  const before = await readFile(stateFile)
+
+  const gh = await fakeGh()
+  await gh.answer({ stdout: viewed({ number: 3 }) })
+  const dir = await configured()
+  const claude = startDeck(dir, { ...gh.env, HOME: user })
+  const codex = startDeck(dir, { ...gh.env, HOME: user }, 'codex')
+  t.after(claude.stop)
+  t.after(codex.stop)
+
+  const hook = await codex.callTool('deck_hook')
+  const recommendation = await claude.callTool('deck_recommendation', { requestId: 'missing-request' })
+  const task = await claude.callTool('deck_task', { number: 3 })
+
+  assert.deepEqual(hook.structuredContent, { receivedAt: null })
+  assert.deepEqual(recommendation.structuredContent, { found: false })
+  assert.deepEqual(task.structuredContent.reports, [])
+  assert.deepEqual(await readFile(stateFile), before)
+  assert.deepEqual(await readdir(join(user, '.matt-deck')), ['deck.sqlite'])
+
+  // A legacy database holding reports without session_hosts still serves reports.
+  const withReports = new DatabaseSync(stateFile)
+  withReports.exec(
+    'CREATE TABLE reports (source TEXT NOT NULL, task INTEGER NOT NULL, session TEXT NOT NULL, reported_at INTEGER NOT NULL, result TEXT NOT NULL, evidence TEXT NOT NULL)',
+  )
+  withReports.prepare('INSERT INTO reports VALUES (?, ?, ?, ?, ?, ?)').run('acme/shop', 3, CLAUDE_SESSION, 1000, '旧汇报', '[]')
+  withReports.close()
+  const beforeReports = await readFile(stateFile)
+
+  const withReport = await claude.callTool('deck_task', { number: 3 })
+  assert.deepEqual(withReport.structuredContent.reports, [
+    { session: CLAUDE_SESSION, sessionHost: 'claude-code', sessionShort: '3f9c21d0', reportedAt: 1000, result: '旧汇报', evidence: [] },
+  ])
+  assert.deepEqual(await readFile(stateFile), beforeReports)
+  assert.deepEqual(await readdir(join(user, '.matt-deck')), ['deck.sqlite'])
+})
+
+test('local state runs in WAL mode so read-only tools read cleanly while a writer holds a transaction, after it closes, and under concurrent multi-process access', async t => {
+  const user = await home()
+  const clock = await fakeClock(Date.UTC(2026, 10, 28, 9, 0))
+  const gh = await fakeGh()
+  await gh.issues([issue({ number: 3 })])
+  const dir = await configured()
+  const env = { ...gh.env, ...clock.env, HOME: user }
+  const codex = startDeck(dir, env, 'codex')
+  const claude = startDeck(dir, env)
+  t.after(codex.stop)
+  t.after(claude.stop)
+
+  await callFrom(codex, CODEX_SESSION, HOOK_TOOL, { prompt: '检查状态' })
+  await claude.callTool('deck_recommend', {
+    requestId: 'req-1',
+    task: 3,
+    nextStep: '先看测试。',
+    skill: '/tdd',
+    reason: '可执行。',
+    blockers: '',
+  })
+  await claude.callTool('deck_report', {
+    task: 3,
+    session: CLAUDE_SESSION,
+    result: '初次完成。',
+    evidence: [{ text: '通过', source: 'npm test' }],
+  })
+
+  // Confirm writers left a clean WAL database (-wal/-shm cleaned up on close)
+  // and read-only tools read it cleanly in that state.
+  const stateFile = join(user, '.matt-deck', 'deck.sqlite')
+  assert.deepEqual(await readdir(join(user, '.matt-deck')), ['deck.sqlite'])
+  await gh.answer({ stdout: viewed({ number: 3 }) })
+  assert.deepEqual((await codex.callTool('deck_hook')).structuredContent, { receivedAt: Date.UTC(2026, 10, 28, 9, 0) })
+  assert.deepEqual((await claude.callTool('deck_recommendation', { requestId: 'req-1' })).structuredContent, {
+    found: true,
+    recommendation: { task: 3, nextStep: '先看测试。', skill: '/tdd', reason: '可执行。', blockers: '' },
+  })
+  assert.equal((await claude.callTool('deck_task', { number: 3 })).structuredContent.reports.length, 1)
+
+  const probe = new DatabaseSync(stateFile, { readOnly: true })
+  const mode = probe.prepare('PRAGMA journal_mode').get() as { journal_mode: string }
+  probe.close()
+  assert.equal(mode.journal_mode, 'wal')
+
+  // While another writer holds BEGIN IMMEDIATE with uncommitted writes, read-only tools
+  // immediately see the last committed snapshot without blocking.
+  const writer = new DatabaseSync(stateFile)
+  t.after(() => {
+    if (writer.isOpen) writer.close()
+  })
+  writer.exec('BEGIN IMMEDIATE')
+  writer.prepare('INSERT INTO recommendations VALUES (?, ?, ?)').run(
+    'req-2',
+    JSON.stringify({ task: 3, nextStep: '提交后可见。', skill: '/tdd', reason: '测试。', blockers: '' }),
+    Date.UTC(2026, 10, 28, 9, 1),
+  )
+  writer.prepare('INSERT INTO reports VALUES (?, ?, ?, ?, ?, ?)').run('acme/shop', 3, CLAUDE_SESSION, 2000, '未提交', '[]')
+  writer.prepare('UPDATE hook_calls SET received_at = ? WHERE id = 0').run(Date.UTC(2026, 10, 28, 9, 1))
+
+  assert.deepEqual((await codex.callTool('deck_hook')).structuredContent, { receivedAt: Date.UTC(2026, 10, 28, 9, 0) })
+  assert.deepEqual((await claude.callTool('deck_recommendation', { requestId: 'req-2' })).structuredContent, { found: false })
+  assert.equal((await claude.callTool('deck_task', { number: 3 })).structuredContent.reports.length, 1)
+
+  // Once the writer commits and closes, readers see the committed writes.
+  writer.exec('COMMIT')
+  writer.close()
+  assert.deepEqual((await codex.callTool('deck_hook')).structuredContent, { receivedAt: Date.UTC(2026, 10, 28, 9, 1) })
+  assert.equal((await claude.callTool('deck_recommendation', { requestId: 'req-2' })).structuredContent.found, true)
+  assert.equal((await claude.callTool('deck_task', { number: 3 })).structuredContent.reports.length, 2)
+
+  // Concurrent reads and writes across multiple Deck services succeed cleanly.
+  const peers = Array.from({ length: 4 }, () => startDeck(dir, env))
+  for (const peer of peers) t.after(peer.stop)
+  await Promise.all([
+    ...peers.map((peer, index) =>
+      peer.callTool('deck_recommend', {
+        requestId: `concurrent-${index}`,
+        task: 3,
+        nextStep: `步骤 ${index}`,
+        skill: '/tdd',
+        reason: '并发。',
+        blockers: '',
+      }),
+    ),
+    ...peers.map(peer => peer.callTool('deck_recommendation', { requestId: 'req-1' })),
+    ...peers.map(peer => peer.callTool('deck_task', { number: 3 })),
+    codex.callTool('deck_hook'),
+  ])
+  for (let index = 0; index < peers.length; index++) {
+    const read = await claude.callTool('deck_recommendation', { requestId: `concurrent-${index}` })
+    assert.equal(read.structuredContent.found, true)
+    assert.equal(read.structuredContent.recommendation.nextStep, `步骤 ${index}`)
   }
 })
