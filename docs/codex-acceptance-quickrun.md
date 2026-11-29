@@ -396,4 +396,4 @@ printf -- '---\nname: c-dropped\nx: a: b\v\ndescription: Works\n---\nc-dropped\n
 核对 `docs/codex-manual-checklist.md` 与 `7f1b9eb` 代码时的两处细微差异（原清单未做大改）：
 
 1. **`8.6` 转移失败路径的焦点行为**：`plugin/codex/pane.html` 在 `deck_occupy` 满 10 秒未应答且页面失焦（`away === true`）时会清空 `takeover.focus`；因此若 `/etc/hosts` 阻断导致 `gh` 超过 10 秒才失败且此前点回输入框触发了 `window blur`，失败时页面不再对“接管”调 `focus()`（仅在 10 秒内失败或未 `blur` 时会调）。实测按 `#probe-log` 照实记即可。
-2. **`准备` 的 Skill Source frontmatter 规则摘要**：原清单列了 `#143`/`#147`/`#148`/`#152` 并指向 `README`，未另展开后续 `#146`/`#151`/`#156` 的 YAML `name` 读法细则，细则以 [`README.md`](../README.md) 与 [ADR-0006](adr/0006-codex-via-mcp-app-thread-tab.md) 为准。
+2. **`准备` 的 Skill Source frontmatter 规则摘要**：原清单列了 `#143`/`#147`/`#148`/`#152` 并指向 `README`，未另展开后续 `#146`/`#151`/`#156` 的 YAML `name` 读法细则，细则以 [`docs/codex-skill-matching.md`](codex-skill-matching.md) 与 [ADR-0006](adr/0006-codex-via-mcp-app-thread-tab.md) 为准。
