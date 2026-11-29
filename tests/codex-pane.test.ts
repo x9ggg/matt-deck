@@ -9980,3 +9980,65 @@ test('the head\'s mark of the Task held pressed puts the focus on "返回", and 
     assert.equal(document.activeElement, mark(), from)
   }
 })
+
+// A prefill answered after its 10 seconds puts its buttons off again: the
+// focus on one of them then goes back on it once it is on again (#154).
+test('a prefill the Host answers late, its button having the focus back, has the focus back again once on again, 5 seconds after, wherever it is drawn', async t => {
+  for (const [where, open, found] of PRESSED) {
+    const page = await open(() => undefined)
+    t.after(page.close)
+
+    await pressed(page, () => found(page))
+    await page.advance(10_000)
+    assert.deepEqual(hasFocus(page, found(page)), [true, false], where)
+    await pastAFrame()
+    await page.respond(prefillsSent(page).at(-1), { result: {} })
+    await pastAFrame()
+    assert.deepEqual([text(found(page) ?? null), (found(page) as HTMLButtonElement).disabled], ['已填入', true], where)
+    assert.notEqual(page.document.activeElement, found(page), where)
+    await page.advance(4_999)
+    assert.notEqual(page.document.activeElement, found(page), where)
+    await page.advance(1)
+    assert.deepEqual(hasFocus(page, found(page)), [true, false], where)
+  }
+})
+
+test('a "执行" the Deck service answers late, its button having the focus back, has the focus back again once on again, 5 seconds after the Host took it', async t => {
+  const page = await openPage({ answer: (name, args: any) => (name === 'deck_execute' ? undefined : deckAt('/work/matt-deck')(name, args)) })
+  t.after(page.close)
+  const { document } = page
+
+  await pressed(page, () => rowExecute(document, 70))
+  await page.advance(10_000)
+  assert.deepEqual(hasFocus(page, rowExecute(document, 70)), [true, false])
+  await pastAFrame()
+  await page.respond(page.sent.filter(message => message.params?.name === 'deck_execute').at(-1), { result: answered({ ok: true, prompt: executePromptOf(70) }) })
+  await pastAFrame()
+  assert.deepEqual([text(rowExecute(document, 70)), (rowExecute(document, 70) as HTMLButtonElement).disabled], ['已填入', true])
+  assert.notEqual(document.activeElement, rowExecute(document, 70))
+  await page.advance(5_000)
+  assert.deepEqual(hasFocus(page, rowExecute(document, 70)), [true, false])
+})
+
+test('a prefill answered late leaves the focus where the person had moved it, before the answer or after, or where the window gave it to the Host', async t => {
+  for (const when of ['before', 'after', 'host']) {
+    const page = await openPage({ answer: deckAt('/work/matt-deck'), answerMessage: () => undefined })
+    t.after(page.close)
+    const { document, window } = page
+    const elsewhere = tabNamed(document, '任务') as HTMLElement
+
+    await pressed(page, () => rowExecute(document, 70))
+    await page.advance(10_000)
+    assert.deepEqual(hasFocus(page, rowExecute(document, 70)), [true, false], when)
+    if (when === 'before') elsewhere.focus()
+    if (when === 'host') window.dispatchEvent(new window.FocusEvent('blur'))
+    await pastAFrame()
+    await page.respond(prefillsSent(page).at(-1), { result: {} })
+    await pastAFrame()
+    if (when === 'after') elsewhere.focus()
+    if (when === 'host') window.dispatchEvent(new window.FocusEvent('focus'))
+    await page.advance(5_000)
+    if (when === 'host') assert.notEqual(document.activeElement, rowExecute(document, 70), when)
+    else assert.equal(document.activeElement, elsewhere, when)
+  }
+})
