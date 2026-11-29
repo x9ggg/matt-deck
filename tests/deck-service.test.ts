@@ -516,6 +516,174 @@ test('deck_setup_survey takes a ~/.claude/plugins that is a file for no plugins 
   ])
 })
 
+test('deck_setup_survey passes over a user or host skill directory whose ask-matt cannot be resolved, whatever the reason, still finding the other copies, on either host', async t => {
+  const broken: [string, (dir: string, user: string) => Promise<void>][] = [
+    [
+      '~/.claude/skills link loop',
+      async (_dir, user) => {
+        await mkdir(join(user, '.claude'), { recursive: true })
+        await symlink(join(user, '.claude', 'skills'), join(user, '.claude', 'skills'))
+      },
+    ],
+    [
+      '~/.claude/skills file',
+      async (_dir, user) => {
+        await mkdir(join(user, '.claude'), { recursive: true })
+        await writeFile(join(user, '.claude', 'skills'), 'not a directory')
+      },
+    ],
+    [
+      'workspace .codex/skills file',
+      async dir => {
+        await mkdir(join(dir, '.codex'), { recursive: true })
+        await writeFile(join(dir, '.codex', 'skills'), 'not a directory')
+      },
+    ],
+    [
+      'workspace .codex/skills link loop',
+      async dir => {
+        await mkdir(join(dir, '.codex'), { recursive: true })
+        await symlink(join(dir, '.codex', 'skills'), join(dir, '.codex', 'skills'))
+      },
+    ],
+    [
+      '~/.codex/skills link loop',
+      async (_dir, user) => {
+        await mkdir(join(user, '.codex'), { recursive: true })
+        await symlink(join(user, '.codex', 'skills'), join(user, '.codex', 'skills'))
+      },
+    ],
+    [
+      '~/.claude/skills/ask-matt/SKILL.md dangling link',
+      async (_dir, user) => {
+        await mkdir(join(user, '.claude', 'skills', 'ask-matt'), { recursive: true })
+        await symlink(join(user, 'nothing'), join(user, '.claude', 'skills', 'ask-matt', 'SKILL.md'))
+      },
+    ],
+  ]
+  if (process.getuid?.() !== 0) {
+    broken.push([
+      '~/.claude/skills/ask-matt unreadable',
+      async (_dir, user) => {
+        await skill(join(user, '.claude', 'skills'), 'ask-matt')
+        await chmod(join(user, '.claude', 'skills', 'ask-matt'), 0o000)
+        t.after(() => chmod(join(user, '.claude', 'skills', 'ask-matt'), 0o755))
+      },
+    ])
+  }
+  const cases = await Promise.all(
+    broken.map(async ([label, make]) => {
+      const dir = await workspace()
+      const user = await home()
+      const good = join(user, 'good')
+      await skill(join(good, 'skills'), 'ask-matt')
+      await skill(join(user, '.agents', 'skills'), 'ask-matt')
+      await skill(join(user, '.agents', 'skills'), 'implement')
+      await installedPlugins(user, { 'good@acme': [{ scope: 'user', installPath: good }] })
+      await make(dir, user)
+      const claudeCode = startDeck(dir, { HOME: user })
+      const codex = startDeck(dir, { HOME: user }, 'codex')
+      t.after(claudeCode.stop)
+      t.after(codex.stop)
+
+      return { label, claudeCode, codex }
+    }),
+  )
+
+  const results = await Promise.all(
+    cases.map(async ({ label, claudeCode, codex }) => ({
+      label,
+      forClaudeCode: await claudeCode.callTool('deck_setup_survey'),
+      forCodex: await codex.callTool('deck_setup_survey'),
+    })),
+  )
+
+  for (const { label, forClaudeCode, forCodex } of results) {
+    assert.equal(forClaudeCode.isError, false, label)
+    assert.equal(forCodex.isError, false, label)
+    assert.deepEqual(
+      forClaudeCode.structuredContent.skillSources,
+      [
+        { type: 'directory', path: '~/.agents/skills' },
+        { type: 'plugin', name: 'good' },
+      ],
+      label,
+    )
+    assert.deepEqual(
+      forCodex.structuredContent.skillSources,
+      [
+        { type: 'directory', path: '~/.agents/skills', hostCallsAskMatt: true, hostCallsImplement: true },
+        { type: 'plugin', name: 'good', hostCallsAskMatt: false, hostCallsImplement: false },
+      ],
+      label,
+    )
+  }
+})
+
+test('deck_setup_survey still finds other copies when ~/.agents/skills itself cannot be read, on either host', async t => {
+  const broken: [string, (user: string) => Promise<void>][] = [
+    [
+      '~/.agents/skills link loop',
+      async user => {
+        await mkdir(join(user, '.agents'), { recursive: true })
+        await symlink(join(user, '.agents', 'skills'), join(user, '.agents', 'skills'))
+      },
+    ],
+    [
+      '~/.agents/skills file',
+      async user => {
+        await mkdir(join(user, '.agents'), { recursive: true })
+        await writeFile(join(user, '.agents', 'skills'), 'not a directory')
+      },
+    ],
+  ]
+  if (process.getuid?.() !== 0) {
+    broken.push([
+      '~/.agents/skills/ask-matt unreadable',
+      async user => {
+        await skill(join(user, '.agents', 'skills'), 'ask-matt')
+        await chmod(join(user, '.agents', 'skills', 'ask-matt'), 0o000)
+        t.after(() => chmod(join(user, '.agents', 'skills', 'ask-matt'), 0o755))
+      },
+    ])
+  }
+  const dir = await workspace()
+  const cases = await Promise.all(
+    broken.map(async ([label, make]) => {
+      const user = await home()
+      const good = join(user, 'good')
+      await skill(join(good, 'skills'), 'ask-matt')
+      await installedPlugins(user, { 'good@acme': [{ scope: 'user', installPath: good }] })
+      await make(user)
+      const claudeCode = startDeck(dir, { HOME: user })
+      const codex = startDeck(dir, { HOME: user }, 'codex')
+      t.after(claudeCode.stop)
+      t.after(codex.stop)
+
+      return { label, claudeCode, codex }
+    }),
+  )
+
+  const results = await Promise.all(
+    cases.map(async ({ label, claudeCode, codex }) => ({
+      label,
+      forClaudeCode: await claudeCode.callTool('deck_setup_survey'),
+      forCodex: await codex.callTool('deck_setup_survey'),
+    })),
+  )
+
+  for (const { label, forClaudeCode, forCodex } of results) {
+    assert.equal(forClaudeCode.isError, false, label)
+    assert.equal(forCodex.isError, false, label)
+    assert.deepEqual(forClaudeCode.structuredContent.skillSources, [{ type: 'plugin', name: 'good' }], label)
+    assert.deepEqual(
+      forCodex.structuredContent.skillSources,
+      [{ type: 'plugin', name: 'good', hostCallsAskMatt: false, hostCallsImplement: false }],
+      label,
+    )
+  }
+})
+
 test('started for Codex, deck_setup_survey also finds the copies of Matt skills in the Workspace\'s Codex skill directories', async t => {
   const dir = await workspace()
   const user = await home()

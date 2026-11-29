@@ -126,10 +126,11 @@ const findSkillSources = async (
 
   for (const dir of [...SKILL_DIRECTORIES, ...hostDirectories]) {
     const root = dir.startsWith('~/') ? join(home, dir.slice(2)) : join(workspace, dir)
-    const marker = await ifExists(() => realpath(join(root, MARKER, 'SKILL.md')))
-    if (marker !== undefined) {
-      found.push({ source: { type: 'directory', path: dir }, marker })
-    }
+    // A skill directory whose ask-matt file cannot be resolved, for whatever
+    // reason, is no copy; the others still are.
+    try {
+      found.push({ source: { type: 'directory', path: dir }, marker: await realpath(join(root, MARKER, 'SKILL.md')) })
+    } catch {}
   }
 
   for (const { name, scope, projectPath, installPath } of await installedPlugins(home)) {
