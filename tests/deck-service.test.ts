@@ -4831,12 +4831,13 @@ test('started for Codex, deck_skills takes for a file Codex does not load one wh
     // line or paragraph separator, is an empty one to YAML; an indented line
     // of one alone is a blank line.
     'l-value-next-line': 'name: l-value-next-line\nmetadata: \u0085\n# c\n  short-description: hi\ndescription: Works',
-    'l-value-line-separator': 'name: l-value-line-separator\nx:  \n# c\n  more\ndescription: Works',
-    'l-value-paragraph-separator': 'name: l-value-paragraph-separator\nx:  \n# c\n  - a\ndescription: Works',
+    'l-value-line-separator': 'name: l-value-line-separator\nx: \u2028\n# c\n  more\ndescription: Works',
+    'l-value-paragraph-separator': 'name: l-value-paragraph-separator\nx: \u2029\n# c\n  - a\ndescription: Works',
     'l-value-carriage-returns': 'name: l-value-carriage-returns\nx: \r\r\n# c\n  more\ndescription: Works',
     'l-description-next-line': 'name: l-description-next-line\ndescription: \u0085\n# c\n  Works',
     'l-blank-next-line': 'name: l-blank-next-line\nx: |\n  t\n# c\n  \u0085\ndescription: Works',
-    'l-blank-line-separator': 'name: l-blank-line-separator\nx: |\n  t\n# c\n   \ndescription: Works',
+    'l-blank-line-separator': 'name: l-blank-line-separator\nx: |\n  t\n# c\n  \u2028\ndescription: Works',
+    'l-blank-paragraph-separator': 'name: l-blank-paragraph-separator\nx: |\n  t\n# c\n  \u2029\ndescription: Works',
     'l-blank-carriage-returns': 'name: l-blank-carriage-returns\nx: |\n  t\n# c\n  \r\r\ndescription: Works',
     'l-blank-name-block': 'name: |\n  l-blank-name-block\n# c\n  \u0085\ndescription: Works',
     'l-blank-plain-metadata': 'name: l-blank-plain-metadata\nx: t\n# c\n  \u0085\nmetadata:\n  a: b\ndescription: Works',
