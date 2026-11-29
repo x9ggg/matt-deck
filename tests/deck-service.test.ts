@@ -3734,7 +3734,9 @@ const CODEX_FOUR_WRITINGS = {
   'w-shallow-comment-comments': ['name: |-\n    s3\n  # c\n  # d', 's3'],
   'w-shallow-head-indent': ['name: |4\n    s4\n  # c', 's4'],
   'w-head-indent-deep-blank': ['name: |2\n     \n  zid', 'zid'],
-  'w-comment-break-blank': ['name: "c5" # c\n  \u0085', 'c5'],
+  'w-digit-shallow-empty': ['name: |4\n  # c', 'w-digit-shallow-empty'],
+  'w-comment-next-field': ['name: "v5" # c\nx: y\n  more', 'v5'],
+  'w-head-next-field': ['name: | # c\n  v6\nx: y\n  more', 'v6'],
   'w-block-break-blank': ['name: | # c\n  h6\n  \u2028\n  more', 'h6 more'],
 }
 
@@ -3778,6 +3780,25 @@ test('started for Codex, deck_skills reads a name as before where, in those four
     'b-head-nine': ['name: |9\n  b14', '|9'],
     'b-head-two-chomps': ['name: |--\n  b15', '|--'],
     'b-head-text': ['name: | x\n  b16', '| x'],
+    'b-quote-break': ['name: "b17" # c\u0085x', '"b17" # c\u0085x'],
+    'b-head-break': ['name: | # c\u0085x\n  b18', '|'],
+    'b-block-break': ['name: | # c\n  b19\u0085y', '|'],
+    'b-blank-break-deeper': ['name: | # c\n\u0085      \n  b20', '|'],
+    'b-head-zero': ['name: |0\n  b21', '|0'],
+    'b-space-tab-first': ['name: | # c\n  \tb22', '|'],
+    'b-no-space-quote': ['name:"b23" # c', '"b23" # c'],
+    'b-no-space-head': ['name:| # c\n  b24', '|'],
+    'b-shallow-before-content': ['name: |4\n  # c\n    b25', '|4'],
+    'b-tab-comment-after-quote': ['name: "b26" # c\n\t# d', '"b26" # c'],
+    'b-tab-comment-after-block': ['name: |\n    b27\n  # c\n\t# d', 'b27 # c # d'],
+    'b-tab-blank-after-quote': ['name: "b28" # c\n  \t', '"b28" # c'],
+    'b-byte-order-mark-end': ['name: |2\n  b30\ufeff', '|2'],
+    'b-blank-spaces-break-deeper': ['name: |- # c\n  \u0085        \n    b33', '|-'],
+    'b-nbsp-before-comment': ['name: \u00a0"b36" # c', '"b36" # c'],
+    'b-nbsp-before-head': ['name: \u00a0| # c\n  b37', '| # c'],
+    // Lines Deck cannot judge Codex's loading by.
+    'b-unjudged-alias': ['name: "b34" # c\nx: *nope', '"b34" # c'],
+    'b-unjudged-directive': ['name: | # c\n  b35\nx: %a', '|'],
   }
   for (const [folder, [name]] of Object.entries(asBefore)) {
     await rawSkill(source, folder, `---\n${name}\ndescription: Works\n---\n`)
@@ -3788,6 +3809,48 @@ test('started for Codex, deck_skills reads a name as before where, in those four
   const result = Object.fromEntries((await deck.callTool('deck_skills')).structuredContent.skills.map(({ path, name, copy }: any) => [path.split('/').at(-2), [name, copy]]))
 
   assert.deepEqual(result, Object.fromEntries(Object.entries(asBefore).map(([folder, [, name]]) => [folder, [name, 'missing']])))
+})
+
+test('started for Codex, deck_skills takes a file Codex does not load for one whatever the name\'s writing among those four: no description, a blank or null one, a blank line opening with a tab, or an indented line of text after an unindented comment line', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  const writings = {
+    'u-comment-no-description': 'name: "u1" # c',
+    'u-escape-blank-description': 'name: "u2\\x63"\ndescription:',
+    'u-digit-null-description': 'name: |2\n  u3\ndescription: ~',
+    'u-head-comment-tab-line': 'name: | # c\n  u4\ndescription: Works\n\t',
+    'u-comment-then-comment-text': 'name: "u5" # c\ndescription: Works\nz: t\n# c\n  more',
+    'u-shallow-quoted-blank': 'name: |\n    u6\n  # c\ndescription: "  "',
+  }
+  for (const [folder, frontmatter] of Object.entries(writings)) {
+    await rawSkill(source, folder, `---\n${frontmatter}\n---\n`)
+  }
+  const deck = startDeck(dir, { HOME: user }, 'codex')
+  t.after(deck.stop)
+
+  const result = Object.fromEntries((await deck.callTool('deck_skills')).structuredContent.skills.map(({ path, copy }: any) => [path.split('/').at(-2), copy]))
+
+  assert.deepEqual(result, Object.fromEntries(Object.keys(writings).map(folder => [folder, 'missing'])))
+})
+
+test('deck_skill and deck_execute find implement by its name read in one of those four writings, in a folder of another name, and call it by that name, on either host', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  await rawSkill(source, 'begin', '---\nname: | # starts a Task\n  implement\ndescription: Starts a Task.\n---\n')
+  const gh = await fakeGh()
+  await gh.issues([issue({ number: 7, title: 'Something', labels: ['ready-for-agent'] })])
+  const claudeCode = startDeck(dir, { ...gh.env, HOME: user })
+  const codex = startDeck(dir, { ...gh.env, HOME: user }, 'codex')
+  t.after(claudeCode.stop)
+  t.after(codex.stop)
+
+  for (const [deck, prefix] of [[claudeCode, '/'], [codex, '$']] as const) {
+    const read = await deck.callTool('deck_skill', { name: 'implement' })
+    const executed = await deck.callTool('deck_execute', { task: 7 })
+    assert.equal(read.structuredContent.ok, true, prefix)
+    assert.deepEqual([read.structuredContent.skill.name, read.structuredContent.skill.call], ['implement', `${prefix}implement`])
+    assert.deepEqual(executed.structuredContent, { ok: true, prompt: executePrompt(`${prefix}implement`, 7) })
+  }
 })
 
 test('started for Codex, deck_skills reads a name as before in five writings Codex reads otherwise: no space after the colon, U+00A0 beside a quote, U+0085 before a comment, U+FEFF ending a block\'s line, and an unquoted value going on below', async t => {

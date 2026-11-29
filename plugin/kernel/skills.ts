@@ -63,6 +63,63 @@ const resolveDirectory = (path: string, workspace: string, home: string) =>
 // indented line of text once the value has ended, a block's line indented
 // less than its content, a blank line deeper than its first where no digit gives its indentation, a line break of
 // another kind, or an escape YAML does not know.
+// YAML's escapes of a single character in double quotes.
+const ESCAPES: Record<string, string> = { '0': '\0', a: '\x07', b: '\b', t: '\t', '\t': '\t', n: '\n', v: '\v', f: '\f', r: '\r', e: '\x1b', ' ': ' ', '"': '"', '/': '/', '\\': '\\', N: '\x85', _: '\xa0', L: '\u2028', P: '\u2029' }
+
+// A name's value in a writing of #156 its line holds whole: a block's head,
+// `>` or `|` with a digit of 1 to 9 and a `+` or `-` in either order, either
+// or both left out, then a comment or nothing; or a closed quote, then a
+// comment or nothing, read with its escapes as YAML reads them, trimmed of
+// Rust's whitespace at both ends and joined at single spaces. Undefined for
+// any other value, one holding a line break YAML takes, or a quote holding an escape YAML does not know, a hex
+// digit missing or a code point no character's. Read so by fieldsOf, and
+// known so by isConfirmedUnloaded.
+const nameShape = (value: string): { head: true; digit: number | undefined } | { head: false; name: string } | undefined => {
+  if (/[\r\u0085\u2028\u2029]/.test(value)) {
+    return undefined
+  }
+  const head = /^[>|](?:([1-9])[+-]?|[+-]([1-9])?)?(?:[ \t]*#.*)?$/.exec(value)
+  if (head) {
+    const digit = head[1] ?? head[2]
+    return { head: true, digit: digit === undefined ? undefined : Number(digit) }
+  }
+  const quote = value[0]
+  if (quote !== '"' && quote !== "'") {
+    return undefined
+  }
+  // The quote closes at the first quote mark not escaped: `''` in single
+  // quotes, a backslash and the character after it in double.
+  let close = 1
+  while (close < value.length && !(value[close] === quote && !(quote === "'" && value[close + 1] === "'"))) {
+    close += (quote === "'" && value[close] === "'") || (quote === '"' && value[close] === '\\') ? 2 : 1
+  }
+  if (close >= value.length || !/^(?:[ \t]*#.*)?$/.test(value.slice(close + 1))) {
+    return undefined
+  }
+  const inner = value.slice(1, close)
+  let read = quote === "'" ? inner.replaceAll("''", "'") : ''
+  for (let at = 0; quote === '"' && at < inner.length; at++) {
+    if (inner[at] !== '\\') {
+      read += inner[at]
+      continue
+    }
+    const escape = inner[++at]!
+    const digits = escape === 'x' ? 2 : escape === 'u' ? 4 : escape === 'U' ? 8 : 0
+    const hex = inner.slice(at + 1, at + 1 + digits)
+    const point = parseInt(hex, 16)
+    if (digits > 0 && new RegExp(`^[0-9a-fA-F]{${digits}}$`).test(hex) && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)) {
+      read += String.fromCodePoint(point)
+      at += digits
+    } else if (digits === 0 && escape in ESCAPES) {
+      read += ESCAPES[escape]
+    } else {
+      return undefined
+    }
+  }
+
+  return { head: false, name: read.split(/\p{White_Space}+/u).filter(Boolean).join(' ') }
+}
+
 const fieldsOf = (lines: string[]) => {
   const fields: Record<string, string> = {}
   let block: string | undefined
@@ -73,8 +130,6 @@ const fieldsOf = (lines: string[]) => {
   let blockIndent: number | undefined
   let contentSeen = false
   let deepestBlank = 0
-  // YAML's escapes in double quotes of a single character.
-  const escapes: Record<string, string> = { '0': '\0', a: '\x07', b: '\b', t: '\t', '\t': '\t', n: '\n', v: '\v', f: '\f', r: '\r', e: '\x1b', ' ': ' ', '"': '"', '/': '/', '\\': '\\', N: '\x85', _: '\xa0', L: '\u2028', P: '\u2029' }
   const asBefore = () => {
     asCodex = undefined
     asCodexState = undefined
@@ -94,19 +149,21 @@ const fieldsOf = (lines: string[]) => {
       const rest = line.slice(spaces)
       // A line of spaces, tabs and YAML's line breaks alone is a blank one.
       if (!/[^ \t\r\u0085\u2028\u2029]/.test(line)) {
+        if (asCodexState === 'block' && !contentSeen && /[\r\u0085\u2028\u2029]/.test(line)) {
+          asBefore()
+        }
         deepestBlank = asCodexState === 'block' && !contentSeen ? Math.max(deepestBlank, spaces) : deepestBlank
-      } else if (/[\r\u0085\u2028\u2029]/.test(line)) {
-        asBefore()
       } else if (asCodexState === 'ended') {
-        if (!/^[ \t]*#/.test(line)) {
+        if (rest[0] !== '#') {
           asBefore()
         }
-      } else if (spaces === 0 || rest[0] === '\t') {
-        if (line[0] === '#') {
-          asCodexState = 'ended'
-        } else {
-          asBefore()
-        }
+      } else if (spaces === 0) {
+        // An unindented line ends a block: a comment, or a line that is no
+        // field, which leaves isConfirmedUnloaded unable to judge.
+        asCodexState = 'ended'
+      } else if (/^\s*\ufeff|\ufeff\s*$/.test(line)) {
+        // JavaScript trims a byte order mark off a line's ends; Codex keeps it.
+        asBefore()
       } else if (spaces >= (blockIndent ?? spaces) && !(!contentSeen && blockIndent === undefined && deepestBlank > spaces)) {
         contentSeen = true
         blockIndent ??= spaces
@@ -114,7 +171,7 @@ const fieldsOf = (lines: string[]) => {
         if (trimmed !== '') {
           asCodex = asCodex === '' ? trimmed : `${asCodex} ${trimmed}`
         }
-      } else if (rest[0] === '#' && contentSeen) {
+      } else if (rest[0] === '#') {
         asCodexState = 'ended'
       } else {
         asBefore()
@@ -165,47 +222,15 @@ const fieldsOf = (lines: string[]) => {
         contentSeen = false
         deepestBlank = 0
       }
-      // A block's head: `>` or `|`, a digit of 1 to 9 and a `+` or `-`, in
-      // either order, either or both left out, then a comment or nothing.
-      const head = /^[>|](?:([1-9])[+-]?|[+-]([1-9])?)?(?:[ \t]*#.*)?$/.exec(value)
-      if (key === 'name' && (line[colon + 1] === ' ' || line[colon + 1] === '\t') && trimAsciiSpace(line.slice(colon + 1)) === value) {
-        if (head) {
-          asCodex = ''
-          asCodexState = 'block'
-          const digit = head[1] ?? head[2]
-          blockIndent = digit === undefined ? undefined : Number(digit)
-        } else if ((quote === '"' || quote === "'") && !/[\r\u0085\u2028\u2029]/.test(line)) {
-          // The quote closes at the first quote mark not escaped: `''` in
-          // single quotes, a backslash and the character after it in double.
-          let close = 1
-          while (close < value.length && !(value[close] === quote && !(quote === "'" && value[close + 1] === "'"))) {
-            close += (quote === "'" && value[close] === "'") || (quote === '"' && value[close] === '\\') ? 2 : 1
-          }
-          const inner = value.slice(1, close)
-          let read: string | undefined = quote === "'" ? inner.replaceAll("''", "'") : ''
-          // YAML's escapes in double quotes; one it does not know, a hex digit
-          // missing or a code point no character's leaves the name as before.
-          for (let at = 0; quote === '"' && read !== undefined && at < inner.length; at++) {
-            if (inner[at] !== '\\') {
-              read += inner[at]
-              continue
-            }
-            const escape = inner[++at]!
-            const digits = escape === 'x' ? 2 : escape === 'u' ? 4 : escape === 'U' ? 8 : 0
-            const hex = inner.slice(at + 1, at + 1 + digits)
-            const point = parseInt(hex, 16)
-            if (digits > 0 && new RegExp(`^[0-9a-fA-F]{${digits}}$`).test(hex) && point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)) {
-              read += String.fromCodePoint(point)
-              at += digits
-            } else {
-              read = digits === 0 && escape in escapes ? read + escapes[escape] : undefined
-            }
-          }
-          if (close < value.length && /^(?:[ \t]*#.*)?$/.test(value.slice(close + 1)) && read !== undefined) {
-            asCodex = read.split(/\p{White_Space}+/u).filter(Boolean).join(' ')
-            asCodexState = 'ended'
-          }
-        }
+      const shape =
+key === 'name' && trimAsciiSpace(line.slice(colon + 1)) === value ? nameShape(value) : undefined
+      if (shape?.head) {
+        asCodex = ''
+        asCodexState = 'block'
+        blockIndent = shape.digit
+      } else if (shape) {
+        asCodex = shape.name
+        asCodexState = 'ended'
       }
     } else if (line[0] === '#') {
       block = undefined
@@ -216,7 +241,11 @@ const fieldsOf = (lines: string[]) => {
       }
     }
   }
-  if (asCodex !== undefined) {
+  // Only where isConfirmedUnloaded can judge the whole frontmatter and no
+  // line opens with spaces and a tab, which YAML may refuse where Deck cannot
+  // tell, so that a file Codex does not load is not taken for one it calls by
+  // this name.
+  if (asCodex !== undefined && !lines.some(line => /^ *\t/.test(line)) && isConfirmedUnloaded(lines) !== undefined) {
     fields.name = asCodex
   }
 
@@ -285,10 +314,11 @@ const simpleField = (raw: string) => {
   return { value: raw, inBlock: false, allowIndent: true, flow: false }
 }
 
-// True only when the entire frontmatter uses simple YAML lines Deck can
-// interpret reliably (blank lines, comments, unindented `key: value` fields,
-// and indented continuations owned by a preceding field) and Codex refuses
-// it: `description` is absent, evaluates to Rust whitespace alone or is an
+// Whether Codex loads a frontmatter, where Deck can judge it: 'unloaded'
+// only when the entire frontmatter uses simple YAML lines Deck can interpret
+// reliably (blank lines, comments, unindented `key: value` fields, a name in
+// a writing of #156 its line holds whole, and indented continuations owned by
+// a preceding field) and Codex refuses it: `description` is absent, evaluates to Rust whitespace alone or is an
 // unquoted null (`~`, `null`, `Null`, `NULL`); `name` is written twice; a
 // blank line opens with a tab, which YAML takes for indentation; or a field
 // with a value on its line is followed by an unindented comment line and then,
@@ -297,8 +327,9 @@ const simpleField = (raw: string) => {
 // it: no field's value is in flow, and no indented line outside a block
 // holds a quote, `[`, `{`, `|`, `>` or `?`. Complex YAML
 // (explicit keys, flow mappings, leading indentation, escapes, duplicate
-// `description` keys) returns false so Codex's own skill loader is not
-// undercounted.
+// `description` keys) is undefined, judged neither way, so Codex's own skill
+// loader is not undercounted; simple lines Codex does not refuse so are
+// 'loaded'.
 const isConfirmedUnloaded = (frontmatter: string[]) => {
   let lastKey: string | undefined
   let inBlock = false
@@ -336,19 +367,19 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
     const quoted = valueAt !== undefined && (line[valueAt] === '"' || line[valueAt] === "'")
     if (breakAt >= 0 && !isRustBlank(line.slice(breakAt)) && !(quoted && line[breakAt] === '\u0085')) {
       if (!/^[\w-]+:[ \t]+[\p{L}\p{N}][\p{L}\p{N} ]*[\r\u2028\u2029][\p{L}\p{N}][\p{L}\p{N} ]*$/u.test(line)) {
-        return false
+        return undefined
       }
       isNoField = true
     }
     if (line[0] === ' ' || line[0] === '\t') {
       if (lastKey === undefined) {
-        return false
+        return undefined
       }
       if (!inBlock && /^[ \t]*#/.test(line)) {
         continue
       }
       if (!allowIndent) {
-        return false
+        return undefined
       }
       unsure ||= !inBlock && /["'[{|>?]/.test(line)
       brokenAfterComment ||= valued && commented && /[^ \t\r\u0085\u2028\u2029]/.test(line)
@@ -381,19 +412,23 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
       continue
     }
     if (colon <= 0 || !/^[\w-]+$/.test(key)) {
-      return false
+      return undefined
     }
     if (after !== '' && after[0] !== ' ' && after[0] !== '\t') {
-      return false
+      return undefined
     }
-    const parsed = simpleField(trimAsciiSpace(after))
+    // A name in a writing of #156 its line holds whole, as fieldsOf reads it.
+    const shape = key === 'name' && trimAsciiSpace(after) === after.trim() ? nameShape(trimAsciiSpace(after)) : undefined
+    const parsed =
+      simpleField(trimAsciiSpace(after)) ??
+      (shape === undefined ? undefined : { value: shape.head ? '' : shape.name, inBlock: shape.head, allowIndent: shape.head, flow: false })
     if (parsed === undefined) {
-      return false
+      return undefined
     }
 
     if (key === 'description') {
       if (seenDescription || parsed.flow) {
-        return false
+        return undefined
       }
       seenDescription = true
       const raw = trimAsciiSpace(after)
@@ -413,7 +448,7 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
   }
 
   const blankAsBefore = descriptionState === 'absent' || (descriptionState === 'blank' && !nullDescription)
-  return blankAsBefore || (!unsure && (refused || brokenAfterComment || descriptionState === 'blank'))
+  return blankAsBefore || (!unsure && (refused || brokenAfterComment || descriptionState === 'blank')) ? 'unloaded' : 'loaded'
 }
 
 // The name Codex loads a skill file in `folder` by, or undefined when Codex
@@ -504,7 +539,7 @@ const codexName = (text: string, folder: string) => {
     const at = line.search(/[\u000B\u000C]/)
     return at >= 0 && /\P{White_Space}/u.test(line.slice(at + 1))
   })
-  if (refusedCharacter || (readable ? noDescription : isConfirmedUnloaded(frontmatter)) || [...name].length > 64) {
+  if (refusedCharacter || (readable ? noDescription : isConfirmedUnloaded(frontmatter) === 'unloaded') || [...name].length > 64) {
     return undefined
   }
 
