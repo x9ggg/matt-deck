@@ -70,7 +70,10 @@ const fieldsOf = (lines: string[]) => {
       const quote = value[0]
       const quoted = value.length >= 2 && (quote === '"' || quote === "'") && value.at(-1) === quote
       fields[key] = block !== undefined ? '' : quoted ? value.slice(1, -1) : value
-      if (key === 'name' && block === undefined) {
+      // Only where JavaScript's trim takes off no more than spaces and tabs,
+      // as YAML does: a space it keeps at either end makes the value one Deck
+      // reads as it stands.
+      if (key === 'name' && block === undefined && trimAsciiSpace(line.slice(colon + 1)) === value) {
         const comment = quote === '"' || quote === "'" ? -1 : line.slice(colon + 1).search(/[ \t]#/)
         const name = comment < 0 ? fields.name! : line.slice(colon + 1, colon + 1 + comment).trim()
         fields.name =

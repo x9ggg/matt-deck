@@ -3511,6 +3511,13 @@ const CODEX_READ_NAMES = {
   // trims it off the name.
   'n-null-nbsp': ['name: null\u00a0\ndescription: Works', 'null'],
   'n-tilde-ideographic': ['name: \u3000~\ndescription: Works', '~'],
+  'n-null-tab': ['name: null\t\ndescription: Works', 'n-null-tab'],
+  'n-null-mixed': ['name: nULL\ndescription: Works', 'nULL'],
+  // A value with a space JavaScript trims and YAML does not at either end
+  // is read as before: none of the four readings above.
+  'n-nbsp-quoted-nbsp': ['name: \u00a0"\u00a0"\ndescription: Works', '\u00a0'],
+  'n-nbsp-single-nbsp': ["name: \u00a0'\u00a0'\ndescription: Works", '\u00a0'],
+  'n-feff-comment': ['name: \ufeffx # c\ndescription: Works', 'x # c'],
 }
 
 test('started for Codex, deck_skills reads a name as Codex does: a comment after it left out, a block\'s unindented comment line too, none written as ~, null or quoted blanks, and quotes\' escapes read', async t => {
