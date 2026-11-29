@@ -59,7 +59,7 @@ const resolveDirectory = (path: string, workspace: string, home: string) =>
 // And in four more (#156): quoted and followed by a comment; under a block
 // head with a comment or an indentation digit; double quoted holding YAML's
 // other escapes; a block ended by a comment line indented less than it. These
-// hold only where isConfirmedUnloaded can judge the whole frontmatter, no line
+// hold only where isConfirmedUnloaded judges Codex loads the whole frontmatter, no line
 // or piece of one past a line break opens with spaces and a tab, and no line
 // holds a line break YAML takes beside anything but blanks. The name is read
 // as before too where YAML would not read it so: an indented line of text once
@@ -165,7 +165,7 @@ const fieldsOf = (lines: string[]) => {
         // An unindented line ends a block: a comment, or a line that is no
         // field, which leaves isConfirmedUnloaded unable to judge.
         asCodexState = 'ended'
-      } else if (/^\s*\ufeff|\ufeff\s*$/.test(line)) {
+      } else if (line.slice(0, line.length - line.trimStart().length).includes('\ufeff') || line.slice(line.trimEnd().length).includes('\ufeff')) {
         // JavaScript trims a byte order mark off a line's ends; Codex keeps it.
         asBefore()
       } else if (spaces >= (blockIndent ?? spaces) && !(!contentSeen && blockIndent === undefined && deepestBlank > spaces)) {
@@ -226,8 +226,7 @@ const fieldsOf = (lines: string[]) => {
         contentSeen = false
         deepestBlank = 0
       }
-      const shape =
-key === 'name' && trimAsciiSpace(line.slice(colon + 1)) === value ? nameShape(value) : undefined
+      const shape = key === 'name' && trimAsciiSpace(line.slice(colon + 1)) === value ? nameShape(value) : undefined
       if (shape?.head) {
         asCodex = ''
         asCodexState = 'block'
@@ -245,7 +244,7 @@ key === 'name' && trimAsciiSpace(line.slice(colon + 1)) === value ? nameShape(va
       }
     }
   }
-  // Only where isConfirmedUnloaded can judge the whole frontmatter, no line
+  // Only where isConfirmedUnloaded judges Codex loads the whole frontmatter, no line
   // or piece of one past a line break YAML takes opens with spaces and a tab,
   // and no line holds such a break beside anything but blanks, all of which
   // YAML may refuse where Deck cannot tell; so a file Codex does not load is
@@ -253,7 +252,7 @@ key === 'name' && trimAsciiSpace(line.slice(colon + 1)) === value ? nameShape(va
   const unsure = lines.some(
     line => line.split(/[\r\u0085\u2028\u2029]/).some(piece => /^ *\t/.test(piece)) || (/[\r\u0085\u2028\u2029]/.test(line) && /[^ \t\r\u0085\u2028\u2029]/.test(line)),
   )
-  if (asCodex !== undefined && !unsure && isConfirmedUnloaded(lines) !== undefined) {
+  if (asCodex !== undefined && !unsure && isConfirmedUnloaded(lines) === 'loaded') {
     fields.name = asCodex
   }
 
@@ -336,8 +335,9 @@ const simpleField = (raw: string) => {
 // holds a quote, `[`, `{`, `|`, `>` or `?`. Complex YAML
 // (explicit keys, flow mappings, leading indentation, escapes, duplicate
 // `description` keys) is undefined, judged neither way, so Codex's own skill
-// loader is not undercounted; simple lines Codex does not refuse so are
-// 'loaded'.
+// loader is not undercounted, and so is a frontmatter where a line may lie
+// inside a value going on over it, unless it is 'unloaded' for its
+// description; simple lines Codex does not refuse so are 'loaded'.
 const isConfirmedUnloaded = (frontmatter: string[]) => {
   let lastKey: string | undefined
   let inBlock = false
@@ -426,9 +426,9 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
       return undefined
     }
     // A name in a writing of #156 its line holds whole, as fieldsOf reads it.
-    // A space JavaScript trims and YAML does not can end such a value only in
-    // its comment, so the writing stands whatever lies there.
-    const shape = key === 'name' ? nameShape(trimAsciiSpace(after)) : undefined
+    // Only where JavaScript's trim takes off no more than spaces and tabs, as
+    // fieldsOf reads the name.
+    const shape = key === 'name' && trimAsciiSpace(after) === after.trim() ? nameShape(trimAsciiSpace(after)) : undefined
     const parsed =
       simpleField(trimAsciiSpace(after)) ??
       (shape === undefined ? undefined : { value: shape.head ? '' : shape.name, inBlock: shape.head, allowIndent: shape.head, flow: false })
@@ -458,7 +458,9 @@ const isConfirmedUnloaded = (frontmatter: string[]) => {
   }
 
   const blankAsBefore = descriptionState === 'absent' || (descriptionState === 'blank' && !nullDescription)
-  return blankAsBefore || (!unsure && (refused || brokenAfterComment || descriptionState === 'blank')) ? 'unloaded' : 'loaded'
+  // Where a line may lie inside a value going on over it, Deck cannot say
+  // Codex loads the file either.
+  return blankAsBefore || (!unsure && (refused || brokenAfterComment || descriptionState === 'blank')) ? 'unloaded' : unsure ? undefined : 'loaded'
 }
 
 // The name Codex loads a skill file in `folder` by, or undefined when Codex

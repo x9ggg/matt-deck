@@ -3828,6 +3828,13 @@ test('started for Codex, deck_skills takes a file Codex does not load for one wh
     'u-comment-then-comment-text': 'name: "u5" # c\ndescription: Works\nz: t\n# c\n  more',
     'u-shallow-quoted-blank': 'name: |\n    u6\n  # c\ndescription: "  "',
     'u-head-quote-name-twice': "name: | # c\n  it's\nname: u7\ndescription: Works",
+    // A name written twice, the first ending in a space JavaScript trims and
+    // YAML does not, beside a flow value: Deck cannot say Codex loads it.
+    'u-twice-nbsp-flow': 'name: "first" # end\u00a0\nname: "u9" # second\ndescription: Works\nz: [a]',
+    'u-twice-head-flow': 'name: | # end\u00a0\n  first\nname: "u10" # second\ndescription: Works\nz: [a]',
+    'u-twice-escape-flow': 'name: "fir\\x73t"\u00a0\nname: "u11" # second\ndescription: Works\nz: [a]',
+    // A field after the description breaking at a Unicode line separator.
+    'u-other-field-break': 'name: "u12" # c\ndescription: Works\nm: a\u2028b',
   }
   for (const [folder, frontmatter] of Object.entries(writings)) {
     await rawSkill(source, folder, `---\n${frontmatter}\n---\n`)
@@ -3837,9 +3844,9 @@ test('started for Codex, deck_skills takes a file Codex does not load for one wh
 
   const result = Object.fromEntries((await deck.callTool('deck_skills')).structuredContent.skills.map(({ path, name, copy }: any) => [path.split('/').at(-2), [name, copy]]))
 
-  // Judged, the name is read as Codex would, but for the tab line, which
-  // leaves it as before.
-  const names: Record<string, string> = { 'u-comment-no-description': 'u1', 'u-escape-blank-description': 'u2c', 'u-digit-null-description': 'u3', 'u-head-comment-tab-line': '|', 'u-comment-then-comment-text': 'u5', 'u-shallow-quoted-blank': 'u6', 'u-head-quote-name-twice': 'u7' }
+  // Codex does not load them, so the name is read as before: the four
+  // writings are read only in a file Deck judges Codex loads.
+  const names: Record<string, string> = { 'u-comment-no-description': '"u1" # c', 'u-escape-blank-description': 'u2\\x63', 'u-digit-null-description': '|2', 'u-head-comment-tab-line': '|', 'u-comment-then-comment-text': '"u5" # c', 'u-shallow-quoted-blank': 'u6 # c', 'u-head-quote-name-twice': 'u7', 'u-twice-nbsp-flow': '"u9" # second', 'u-twice-head-flow': '"u10" # second', 'u-twice-escape-flow': '"u11" # second', 'u-other-field-break': '"u12" # c' }
   assert.deepEqual(result, Object.fromEntries(Object.keys(writings).map(folder => [folder, [names[folder], 'missing']])))
 })
 
@@ -3861,6 +3868,28 @@ test('deck_skill and deck_execute find implement by its name read in one of thos
     assert.deepEqual([read.structuredContent.skill.name, read.structuredContent.skill.call], ['implement', `${prefix}implement`])
     assert.deepEqual(executed.structuredContent, { ok: true, prompt: executePrompt(`${prefix}implement`, 7) })
   }
+})
+
+test('started for Codex, deck_skills reads a name in a block of a line holding a long run of byte order marks in time growing with its length', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  const codex = startDeck(dir, { HOME: user }, 'codex')
+  t.after(codex.stop)
+  const timed = async (length: number) => {
+    await rawSkill(source, 'marks', `---\nname: |2\n  a${'\ufeff'.repeat(length)}b\ndescription: Works\n---\n`)
+    const start = await codex.cpuMs()
+    const result = await codex.callTool('deck_skills')
+    return { ms: (await codex.cpuMs()) - start, result }
+  }
+  // The first read warms the Deck service up.
+  await timed(1000)
+  const short = await timed(4000)
+  const long = await timed(16000)
+
+  assert.equal(long.result.structuredContent.skills[0].name, `a${'\ufeff'.repeat(16000)}b`)
+  // Four times as long: linear time takes about four times as long, and
+  // quadratic sixteen.
+  assert.ok(long.ms < short.ms * 8 + 100, `${short.ms} ms, then ${long.ms} ms`)
 })
 
 test('started for Codex, deck_skills reads a name as before in five writings Codex reads otherwise: no space after the colon, U+00A0 beside a quote, U+0085 before a comment, U+FEFF ending a block\'s line, and an unquoted value going on below', async t => {
