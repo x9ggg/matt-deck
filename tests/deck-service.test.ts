@@ -3844,9 +3844,12 @@ test('started for Codex, deck_skills finds a skill as before where Codex\'s conf
     u => `${off(u)}\n${entry(join(u, 'my-skills', 'ask-matt', 'SKILL.md'), 'enabled = true').replace('[[skills.config]]', '[["\\u0073kills".config]]')}`,
     u => `"\\u0073kills".config = [{ path = "${join(u, 'my-skills', 'ask-matt', 'SKILL.md')}", enabled = true }]\n${off(u)}`,
     u => `${off(u)}\n[["skills" . config]]\npath = "${join(u, 'my-skills', 'ask-matt', 'SKILL.md')}"\nenabled = true\n`,
-    // Not there, not UTF-8.
+    // An entry Deck reads, and after it one whose key it does not read.
+    u => `${off(u)}\n[[skills.config]]\npath="${join(u, 'my-skills', 'ask-matt', 'SKILL.md')}"\nenabled = true\n`,
+    // Not there, not UTF-8, even only in a comment of another table.
     () => null,
     u => Buffer.concat([Buffer.from(off(u)), Buffer.from([0xff, 0x0a])]),
+    u => Buffer.concat([Buffer.from(`${off(u)}\n[tables]\n# `), Buffer.from([0xff, 0x0a])]),
   ]
   const setups = []
   for (const config of configs) {
