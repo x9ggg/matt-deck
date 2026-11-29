@@ -9938,7 +9938,45 @@ test('gone back to a detail whose blocker\'s row it was entered from is gone, th
   const blocked: any = tasks.groups.blocked.find((each: any) => each.number === 73)
   blocked.blockers = blocked.blockedBy = [70]
   await page.click(document.querySelector('.dk-head > button'))
-  await pressed(page, () => backOf(document))
+  // Clicked with the focus nowhere, "返回" has it only as the page puts it there.
+  ;(document.activeElement as HTMLElement).blur()
+  await page.click(backOf(document))
+  await pastAFrame()
   assert.equal(edge(), undefined)
   assert.equal(document.activeElement, backOf(document))
+})
+
+test('"返回" pressed while a detail asks to take its Task over closes the asking, and the focus put back on the row\'s "详情" stays there through the reads after', async t => {
+  const page = await openPage({ answer: deckAt('/work/matt-deck') })
+  t.after(page.close)
+  const { document } = page
+  const details = () => rowButton(document, 72, '详情')
+
+  await pressed(page, details)
+  await pressed(page, () => barButton(document, '接管'))
+  assert.equal(askShown(page)?.title, '#72 正由 Session 77e0aa15 执行')
+  await pressed(page, () => backOf(document))
+  assert.equal(document.activeElement, details())
+  await page.advance(60_000)
+  await pastAFrame()
+  await page.advance(60_000)
+  await pastAFrame()
+  assert.equal(document.activeElement, details())
+  assert.equal(askShown(page), undefined)
+})
+
+test('the head\'s mark of the Task held pressed puts the focus on "返回", and "返回" puts it back on the mark, from a tab or from a detail', async t => {
+  for (const from of ['任务', '技能', 'a detail']) {
+    const page = await openPage({ answer: deckWithSkills() })
+    t.after(page.close)
+    const { document } = page
+    const mark = () => document.getElementById('occupied')!
+    if (from === '技能') await page.click(tabNamed(document, '技能'))
+    if (from === 'a detail') await page.click(rowOf(document, 70))
+
+    await pressed(page, mark)
+    assert.equal(document.activeElement, backOf(document), from)
+    await pressed(page, () => backOf(document))
+    assert.equal(document.activeElement, mark(), from)
+  }
 })

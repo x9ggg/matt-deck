@@ -845,10 +845,10 @@ button.dk-row{color:inherit}
   //
   // Entered with the focus on a control of the page, the focus goes on
   // "返回", and back on that control as the way goes back: the one drawn
-  // since, known as `focusKey` knows it; gone or off, its row, card or
-  // skill's row; else the first control of the tab's content, or "返回" of
-  // the step gone back to. Not while the window has given the focus to the
-  // Host.
+  // since, known as `focusKey` knows it, the head's mark of the Task held
+  // too; gone or off, its row, card or skill's row; else the first control
+  // of the tab's content, or "返回" of the step gone back to. Not while the
+  // window has given the focus to the Host.
   const enter = (step, via = []) => {
     const focused = document.activeElement
     const from = !away && focused !== null && focused !== document.body ? focusKey(focused) : undefined
@@ -863,6 +863,7 @@ button.dk-row{color:inherit}
     drawStep()
   }
   const back = () => {
+    closeTakeOver()
     closeResult()
     pressed = undefined
     const { left, from } = into.steps.pop()
@@ -875,7 +876,7 @@ button.dk-row{color:inherit}
     if (from === undefined || away) return
     const layer = into === undefined ? document.querySelector(`[data-panel="${chosenTab()}"]`) : $('into')
     const controls = [...layer.querySelectorAll('button, [data-focus]')].filter(each => each.closest('[hidden]') === null)
-    const same = controls.find(each => focusKey(each) === from && !each.disabled)
+    const same = [...controls, $('occupied')].find(each => focusKey(each) === from && !each.disabled && each.closest('[hidden]') === null)
     const holder = controls.find(each => each.dataset.focus === from.split('/')[0] && /^(row|card|skill):/.test(each.dataset.focus))
     ;(same ?? holder ?? (into === undefined ? controls.find(each => !each.disabled) : $('back')))?.focus({ preventScroll: true })
   }
