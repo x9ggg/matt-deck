@@ -3805,6 +3805,9 @@ test('started for Codex, deck_skills reads a name as before where, in those four
     // breaking at U+0085 so, and reads the name as before.
     'c-block-line-ends-next-line': ['name: |2\n  c1\u0085', '|2'],
     'c-quote-blank-next-line': ['name: "c2" # c\n  \u0085', '"c2" # c'],
+    // Beside a flow value Deck cannot say whether Codex loads the file, which
+    // Codex does, by c3.
+    'c-flow-value': ['name: "c3" # c\nz: [a]', '"c3" # c'],
   }
   for (const [folder, [name]] of Object.entries(asBefore)) {
     await rawSkill(source, folder, `---\n${name}\ndescription: Works\n---\n`)
@@ -3891,6 +3894,28 @@ test('started for Codex, deck_skills reads a name in a block of a line holding a
   // Four times as long: linear time takes about four times as long, and
   // quadratic sixteen.
   assert.ok(long.ms < short.ms * 8 + 100, `${short.ms} ms, then ${long.ms} ms`)
+})
+
+test('started for Codex, deck_skills says several of a skill beside a file of the same name in one of those four writings whose frontmatter Codex refuses elsewhere, as Deck does not tell that YAML is invalid', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.agents/skills' })
+  const source = join(user, '.agents', 'skills')
+  await rawSkill(source, 'good', '---\nname: implement\ndescription: Works\n---\n')
+  // Codex refuses this one, metadata being text, and loads good alone; Deck
+  // does not tell, as with a plain name or #151's " implement ", and so finds
+  // two files of the name.
+  await rawSkill(source, 'peer', '---\nname: "implement" # c\ndescription: Works\nmetadata: text\n---\n')
+  const deck = startDeck(dir, { HOME: user }, 'codex')
+  t.after(deck.stop)
+
+  const result = await deck.callTool('deck_skills')
+
+  assert.deepEqual(
+    result.structuredContent.skills.map(({ path, name, copy }: any) => [path.split('/').at(-2), name, copy]),
+    [
+      ['good', 'implement', 'several'],
+      ['peer', 'implement', 'several'],
+    ],
+  )
 })
 
 test('started for Codex, deck_skills reads a name as before in five writings Codex reads otherwise: no space after the colon, U+00A0 beside a quote, U+0085 before a comment, U+FEFF ending a block\'s line, and an unquoted value going on below', async t => {
