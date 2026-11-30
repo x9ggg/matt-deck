@@ -383,6 +383,10 @@ button.dk-row{color:inherit}
     <span>配置之后，这里显示这个项目的 Task。</span>
     <button class="dk-btn dk-btn--primary" type="button">配置这个项目</button>
   </div>
+  <div class="dk-empty" id="no-project" hidden>
+    <span class="dk-empty__title heading">此 Session 还没有关联到项目。</span>
+    <span>发完第一条消息之后点“刷新”；仍未切换时关闭并重新打开标签页。</span>
+  </div>
   <div data-panel="next" id="next" hidden></div>
   <div data-panel="tasks" id="tasks" hidden>
     <div class="dk-notice is-warn" role="status" id="tasks-noexec" hidden>
@@ -1470,6 +1474,11 @@ button.dk-row{color:inherit}
       // local state cannot be read.
       const hook = config.configured ? await callTool('deck_hook').catch(() => undefined) : undefined
       if (!current()) return false
+      // Before a new Session sends its first message, the Host may open the
+      // tab on a placeholder Session rooted at `/`; once the first message
+      // creates the real Session, refreshing (or reopening the tab) reads the
+      // project's Deck service (#162).
+      const noProject = !config.configured && config.workspace === '/'
       // Configured again, the project's skills are read again; until that
       // read answers, what an earlier one said of implement no longer holds,
       // a read still out included, and every "执行" is off, whether or not
@@ -1480,18 +1489,25 @@ button.dk-row{color:inherit}
         skillsKey = undefined
         implement = undefined
         showExecutable()
-        const configured = await callTool('deck_configure')
-        if (!current()) return false
-        configureCall = configured.call
+        if (noProject) {
+          configureCall = undefined
+        } else {
+          const configured = await callTool('deck_configure')
+          if (!current()) return false
+          configureCall = configured.call
+        }
       }
-      $('project').firstElementChild.textContent = config.workspace.slice(config.workspace.lastIndexOf('/') + 1)
+      const projectName = config.workspace.slice(config.workspace.lastIndexOf('/') + 1)
+      $('project').firstElementChild.textContent = projectName
       $('session').querySelector('b').textContent = session.sessionShort
-      $('project').hidden = $('session').hidden = false
+      $('project').hidden = projectName === ''
+      $('session').hidden = noProject
       $('loading').hidden = $('failed').hidden = true
       $('tabs').hidden = !config.configured
       showOccupied()
       $('hook').hidden = !config.configured || hook?.receivedAt !== null
-      $('unconfigured').hidden = config.configured
+      $('unconfigured').hidden = config.configured || noProject
+      $('no-project').hidden = !noProject
       showPanel()
       // A list read before keeps its freshness until the next read answers.
       if (!config.configured || list === undefined) {

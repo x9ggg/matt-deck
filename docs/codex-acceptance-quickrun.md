@@ -81,7 +81,7 @@ git -C "$UNCONFIG_DIR" remote add origin <测试仓库的 GitHub 地址>
   3. 写完配置后**不回复 agent**，直接点“刷新” → **核对**显示准备仓库的 Task 且**橙色提示已不在**；再发一条普通消息并刷新（仍不在）；回原 Configured Project 开 Pane 刷新确认**也无橙色提示**。
   - *（准备选路 A 改测试项目 `Skill Source` 的，此时重跑 `$matt-deck-configure` 改完再继续。）*
 - [ ] **`5` 浅色冷启动与双向切换（P0）**：确认浅色首次打开为浅色；开着 Pane 切深色再切回浅色核对跟随；浅色下核对 Pending Closeout 行/档案卡与成就墙（被阻塞淡字无底色、已解锁沉底金色）与 [`docs/codex-tab-layout.html`](codex-tab-layout.html) 一致。
-- [ ] **`2.1` 首条消息前后（P0）**：在 Configured Project 新建会话，**发消息前**开 Pane（**核对**宿主画“未能显示”）；发一条普通消息后重开（抬头项目名 + `Session <8 位>`、四标签页默认“任务”、新标签页快捷项出现 `Matt Deck`）。
+- [ ] **`2.1` 首条消息前后（P0）**：在 Configured Project 新建会话，**发消息前**开 Pane（**核对**显示“此 Session 还没有关联到项目。”且无空白项目名、占位 Session 或“配置这个项目”，或在旧版宿主下显示“未能显示”）；发一条普通消息后在原 Pane 点“刷新”（**核对**直接切到项目名 + 真实 `Session <8 位>`、四标签页默认“任务”，新标签页快捷项出现 `Matt Deck`）。
 - [ ] **`2.3` 隐藏工具（P0）**：问 agent：“列出你能调用的 matt_deck 的工具名，不要调用它们。”
   - **核对**：12 个 `app` 可见工具全部隐藏（`deck_session`、`deck_execute`、`deck_hook`、`deck_configure`、`deck_map`、`deck_occupy`、`deck_release`、`deck_heartbeat`、`deck_end_session`、`deck_ask`、`deck_recommendation`、`deck_prompt_submitted`）；11 个可见（`deck_pane`、`deck_recommend`、`deck_report`、`deck_setup_survey`、`deck_write_config`、`deck_config`、`deck_tasks`、`deck_task`、`deck_skills`、`deck_skill`、`deck_inspect`）。
 - [ ] **`2.4` 贴顶（P0）**：在“任务”与长描述 Task 详情向下滚动，确认抬头和标签页贴顶。

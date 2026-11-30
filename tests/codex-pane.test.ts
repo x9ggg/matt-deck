@@ -419,6 +419,67 @@ test('"配置这个项目" puts the call of the configure skill the Deck service
   assert.deepEqual([text(button), button.disabled], ['配置这个项目', false])
 })
 
+test('when the Deck service starts unconfigured at /, the Pane guides the user to refresh after the first message and hides the empty project and placeholder Session chips', async t => {
+  const page = await openPage({ answer: deckAt('/', false) })
+  t.after(page.close)
+  const { document } = page
+  const calls = () => page.sent.filter(message => message.method === 'tools/call').map(({ params }) => params)
+
+  assert.equal(shown(page, document.querySelector('.dk-chip--project')), false)
+  assert.equal(shown(page, document.querySelector('#session')), false)
+  assert.equal(text(document.querySelector('.dk-head__fresh')), '')
+  assert.equal(document.querySelector<HTMLButtonElement>('.dk-head > button')!.disabled, false)
+  assert.equal(shown(page, document.querySelector('#unconfigured')), false)
+  assert.equal(shown(page, document.querySelector('[role="tablist"]')), false)
+  assert.equal(shown(page, document.querySelector('#hook')), false)
+  assert.equal(shown(page, document.querySelector('#no-project')), true)
+  assert.deepEqual(
+    [...document.querySelector('#no-project')!.children].map(text),
+    ['此 Session 还没有关联到项目。', '发完第一条消息之后点“刷新”；仍未切换时关闭并重新打开标签页。'],
+  )
+  assert.equal(document.querySelector('#no-project button'), null)
+  assert.deepEqual(calls(), [
+    { name: 'deck_config', arguments: {} },
+    { name: 'deck_session', arguments: {} },
+  ])
+})
+
+test('from the / placeholder state, "刷新" re-reads without deck_configure and switches cleanly if a later read answers a project', async t => {
+  let state: 'root' | 'unconfigured' | 'configured' = 'root'
+  const root = deckAt('/', false)
+  const unconfigured = deckAt('/work/elsewhere', false)
+  const configured = deckAt('/work/matt-deck', true)
+  const page = await openPage({
+    answer: (name, args) => (state === 'root' ? root : state === 'unconfigured' ? unconfigured : configured)(name, args),
+  })
+  t.after(page.close)
+  const { document } = page
+  const refresh = document.querySelector<HTMLButtonElement>('.dk-head > button')!
+  const calls = () => page.sent.filter(message => message.method === 'tools/call').map(({ params }) => params.name)
+
+  await page.click(refresh)
+  assert.equal(shown(page, document.querySelector('#no-project')), true)
+  assert.equal(shown(page, document.querySelector('#unconfigured')), false)
+  assert.deepEqual(calls(), ['deck_config', 'deck_session', 'deck_config', 'deck_session'])
+
+  state = 'unconfigured'
+  await page.click(refresh)
+  assert.equal(shown(page, document.querySelector('#no-project')), false)
+  assert.equal(shown(page, document.querySelector('#unconfigured')), true)
+  assert.equal(shown(page, document.querySelector('.dk-chip--project')), true)
+  assert.equal(text(document.querySelector('.dk-chip--project')), 'elsewhere')
+  assert.equal(shown(page, document.querySelector('#session')), true)
+  assert.equal(text(document.querySelector('#session')), 'Session 045b96fc')
+
+  state = 'configured'
+  await page.click(refresh)
+  assert.equal(shown(page, document.querySelector('#no-project')), false)
+  assert.equal(shown(page, document.querySelector('#unconfigured')), false)
+  assert.equal(shown(page, document.querySelector('[role="tablist"]')), true)
+  assert.equal(text(document.querySelector('.dk-chip--project')), 'matt-deck')
+  assert.equal(text(document.querySelector('#session')), 'Session 045b96fc #74')
+})
+
 test('the Pane says the read failed, and why, when the Deck service cannot read the project config', async t => {
   const page = await openPage({
     answer: name =>
