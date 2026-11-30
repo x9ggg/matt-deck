@@ -551,6 +551,87 @@ const graphqlErrors = (payload: unknown): string[] => {
     .filter(message => message !== '')
 }
 
+const parseIssueRef = (value: unknown, kind: string, graphqlError: string | undefined): IssueRef => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TaskSourceError(
+      'failed',
+      graphqlError ?? `gh returned a GraphQL response with a malformed ${kind} reference`,
+    )
+  }
+  const ref = value as { number?: unknown; repository?: unknown }
+  const repo =
+    typeof ref.repository === 'object' && ref.repository !== null && !Array.isArray(ref.repository)
+      ? (ref.repository as { nameWithOwner?: unknown }).nameWithOwner
+      : undefined
+  if (
+    typeof ref.number !== 'number' ||
+    !Number.isInteger(ref.number) ||
+    ref.number < 1 ||
+    typeof repo !== 'string' ||
+    repo === ''
+  ) {
+    throw new TaskSourceError(
+      'failed',
+      graphqlError ?? `gh returned a GraphQL response with a malformed ${kind} reference`,
+    )
+  }
+
+  return { number: ref.number, repository: { nameWithOwner: repo } }
+}
+
+const parseIssueNode = (value: unknown, graphqlError: string | undefined): IssueNode => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TaskSourceError('failed', graphqlError ?? 'gh returned a GraphQL response with a malformed issue')
+  }
+  const node = value as Record<string, unknown>
+  const rawLabels =
+    typeof node.labels === 'object' && node.labels !== null && !Array.isArray(node.labels)
+      ? (node.labels as { nodes?: unknown }).nodes
+      : undefined
+  const rawBlockedBy =
+    typeof node.blockedBy === 'object' && node.blockedBy !== null && !Array.isArray(node.blockedBy)
+      ? (node.blockedBy as { nodes?: unknown }).nodes
+      : undefined
+  if (
+    typeof node.number !== 'number' ||
+    !Number.isInteger(node.number) ||
+    node.number < 1 ||
+    typeof node.title !== 'string' ||
+    (node.state !== 'OPEN' && node.state !== 'CLOSED') ||
+    (node.closedAt !== null && typeof node.closedAt !== 'string') ||
+    typeof node.updatedAt !== 'string' ||
+    typeof node.body !== 'string' ||
+    !Array.isArray(rawLabels) ||
+    !Array.isArray(rawBlockedBy)
+  ) {
+    throw new TaskSourceError(
+      'failed',
+      graphqlError ?? 'gh returned a GraphQL response with an issue missing required fields',
+    )
+  }
+  const labels: { name: string }[] = []
+  for (const label of rawLabels) {
+    if (typeof label !== 'object' || label === null || typeof (label as { name?: unknown }).name !== 'string') {
+      throw new TaskSourceError('failed', graphqlError ?? 'gh returned a GraphQL response with a malformed label')
+    }
+    labels.push({ name: (label as { name: string }).name })
+  }
+  const parent = node.parent === null ? null : parseIssueRef(node.parent, 'parent', graphqlError)
+  const blockedBy = rawBlockedBy.map(blocker => parseIssueRef(blocker, 'blockedBy', graphqlError))
+
+  return {
+    number: node.number,
+    title: node.title,
+    state: node.state,
+    closedAt: node.closedAt,
+    updatedAt: node.updatedAt,
+    body: node.body,
+    labels: { nodes: labels },
+    parent,
+    blockedBy: { nodes: blockedBy },
+  }
+}
+
 const parseGraphqlPages = (stdout: string): { identity: string; nodes: IssueNode[] } => {
   let parsed: unknown
   try {
@@ -570,6 +651,8 @@ const parseGraphqlPages = (stdout: string): { identity: string; nodes: IssueNode
   if (parsed.length === 0) {
     throw new TaskSourceError('failed', 'gh returned an empty GraphQL response')
   }
+  const messages = parsed.flatMap(graphqlErrors)
+  const graphqlError = messages.length > 0 ? `GitHub GraphQL error: ${messages.join('; ')}` : undefined
   const nodes: IssueNode[] = []
   let identity: string | undefined
   for (const page of parsed) {
@@ -585,20 +668,14 @@ const parseGraphqlPages = (stdout: string): { identity: string; nodes: IssueNode
       typeof repository.issues === 'object' &&
       repository.issues !== null &&
       Array.isArray(repository.issues.nodes)
-        ? (repository.issues.nodes as IssueNode[])
+        ? repository.issues.nodes
         : undefined
     if (nameWithOwner === undefined || nameWithOwner === '' || pageNodes === undefined) {
-      const messages = parsed.flatMap(graphqlErrors)
-      throw new TaskSourceError(
-        'failed',
-        messages.length > 0
-          ? `GitHub GraphQL error: ${messages.join('; ')}`
-          : 'gh returned a GraphQL response without repository issues',
-      )
+      throw new TaskSourceError('failed', graphqlError ?? 'gh returned a GraphQL response without repository issues')
     }
     identity ??= nameWithOwner
     for (const node of pageNodes) {
-      nodes.push(node)
+      nodes.push(parseIssueNode(node, graphqlError))
     }
   }
 

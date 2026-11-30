@@ -8594,3 +8594,72 @@ process.stdout.write(readFileSync(join(process.env.FAKE_GH_DIR, 'raw.txt'), 'utf
     assert.match(result.structuredContent.failure.message, item.match, item.name)
   }
 })
+
+test('deck_tasks turns malformed GraphQL issue nodes, labels, parents, and blockers into a failed Task Source answer', async t => {
+  const dir = await configured()
+  const gh = await fakeGh()
+  const deck = startDeck(dir, { HOME: await home(), ...gh.env })
+  t.after(deck.stop)
+
+  const valid = issue({ number: 3 })
+  const pageWith = (nodes: unknown[], errors?: { message: string }[]) =>
+    JSON.stringify([
+      {
+        data: { repository: { nameWithOwner: 'acme/shop', issues: { nodes } } },
+        ...(errors === undefined ? {} : { errors }),
+      },
+    ])
+  const cases: { name: string; raw: string; match: RegExp }[] = [
+    { name: 'null issue node', raw: pageWith([null]), match: /malformed issue/i },
+    { name: 'issue with null body', raw: pageWith([{ ...valid, body: null }]), match: /required fields/i },
+    { name: 'issue with unknown state', raw: pageWith([{ ...valid, state: 'UNKNOWN' }]), match: /required fields/i },
+    { name: 'issue with zero number', raw: pageWith([{ ...valid, number: 0 }]), match: /required fields/i },
+    { name: 'issue with null labels', raw: pageWith([{ ...valid, labels: null }]), match: /required fields/i },
+    { name: 'issue with malformed label entry', raw: pageWith([{ ...valid, labels: { nodes: [{}] } }]), match: /malformed label/i },
+    {
+      name: 'issue with malformed parent repository',
+      raw: pageWith([{ ...valid, parent: { number: 1, repository: null } }]),
+      match: /malformed parent reference/i,
+    },
+    {
+      name: 'issue with non-positive parent number',
+      raw: pageWith([{ ...valid, parent: { number: 0, repository: { nameWithOwner: 'acme/shop' } } }]),
+      match: /malformed parent reference/i,
+    },
+    { name: 'issue with null blockedBy', raw: pageWith([{ ...valid, blockedBy: null }]), match: /required fields/i },
+    {
+      name: 'issue with null blocker entry',
+      raw: pageWith([{ ...valid, blockedBy: { nodes: [null] } }]),
+      match: /malformed blockedBy reference/i,
+    },
+    {
+      name: 'issue with blank blocker repository name',
+      raw: pageWith([{ ...valid, blockedBy: { nodes: [{ number: 2, repository: { nameWithOwner: '' } }] } }]),
+      match: /malformed blockedBy reference/i,
+    },
+    {
+      name: 'malformed node alongside GraphQL errors surfaces GraphQL error message',
+      raw: pageWith([null], [{ message: 'FORBIDDEN' }]),
+      match: /GitHub GraphQL error: FORBIDDEN/,
+    },
+  ]
+
+  const rawScript = join(gh.env.PATH, 'gh-raw.mjs')
+  await writeFile(
+    rawScript,
+    `import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+process.stdout.write(readFileSync(join(process.env.FAKE_GH_DIR, 'raw.txt'), 'utf8'))
+`,
+  )
+  await writeFile(join(gh.env.PATH, 'gh'), `#!/bin/sh\nexec "${process.execPath}" "${rawScript}" "$@"\n`, { mode: 0o755 })
+
+  for (const item of cases) {
+    await writeFile(join(gh.env.PATH, 'raw.txt'), item.raw)
+    const result = await deck.callTool('deck_tasks', { refresh: true })
+    assert.equal(result.isError, false, item.name)
+    assert.equal(result.structuredContent.ok, false, item.name)
+    assert.equal(result.structuredContent.failure.kind, 'failed', item.name)
+    assert.match(result.structuredContent.failure.message, item.match, item.name)
+  }
+})
