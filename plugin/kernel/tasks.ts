@@ -527,18 +527,6 @@ const references = (text: string, identity: string): (number | null)[] => {
   return found
 }
 
-type ViewedIssue = {
-  number: number
-  title: string
-  state: 'OPEN' | 'CLOSED'
-  closedAt: string | null
-  updatedAt: string
-  url: string
-  body: string
-  labels: { name: string }[]
-  assignees: { login: string }[]
-}
-
 type GraphqlPage = {
   data?: {
     repository?: {
@@ -617,6 +605,81 @@ const parseGraphqlPages = (stdout: string): { identity: string; nodes: IssueNode
   return { identity: identity!, nodes }
 }
 
+const parseViewedIssue = (stdout: string): SourceTaskDetail => {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(stdout)
+  } catch (error: any) {
+    throw new TaskSourceError('failed', `gh returned invalid JSON: ${error.message}`)
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new TaskSourceError('failed', 'gh returned an unexpected issue response: expected an issue object')
+  }
+  const issue = parsed as Record<string, unknown>
+  if (
+    typeof issue.number !== 'number' ||
+    !Number.isInteger(issue.number) ||
+    issue.number < 1 ||
+    typeof issue.title !== 'string' ||
+    (issue.state !== 'OPEN' && issue.state !== 'CLOSED') ||
+    (issue.closedAt !== null && typeof issue.closedAt !== 'string') ||
+    typeof issue.updatedAt !== 'string' ||
+    typeof issue.body !== 'string' ||
+    !Array.isArray(issue.labels) ||
+    !Array.isArray(issue.assignees)
+  ) {
+    throw new TaskSourceError('failed', 'gh returned an issue response missing required fields')
+  }
+  if (typeof issue.url !== 'string') {
+    throw new TaskSourceError('failed', 'gh returned an issue without a valid URL')
+  }
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(issue.url)
+  } catch (error: any) {
+    throw new TaskSourceError('failed', `gh returned an issue with an invalid URL: ${error.message}`)
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new TaskSourceError('failed', `gh returned an issue URL with an unsupported scheme: ${issue.url}`)
+  }
+  // The repository's owner and name, as the issue's link names them.
+  const segments = parsedUrl.pathname.split('/').slice(1, 3)
+  if (segments.length < 2 || segments[0] === '' || segments[1] === '') {
+    throw new TaskSourceError('failed', `gh returned an issue URL without a repository path: ${issue.url}`)
+  }
+  const labels: string[] = []
+  for (const label of issue.labels) {
+    if (typeof label !== 'object' || label === null || typeof (label as { name?: unknown }).name !== 'string') {
+      throw new TaskSourceError('failed', 'gh returned an issue response with a malformed label')
+    }
+    labels.push((label as { name: string }).name)
+  }
+  const assignees: string[] = []
+  for (const assignee of issue.assignees) {
+    if (
+      typeof assignee !== 'object' ||
+      assignee === null ||
+      typeof (assignee as { login?: unknown }).login !== 'string'
+    ) {
+      throw new TaskSourceError('failed', 'gh returned an issue response with a malformed assignee')
+    }
+    assignees.push((assignee as { login: string }).login)
+  }
+
+  return {
+    identity: segments.join('/'),
+    number: issue.number,
+    title: issue.title,
+    isOpen: issue.state === 'OPEN',
+    closedAt: issue.closedAt,
+    updatedAt: issue.updatedAt,
+    labels,
+    assignees,
+    url: issue.url,
+    body: issue.body,
+  }
+}
+
 export const githubIssues = (workspace: string): TaskSource => ({
   readOne: async number => {
     const stdout = await gh(workspace, [
@@ -626,21 +689,8 @@ export const githubIssues = (workspace: string): TaskSource => ({
       '--json',
       'number,title,state,closedAt,updatedAt,url,body,labels,assignees',
     ])
-    const issue: ViewedIssue = JSON.parse(stdout)
 
-    return {
-      // The repository's owner and name, as the issue's link names them.
-      identity: new URL(issue.url).pathname.split('/').slice(1, 3).join('/'),
-      number: issue.number,
-      title: issue.title,
-      isOpen: issue.state === 'OPEN',
-      closedAt: issue.closedAt,
-      updatedAt: issue.updatedAt,
-      labels: issue.labels.map(label => label.name),
-      assignees: issue.assignees.map(assignee => assignee.login),
-      url: issue.url,
-      body: issue.body,
-    }
+    return parseViewedIssue(stdout)
   },
   read: async () => {
     const stdout = await gh(workspace, [

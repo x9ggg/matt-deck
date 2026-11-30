@@ -8552,3 +8552,45 @@ process.stdout.write(readFileSync(join(process.env.FAKE_GH_DIR, 'raw.txt'), 'utf
     assert.match(result.structuredContent.failure.message, item.match, item.name)
   }
 })
+
+test('deck_task turns invalid JSON, malformed URLs, and malformed issue payloads into a failed Task Source answer', async t => {
+  const dir = await configured()
+  const gh = await fakeGh()
+  const deck = startDeck(dir, { HOME: await home(), ...gh.env })
+  t.after(deck.stop)
+
+  const valid = viewed({ number: 9 })
+  const cases: { name: string; raw: string; match: RegExp }[] = [
+    { name: 'invalid JSON', raw: '{ not json', match: /JSON/i },
+    { name: 'non-object JSON', raw: '[]', match: /issue object/i },
+    { name: 'null JSON', raw: 'null', match: /issue object/i },
+    { name: 'missing URL', raw: JSON.stringify({ ...valid, url: undefined }), match: /URL/i },
+    { name: 'invalid URL', raw: JSON.stringify({ ...valid, url: 'not-a-url' }), match: /invalid URL/i },
+    { name: 'URL without repo path', raw: JSON.stringify({ ...valid, url: 'https://github.com/only-owner' }), match: /repository path/i },
+    { name: 'non-http URL', raw: JSON.stringify({ ...valid, url: 'file:///acme/shop/issues/9' }), match: /unsupported scheme/i },
+    { name: 'missing required fields', raw: JSON.stringify({ ...valid, state: 'UNKNOWN' }), match: /required fields/i },
+    { name: 'null body', raw: JSON.stringify({ ...valid, body: null }), match: /required fields/i },
+    { name: 'non-array labels', raw: JSON.stringify({ ...valid, labels: null }), match: /required fields/i },
+    { name: 'malformed label entry', raw: JSON.stringify({ ...valid, labels: [{}] }), match: /malformed label/i },
+    { name: 'malformed assignee entry', raw: JSON.stringify({ ...valid, assignees: [null] }), match: /malformed assignee/i },
+  ]
+
+  const rawScript = join(gh.env.PATH, 'gh-raw.mjs')
+  await writeFile(
+    rawScript,
+    `import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+process.stdout.write(readFileSync(join(process.env.FAKE_GH_DIR, 'raw.txt'), 'utf8'))
+`,
+  )
+  await writeFile(join(gh.env.PATH, 'gh'), `#!/bin/sh\nexec "${process.execPath}" "${rawScript}" "$@"\n`, { mode: 0o755 })
+
+  for (const item of cases) {
+    await writeFile(join(gh.env.PATH, 'raw.txt'), item.raw)
+    const result = await deck.callTool('deck_task', { number: 9 })
+    assert.equal(result.isError, false, item.name)
+    assert.equal(result.structuredContent.ok, false, item.name)
+    assert.equal(result.structuredContent.failure.kind, 'failed', item.name)
+    assert.match(result.structuredContent.failure.message, item.match, item.name)
+  }
+})
