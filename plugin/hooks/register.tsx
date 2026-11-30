@@ -652,6 +652,11 @@ const readSession = ($: EngineInterface, sessionId: string, isStart = false) => 
     }
     unlocks = freshUnlocks()
     try {
+      if (isCurrent()) {
+        await update($, view, current =>
+          isCurrent() && current.isUnanswered ? { ...current, isUnanswered: false } : current,
+        )
+      }
       const config = await loadConfig($, isCurrent, sessionId)
       if (config === undefined || !isCurrent() || (await $.session.id()) !== sessionId) {
         return
@@ -673,7 +678,23 @@ const readSession = ($: EngineInterface, sessionId: string, isStart = false) => 
       if (config.status === 'configured') {
         $.clock.after(0, () => void loadTasks($, false))
         $.clock.after(0, () => void loadSkills($))
-        poll ??= $.clock.every(POLL_MS, () => void loadTasks($, false))
+        poll ??= $.clock.every(POLL_MS, () => {
+          void (async () => {
+            if (reading !== undefined && !reading.isEnded) {
+              return
+            }
+            const currentSession = await $.session.id()
+            const { sessionId: shown, config: shownConfig } = await read($, view)
+            if (
+              (reading === undefined || reading.isEnded) &&
+              currentSession !== endedSession &&
+              shown === currentSession &&
+              shownConfig.status === 'configured'
+            ) {
+              await loadTasks($, false)
+            }
+          })()
+        })
         if (isFirst) {
           startHeartbeat($)
         }
@@ -844,6 +865,13 @@ export const register: Register = on => {
     taskReads = freshTaskReads()
     if (e.reason === 'clear') {
       await update($, ask, current => (current.status === 'held' ? { ...current, status: 'none' as const } : current))
+    }
+    if ((e.reason === 'clear' || e.reason === 'resume') && (reading === undefined || reading.sessionId === e.sessionId)) {
+      await update($, view, current =>
+        current.isUnanswered && (current.sessionId === '' || current.sessionId === e.sessionId)
+          ? { ...current, isUnanswered: false }
+          : current,
+      )
     }
     if (heartbeat !== undefined) {
       // As the process exits the Deck service has gone first, and connecting
