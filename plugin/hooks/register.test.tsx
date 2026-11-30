@@ -4582,3 +4582,336 @@ test('the top does not show an Orphaned Task held by this Session as executing, 
   expect(inlineLiveText).not.toContain('▶ #16')
   await inlineLive.unmount()
 })
+
+test('a task read started before /clear crossing ten seconds neither marks the new Session unanswered nor clears the new Session\'s own unanswered notice', async ($, on) => {
+  const state = clearableState(on)
+  let answer: Answer | Promise<Answer> = tasks({ ready: [task(15, '旧会话任务')] })
+  const seen = engine(on, { config: { structuredContent: CONFIGURED, isError: false }, tasks: () => answer })
+  await start($)
+  await seen.clock.settle()
+
+  // Start a timed read in the old Session that stays in flight across /clear.
+  let finishOld!: (value: Answer) => void
+  answer = new Promise<Answer>(resolve => {
+    finishOld = resolve
+  })
+  await seen.clock.advance(60_000)
+
+  // 5s later, /clear starts a new Session whose own task read also waits.
+  await seen.clock.advance(5_000)
+  let finishNew!: (value: Answer) => void
+  answer = new Promise<Answer>(resolve => {
+    finishNew = resolve
+  })
+  await $.session.end({ reason: 'clear', sessionId: 'a1b2c3d4-session', resume: { id: 'a1b2c3d4-session' } } as never)
+  state.clear()
+  seen.sessionId = '2c9f224f-cleared'
+  await seen.clock.settle()
+
+  // Another 5s: the old read crosses 10s, while the new Session's read has waited only 5s.
+  await seen.clock.advance(5_000)
+  const mid = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(mid)).toContain('正在读取 Task…')
+  expect(await texts(mid)).not.toContain(UNANSWERED[0])
+  await mid.unmount()
+
+  // Another 5s: the new Session's own read crosses 10s and shows the unanswered notice.
+  await seen.clock.advance(5_000)
+  const overdue = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  const overdueLines = await texts(overdue)
+  expect(overdueLines.slice(overdueLines.indexOf(UNANSWERED[0]!))).toEqual(UNANSWERED)
+  await overdue.unmount()
+
+  // The old read finally resolves: it must neither replace the Tasks nor clear the new Session's unanswered notice.
+  finishOld(tasks({ ready: [task(99, '不该出现的旧任务')] }))
+  await seen.clock.settle()
+  const stillOverdue = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(stillOverdue)).toContain(UNANSWERED[0])
+  expect(await stillOverdue.find({ key: 'task:99' })).toBeUndefined()
+  await stillOverdue.unmount()
+
+  // The new Session's read resolves and clears the notice.
+  finishNew(tasks({ ready: [task(21, '新会话任务')] }))
+  await seen.clock.settle()
+  const loaded = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(loaded)).not.toContain(UNANSWERED[0])
+  expect((await loaded.find({ key: 'task:21' }))?.text).toMatch(/^◇ #21 新会话任务/)
+  await loaded.unmount()
+})
+
+test('a project config read started before /clear crossing ten seconds neither marks the new Session unanswered nor clears the new Session\'s own unanswered notice', async ($, on) => {
+  const state = clearableState(on)
+  const oldConfig = gate()
+  const newConfig = gate()
+  let configWait: Promise<void> | undefined = oldConfig.waiting
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    waitFor: tool => (tool === 'deck_config' ? configWait : undefined),
+  })
+  await start($)
+
+  // 5s into the old Session's unanswered config read, /clear starts a new Session whose config read also waits.
+  await seen.clock.advance(5_000)
+  configWait = newConfig.waiting
+  await $.session.end({ reason: 'clear', sessionId: 'a1b2c3d4-session', resume: { id: 'a1b2c3d4-session' } } as never)
+  state.clear()
+  seen.sessionId = '2c9f224f-cleared'
+  await seen.clock.settle()
+
+  // Another 5s: the old read crosses 10s, while the new Session's config read has waited only 5s.
+  await seen.clock.advance(5_000)
+  const mid = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(mid)).toEqual(['正在读取项目配置…'])
+  await mid.unmount()
+
+  // Another 5s: the new Session's own config read crosses 10s.
+  await seen.clock.advance(5_000)
+  const overdue = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(overdue)).toEqual(UNANSWERED)
+  await overdue.unmount()
+
+  // The old config read resolves late: the new Session stays unanswered.
+  oldConfig.release()
+  await seen.clock.settle()
+  const stillOverdue = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(stillOverdue)).toEqual(UNANSWERED)
+  await stillOverdue.unmount()
+
+  // The new Session's config read resolves and renders the project.
+  newConfig.release()
+  await seen.clock.settle()
+  const loaded = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(loaded)).toContain('shop')
+  expect(await texts(loaded)).not.toContain(UNANSWERED[0])
+  await loaded.unmount()
+})
+
+test('within one Session, a superseded task read crossing ten seconds neither marks the view unanswered nor clears a newer read\'s unanswered state', async ($, on) => {
+  const unansweredWrites: boolean[] = []
+  on('state.set', { plugin: 'matt-deck', key: 'view' }, (_, e, next) => {
+    const value = (e.value as { value?: { isUnanswered?: boolean } } | undefined)?.value
+    if (typeof value?.isUnanswered === 'boolean') {
+      unansweredWrites.push(value.isUnanswered)
+    }
+
+    return next(e)
+  })
+
+  const initial = tasks({ ready: [task(15, '配置技能'), task(17, '安装')] })
+  const refreshed = tasks({ ready: [task(15, '配置技能')], done: [task(17, '安装', { isOpen: false })] })
+  const latest = tasks({ done: [task(15, '配置技能', { isOpen: false }), task(17, '安装', { isOpen: false })] })
+  let answer: Answer | Promise<Answer> = initial
+  const seen = engine(on, { config: { structuredContent: CONFIGURED, isError: false }, tasks: () => answer })
+  await start($)
+  await seen.clock.settle()
+
+  // Start timed read #1 and hold it in flight.
+  let finishStale!: (value: Answer) => void
+  answer = new Promise<Answer>(resolve => {
+    finishStale = resolve
+  })
+  await seen.clock.advance(60_000)
+
+  // 5s later, refresh #2 answers first and supersedes read #1.
+  await seen.clock.advance(5_000)
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  answer = refreshed
+  await ui.press({ key: 'refresh' })
+  await seen.clock.settle()
+  unansweredWrites.length = 0
+
+  // Another 5s: superseded read #1 crosses 10s; it must not set isUnanswered.
+  await seen.clock.advance(5_000)
+  expect(unansweredWrites).not.toContain(true)
+
+  // Start refresh #3, let it cross 10s so isUnanswered becomes true, then resolve stale read #1.
+  let finishLatest!: (value: Answer) => void
+  answer = new Promise<Answer>(resolve => {
+    finishLatest = resolve
+  })
+  await ui.press({ key: 'refresh' })
+  await seen.clock.advance(10_000)
+  expect(unansweredWrites.at(-1)).toBe(true)
+
+  const beforeStaleResolved = unansweredWrites.length
+  finishStale(initial)
+  await seen.clock.settle()
+  expect(unansweredWrites.slice(beforeStaleResolved)).toEqual([])
+
+  // Refresh #3 resolves, clears isUnanswered, and updates the Tasks.
+  finishLatest(latest)
+  await seen.clock.settle()
+  expect(unansweredWrites.at(-1)).toBe(false)
+  await ui.unmount()
+
+  const after = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect((await after.find({ key: 'task:15' }))?.text).toMatch(/^◆ #15 配置技能/)
+  await after.unmount()
+})
+
+test('a project config read retiring on session.end before the Session id moves neither commits nor opens the Pane', async ($, on) => {
+  const state = clearableState(on)
+  const oldConfig = gate()
+  const newConfig = gate()
+  let configWait: Promise<void> | undefined = oldConfig.waiting
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    waitFor: tool => (tool === 'deck_config' ? configWait : undefined),
+  })
+  await start($)
+
+  // Let the old Session's config read cross 10s, then end that Session before the id moves.
+  await seen.clock.advance(10_000)
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: 'a1b2c3d4-session', resume: { id: 'a1b2c3d4-session' } } as never)
+
+  // Even if the old read resolves before the id moves, it must not open the Pane or start Tasks/heartbeat.
+  oldConfig.release()
+  await seen.clock.settle()
+  expect(seen.opened).toEqual([])
+  expect(callsOf(seen, 'deck_config')).toHaveLength(1)
+  expect(callsOf(seen, 'deck_tasks')).toEqual([])
+  expect(callsOf(seen, 'deck_heartbeat')).toEqual([])
+
+  // A subsequent Session read still owns start-of-session actions cleanly without stale unanswered state.
+  state.clear()
+  seen.sessionId = '2c9f224f-cleared'
+  configWait = newConfig.waiting
+  const loading = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(loading)).toEqual(['正在读取项目配置…'])
+  await loading.unmount()
+
+  newConfig.release()
+  await seen.clock.settle()
+  expect(seen.opened).toEqual([PANE])
+  expect(callsOf(seen, 'deck_heartbeat')).toEqual([{ session: '2c9f224f-cleared' }])
+  const loaded = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(loaded)).not.toContain(UNANSWERED[0])
+  expect(await loaded.find({ type: 'Text', text: /2c9f224f/ })).toBeDefined()
+  await loaded.unmount()
+})
+
+test('session.end for an old Session arriving after the new Session started reading does not retire the new Session\'s unanswered notice', async ($, on) => {
+  const state = clearableState(on)
+  const oldConfig = gate()
+  const newConfig = gate()
+  let configWait: Promise<void> | undefined = oldConfig.waiting
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    waitFor: tool => (tool === 'deck_config' ? configWait : undefined),
+  })
+  await start($)
+
+  // Session id flips and the new Session starts reading before session.end for the old Session arrives.
+  state.clear()
+  seen.sessionId = '2c9f224f-cleared'
+  configWait = newConfig.waiting
+  const mountNew = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  await seen.clock.settle()
+  await mountNew.unmount()
+
+  await $.session.end({ reason: 'clear', sessionId: 'a1b2c3d4-session', resume: { id: 'a1b2c3d4-session' } } as never)
+
+  // The new Session's config read crosses 10s and still shows the unanswered notice.
+  await seen.clock.advance(10_000)
+  const overdue = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(overdue)).toEqual(UNANSWERED)
+  await overdue.unmount()
+
+  newConfig.release()
+  await seen.clock.settle()
+  const loaded = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(loaded)).toContain('shop')
+  expect(await texts(loaded)).not.toContain(UNANSWERED[0])
+  await loaded.unmount()
+})
+
+test('an in-flight overdue state write finishing after deck_config answers does not leave the Pane stuck unanswered', async ($, on) => {
+  const configGate = gate()
+  const tasksGate = gate()
+  const overdueStarted = gate()
+  const holdOverdueWrite = gate()
+  let held = false
+  on('state.set', { plugin: 'matt-deck', key: 'view' }, async (_, e, next) => {
+    const value = (e.value as { value?: { isUnanswered?: boolean } } | undefined)?.value
+    if (!held && value?.isUnanswered === true) {
+      held = true
+      overdueStarted.release()
+      await holdOverdueWrite.waiting
+    }
+
+    return next(e)
+  })
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    waitFor: tool => (tool === 'deck_config' ? configGate.waiting : tool === 'deck_tasks' ? tasksGate.waiting : undefined),
+  })
+  await start($)
+
+  // At 10s, the overdue callback starts writing isUnanswered: true and pauses mid-write.
+  const advancing = seen.clock.advance(10_000)
+  await overdueStarted.waiting
+
+  // deck_config answers while that write is still in flight; then the write finishes.
+  configGate.release()
+  holdOverdueWrite.release()
+  await advancing
+  await seen.clock.settle()
+
+  // With tasks still loading (< 10s), the Pane must show loading, not a stuck unanswered notice.
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(ui)).toContain('正在读取 Task…')
+  expect(await texts(ui)).not.toContain(UNANSWERED[0])
+  await ui.unmount()
+
+  tasksGate.release()
+  await seen.clock.settle()
+})
+
+test('when two overlapping task reads are overdue and one rejects, the Pane stays unanswered until the other answers', async ($, on) => {
+  let rejectFirst!: (error: Error) => void
+  let resolveSecond!: (value: Answer) => void
+  let calls = 0
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () => {
+      calls++
+      if (calls === 1) {
+        return new Promise<Answer>((_, reject) => {
+          rejectFirst = reject
+        })
+      }
+
+      return new Promise<Answer>(resolve => {
+        resolveSecond = resolve
+      })
+    },
+  })
+  await start($)
+
+  // Read #1 started at t=0; at t=5s, turn.complete starts overlapping Read #2 while tasks are still loading.
+  await seen.clock.advance(5_000)
+  await turnEnd($, 't1')
+  await seen.clock.settle()
+  expect(calls).toBe(2)
+
+  // Both reads cross 10s (at t=10s and t=15s).
+  await seen.clock.advance(10_000)
+  const overdue = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(overdue)).toContain(UNANSWERED[0])
+  await overdue.unmount()
+
+  // Read #1 rejects while Read #2 is still overdue: the unanswered notice must stay.
+  rejectFirst(new Error('transport closed'))
+  await seen.clock.settle()
+  const stillOverdue = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(stillOverdue)).toContain(UNANSWERED[0])
+  await stillOverdue.unmount()
+
+  // Read #2 answers: the notice clears and the Tasks appear.
+  resolveSecond(tasks({ ready: [task(22, '并发恢复')] }))
+  await seen.clock.settle()
+  const loaded = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(loaded)).not.toContain(UNANSWERED[0])
+  expect((await loaded.find({ key: 'task:22' }))?.text).toMatch(/^◇ #22 并发恢复/)
+  await loaded.unmount()
+})

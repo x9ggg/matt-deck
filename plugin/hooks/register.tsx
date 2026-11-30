@@ -91,21 +91,69 @@ const HELD_SEND_MS = 100
 // waiting on.
 const UNANSWERED_MS = 10_000
 
+type OverdueCall = { isCurrent: () => boolean; stillCurrent: () => Promise<boolean> }
+const overdueWatched = new Set<OverdueCall>()
+
+const hasOtherOverdue = async (self: OverdueCall) => {
+  for (const entry of [...overdueWatched]) {
+    if (entry === self) {
+      continue
+    }
+    if (await entry.stillCurrent()) {
+      return true
+    }
+    if (!entry.isCurrent()) {
+      overdueWatched.delete(entry)
+    }
+  }
+
+  return false
+}
+
 // Calls a tool of the Deck service to read the project config or the Tasks.
 // The host puts a call no permission rule allows through the Session's
 // permission hooks first, and a hook waiting for the person keeps the call
 // waiting with it: the Pane is told of a call not answered after
-// UNANSWERED_MS, until it answers.
-const callWatched = async ($: EngineInterface, server: string, tool: string, args: Record<string, unknown>) => {
-  const overdue = $.clock.after(
-    UNANSWERED_MS,
-    () => void update($, view, current => ({ ...current, isUnanswered: true })),
-  )
+// UNANSWERED_MS, until it answers, so long as the call is still current.
+const callWatched = async (
+  $: EngineInterface,
+  server: string,
+  tool: string,
+  args: Record<string, unknown>,
+  isCurrent: () => boolean,
+  expectedSession: Promise<string> | string,
+) => {
+  let isDone = false
+  const stillCurrent = async () => isCurrent() && (await $.session.id()) === (await expectedSession)
+  const entry: OverdueCall = { isCurrent, stillCurrent }
+  let marking: Promise<void> | undefined
+  const overdue = $.clock.after(UNANSWERED_MS, () => {
+    marking = (async () => {
+      if (isDone || !(await stillCurrent()) || isDone) {
+        return
+      }
+      overdueWatched.add(entry)
+      await update($, view, current =>
+        isDone || !isCurrent() || current.isUnanswered ? current : { ...current, isUnanswered: true },
+      )
+    })().catch(() => undefined)
+  })
+  let isAnswered = false
   try {
-    return await $.mcp.call(server, tool, args)
+    const result = await $.mcp.call(server, tool, args)
+    isAnswered = true
+
+    return result
   } finally {
+    isDone = true
     overdue.cancel()
-    await update($, view, current => (current.isUnanswered ? { ...current, isUnanswered: false } : current))
+    await marking
+    overdueWatched.delete(entry)
+    if ((await stillCurrent()) && (isAnswered || !(await hasOtherOverdue(entry)))) {
+      await update($, view, current =>
+        isCurrent() && current.isUnanswered ? { ...current, isUnanswered: false } : current,
+      )
+    }
   }
 }
 
@@ -171,12 +219,19 @@ const announceClosed = async ($: EngineInterface, list: TaskList, watching: type
   $.ui.toast(`◆ 成就已解锁  #${task.number} ${task.title}${progress}`)
 }
 
-const loadConfig = async ($: EngineInterface): Promise<ConfigView> => {
+const loadConfig = async (
+  $: EngineInterface,
+  isCurrent: () => boolean,
+  expectedSession: string,
+): Promise<ConfigView | undefined> => {
   const deck = await $.mcp.connect('deck')
+  if (!isCurrent()) {
+    return undefined
+  }
   if (!deck.isConnected) {
     return { status: 'unreachable', message: deck.message }
   }
-  const answer = await callWatched($, deck.server, 'deck_config', {})
+  const answer = await callWatched($, deck.server, 'deck_config', {}, isCurrent, expectedSession)
   if (answer.isError) {
     return { status: 'error', message: textOf(answer) }
   }
@@ -196,15 +251,30 @@ const loadTasks = async ($: EngineInterface, refresh: boolean) => {
   const reads = taskReads
   const readOrder = ++reads.started
   const startedSession = $.session.id()
+  const isCurrent = () => reads === taskReads && readOrder > reads.applied
   const deck = await $.mcp.connect('deck')
+  if (!isCurrent()) {
+    return
+  }
   let answer: DeckTasksAnswer
   if (!deck.isConnected) {
     answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
   } else {
-    const result = await callWatched($, deck.server, 'deck_tasks', refresh ? { refresh: true } : {})
-    answer = result.isError
-      ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
-      : JSON.parse(result.content[0]!.text!)
+    try {
+      const result = await callWatched(
+        $,
+        deck.server,
+        'deck_tasks',
+        refresh ? { refresh: true } : {},
+        isCurrent,
+        startedSession,
+      )
+      answer = result.isError
+        ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
+        : JSON.parse(result.content[0]!.text!)
+    } catch {
+      return
+    }
   }
   const checkedAt = await $.clock.now()
   const sessionId = await $.session.id()
@@ -222,7 +292,7 @@ const loadTasks = async ($: EngineInterface, refresh: boolean) => {
       ? { status: 'loaded', list: answer }
       : { status: 'failed', failure: answer.failure, ...(before === undefined ? {} : { list: before }) }
 
-    return { ...current, tasks, checkedAt }
+    return { ...current, tasks, checkedAt, isUnanswered: false }
   })
   if (answer.ok && reads === taskReads && readOrder >= reads.applied && sessionId !== endedSession) {
     await announceClosed($, answer, watching, order)
@@ -557,7 +627,7 @@ const startHeartbeat = ($: EngineInterface) => {
 // whether what the start of a Session does is still to be done; and the
 // timer of the timed reads: kept here, not in the Session's state, which a
 // /clear starts over.
-let reading: { sessionId: string; done: Promise<void> } | undefined
+let reading: { sessionId: string; done: Promise<void>; isEnded: boolean } | undefined
 let isStartDue = false
 let poll: { cancel: () => void } | undefined
 
@@ -572,7 +642,9 @@ let poll: { cancel: () => void } | undefined
 // malformed one to say why, before the Tasks are read, the first read being
 // the baseline of the unlocks; and the heartbeat starts.
 const readSession = ($: EngineInterface, sessionId: string, isStart = false) => {
-  const under = { sessionId, done: Promise.resolve() }
+  const under = { sessionId, done: Promise.resolve(), isEnded: false }
+  const isCurrent = () => !under.isEnded && reading === under
+  reading = under
   under.done = (async () => {
     if (isStart) {
       isStartDue = true
@@ -580,12 +652,17 @@ const readSession = ($: EngineInterface, sessionId: string, isStart = false) => 
     }
     unlocks = freshUnlocks()
     try {
-      const config = await loadConfig($)
-      if ((await $.session.id()) !== sessionId) {
+      const config = await loadConfig($, isCurrent, sessionId)
+      if (config === undefined || !isCurrent() || (await $.session.id()) !== sessionId) {
         return
       }
       taskReads = freshTaskReads()
-      await update($, view, current => ({ ...current, sessionId, config }))
+      await update($, view, current =>
+        !isCurrent() ? current : { ...current, sessionId, config, isUnanswered: false },
+      )
+      if (!isCurrent()) {
+        return
+      }
       const isFirst = isStartDue
       isStartDue = false
       if (isFirst && (config.status === 'configured' || config.status === 'error')) {
@@ -607,7 +684,6 @@ const readSession = ($: EngineInterface, sessionId: string, isStart = false) => 
       }
     }
   })()
-  reading = under
 
   return under.done
 }
@@ -761,6 +837,9 @@ export const register: Register = on => {
   // again, under that one.
   on('session.end', async ($, e, next) => {
     endedSession = e.sessionId
+    if (reading?.sessionId === e.sessionId) {
+      reading.isEnded = true
+    }
     unlocks = freshUnlocks()
     taskReads = freshTaskReads()
     if (e.reason === 'clear') {
