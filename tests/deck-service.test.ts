@@ -226,21 +226,21 @@ test('deck_setup_survey prefills the Task Source from the Matt issue tracker doc
   })
 })
 
-test('deck_setup_survey names a tracker this milestone has no Task Source for', async t => {
-  const local = await workspace()
-  await issueTrackerDoc(local, '# Issue tracker: Local Markdown')
+test('deck_setup_survey names a tracker Deck has no Task Source for', async t => {
+  const unsupported = await workspace()
+  await issueTrackerDoc(unsupported, '# Issue tracker: Linear')
   const bare = await workspace()
-  const withLocal = startDeck(local, { HOME: await home() })
+  const withUnsupported = startDeck(unsupported, { HOME: await home() })
   const withoutDoc = startDeck(bare, { HOME: await home() })
-  t.after(withLocal.stop)
+  t.after(withUnsupported.stop)
   t.after(withoutDoc.stop)
 
-  const a = await withLocal.callTool('deck_setup_survey')
+  const a = await withUnsupported.callTool('deck_setup_survey')
   const b = await withoutDoc.callTool('deck_setup_survey')
 
   assert.deepEqual(a.structuredContent.taskSource, {
     doc: 'docs/agents/issue-tracker.md',
-    tracker: 'Local Markdown',
+    tracker: 'Linear',
     type: null,
   })
   assert.equal(b.structuredContent.taskSource, null)

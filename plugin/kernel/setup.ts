@@ -1,13 +1,44 @@
 // Task kernel: what the configure skill needs to know before it asks the
 // user anything.
-import { open, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { lstat, open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import { readProjectConfig } from './config.ts'
+import { localMarkdownPathProblem, normalizeLocalMarkdownPath, readProjectConfig } from './config.ts'
 import { hostCopies, installedPlugins, readAll } from './skills.ts'
-import type { ProjectConfig } from './config.ts'
+import type { ProjectConfig, TaskSourceConfig } from './config.ts'
 
 const ISSUE_TRACKER_DOC = 'docs/agents/issue-tracker.md'
+const DEFAULT_LOCAL_MARKDOWN_PATH = '.scratch'
+
+const CODE_FENCE = /^\s*(`{3,}|~{3,})(.*)$/
+const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i
+const PLACEHOLDER_SEGMENT = /^(?:<[^/>]+>|\{[^/}]+\}|\[[^/\]]+\]|\*)$/
+const HAS_PLACEHOLDER = /<[^/>]+>|\{[^/}]+\}|\[[^/\]]+\]|\*/
+
+type CodeFence = { char: string; length: number; lang: string }
+
+const updateCodeFence = (
+  line: string,
+  fence: CodeFence | undefined,
+): { nextFence: CodeFence | undefined; isFenceLine: boolean } => {
+  const marker = CODE_FENCE.exec(line)
+  if (fence !== undefined) {
+    if (
+      marker !== null &&
+      marker[1]![0] === fence.char &&
+      marker[1]!.length >= fence.length &&
+      marker[2]!.trim() === ''
+    ) {
+      return { nextFence: undefined, isFenceLine: true }
+    }
+    return { nextFence: fence, isFenceLine: false }
+  }
+  if (marker !== null && !(marker[1]![0] === '`' && marker[2]!.includes('`'))) {
+    const lang = marker[2]!.trim().split(/\s+/)[0] ?? ''
+    return { nextFence: { char: marker[1]![0]!, length: marker[1]!.length, lang }, isFenceLine: true }
+  }
+  return { nextFence: undefined, isFenceLine: false }
+}
 
 const ifExists = async <T>(read: () => Promise<T>): Promise<T | undefined> => {
   try {
@@ -20,24 +51,824 @@ const ifExists = async <T>(read: () => Promise<T>): Promise<T | undefined> => {
   }
 }
 
-// The tracker named by the Matt issue tracker doc, as its heading writes it
-// (`# Issue tracker: GitHub`), and the Task Source type it maps to. `tracker`
-// is null when the doc exists but its heading names none; `type` is null when
-// there is no Task Source to prefill.
-type TaskSourcePrefill = {
-  doc: string
-  tracker: string | null
-  type: ProjectConfig['taskSource']['type'] | null
+export type DirectoryState = 'ready' | 'missing' | 'broken-symlink' | 'not-directory' | 'unreadable' | 'failed'
+
+const mapDirectoryError = (error: any, viaSymlink: boolean): DirectoryState => {
+  const code = error?.code
+  if (code === 'ELOOP' || (viaSymlink && code === 'ENOENT')) {
+    return 'broken-symlink'
+  }
+  if (code === 'EACCES' || code === 'EPERM') {
+    return 'unreadable'
+  }
+  if (code === 'ENOTDIR') {
+    return 'not-directory'
+  }
+  return 'failed'
 }
 
-const readTaskSourcePrefill = async (workspace: string): Promise<TaskSourcePrefill | null> => {
+// Checks whether a validated relative local-markdown directory under
+// `workspace` is ready, not created yet (`missing`), or unusable, without
+// throwing on filesystem problems.
+const inspectDirectoryState = async (workspace: string, taskPath: string): Promise<DirectoryState> => {
+  const segments = taskPath.split('/')
+  let current = workspace
+  for (const segment of segments) {
+    current = join(current, segment)
+    let lstats
+    try {
+      lstats = await lstat(current)
+    } catch (error: any) {
+      if (error?.code === 'ENOENT') {
+        return 'missing'
+      }
+      return mapDirectoryError(error, false)
+    }
+    if (lstats.isSymbolicLink()) {
+      let targetStats
+      try {
+        targetStats = await stat(current)
+      } catch (error: any) {
+        return mapDirectoryError(error, true)
+      }
+      if (!targetStats.isDirectory()) {
+        return 'not-directory'
+      }
+    } else if (!lstats.isDirectory()) {
+      return 'not-directory'
+    }
+  }
+
+  let realRoot: string
+  try {
+    realRoot = await realpath(current)
+  } catch (error: any) {
+    return mapDirectoryError(error, true)
+  }
+
+  try {
+    await readdir(realRoot)
+  } catch (error: any) {
+    if (error?.code === 'ENOENT') {
+      return 'missing'
+    }
+    return mapDirectoryError(error, false)
+  }
+
+  return 'ready'
+}
+
+export type LocalMarkdownCandidate = {
+  path: string
+  evidence: string
+  directoryState: DirectoryState
+}
+
+export type LocalMarkdownInvalidPath = {
+  path: string
+  evidence: string
+  reason: string
+}
+
+type ExistingTaskSourceSummary =
+  | { type: 'github-issues' }
+  | { type: 'local-markdown'; path: string; directoryState: DirectoryState }
+
+type DocTaskSourceSummary =
+  | { type: 'github-issues' }
+  | {
+      type: 'local-markdown'
+      path: string
+      pathSource: 'default' | 'doc'
+      pathEvidence?: string
+      directoryState: DirectoryState
+    }
+
+export type TaskSourceConflict =
+  | {
+      kind: 'multiple-doc-paths'
+      candidates: LocalMarkdownCandidate[]
+      invalidPaths?: LocalMarkdownInvalidPath[]
+      existing?: ExistingTaskSourceSummary
+    }
+  | {
+      kind: 'invalid-doc-path'
+      invalidPaths: LocalMarkdownInvalidPath[]
+      defaultPath: string
+      defaultDirectoryState: DirectoryState
+      existing?: ExistingTaskSourceSummary
+    }
+  | {
+      kind: 'existing-config'
+      doc: DocTaskSourceSummary
+      existing: ExistingTaskSourceSummary
+    }
+
+// The tracker named by the Matt issue tracker doc, as its heading writes it
+// (`# Issue tracker: GitHub` or `# Issue tracker: Local Markdown`), and the
+// Task Source it maps to. `tracker` is null when the doc exists but its heading
+// names none; `type` is null when there is no Task Source to prefill. For Local
+// Markdown, `path` is `.scratch` by default or the doc's unique valid custom
+// relative directory (with `pathEvidence`), or null when the doc names multiple
+// or invalid paths (detailed in `conflict`). `conflict` is also present when
+// the doc prefill disagrees with the existing project config.
+type TaskSourcePrefill =
+  | {
+      doc: string
+      tracker: string | null
+      type: null
+    }
+  | {
+      doc: string
+      tracker: string
+      type: 'github-issues'
+      conflict?: Extract<TaskSourceConflict, { kind: 'existing-config' }>
+    }
+  | {
+      doc: string
+      tracker: string
+      type: 'local-markdown'
+      path: string
+      pathSource: 'default' | 'doc'
+      pathEvidence?: string
+      directoryState: DirectoryState
+      conflict?: Extract<TaskSourceConflict, { kind: 'existing-config' }>
+    }
+  | {
+      doc: string
+      tracker: string
+      type: 'local-markdown'
+      path: null
+      pathSource: null
+      conflict: Extract<TaskSourceConflict, { kind: 'multiple-doc-paths' | 'invalid-doc-path' }>
+    }
+
+type RawCandidateKind =
+  | 'explicit'
+  | 'layout-placeholder'
+  | 'layout-standalone'
+  | 'layout-issues-dir'
+  | 'layout-concrete-container'
+  | 'layout-concrete-issues'
+  | 'tree'
+
+type RawCandidate = {
+  raw: string
+  evidence: string
+  kind: RawCandidateKind
+}
+
+const trimUnquotedPath = (token: string) => {
+  let result = token.replace(/^[("'[\u2018\u201c（【]+/, '')
+  result = result.replace(/[,;:!?"'\]）)】，。\u2019\u201d]+$/, '')
+  // Strip trailing sentence periods while preserving `.`, `..`, and `.../..`.
+  while (result.endsWith('.') && result !== '.' && result !== '..' && !result.endsWith('/..')) {
+    result = result.slice(0, -1)
+  }
+  return result
+}
+
+const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:[\\/]/
+const SHELL_COMMAND_PREFIX =
+  /^(?:mkdir|git|cd|ls|cp|mv|rm|touch|cat|echo|find|rg|grep|sed|awk|head|tail|code|open|vim|nvim|nano|gh|node|npm|npx|pnpm|yarn|python|python3|sh|bash|zsh)\s+/i
+const TICKET_FIELD_PREFIX =
+  /^(?:status|type|parent|blocked\s+by|labels?|priority|assignee|assignees|updated|closed|created)\s*:/i
+const CLI_FLAG_TOKEN = /\s--?[A-Za-z0-9]/
+const TREE_FENCE_LANG = /^(?:|text|txt|plain|plaintext|tree)$/i
+const FOLLOWING_DIR_WORD = /^\s*(?:directory|folder|dir|目录)/i
+const CONTRAST_STOP = /\b(?:instead\s+of|rather\s+than|not\s+(?:in|under|at))\b|(?:而非|而不是)/i
+
+// True when `token` contains markdown heading syntax, field colons, shell
+// commands/operators, or CLI flags that cannot be a task root path.
+const isDisallowedPathSyntax = (token: string): boolean => {
+  if (token === '' || token.startsWith('#') || token.startsWith('-')) {
+    return true
+  }
+  const withoutDrive = WINDOWS_DRIVE_PREFIX.test(token) ? token.slice(2) : token
+  if (/[:;|&=$?!*<>{}]/.test(withoutDrive)) {
+    return true
+  }
+  if (SHELL_COMMAND_PREFIX.test(token) || CLI_FLAG_TOKEN.test(token)) {
+    return true
+  }
+  return false
+}
+
+// True when `token` carries an explicit filesystem path cue (`/`, `\`, leading
+// `.`, leading `~`, or Windows drive prefix) rather than a bare prose word.
+const hasDirectoryPathCue = (token: string): boolean =>
+  token.includes('/') ||
+  token.includes('\\') ||
+  token.startsWith('.') ||
+  token.startsWith('~') ||
+  WINDOWS_DRIVE_PREFIX.test(token)
+
+// If `token` matches a Matt skills Local Markdown layout path (e.g.
+// `<root>/<feature>/spec.md`, `<root>/<feature>/map.md`,
+// `<root>/<feature>/issues/<NN>-<slug>.md`, or `<root>/issues/<NN>-<slug>.md`),
+// returns the `<root>` prefix and classification; otherwise undefined.
+const parseLayoutToken = (
+  token: string,
+): { root: string; kind: Exclude<RawCandidateKind, 'explicit' | 'tree'> } | undefined => {
+  if (token === '' || URL_SCHEME.test(token)) {
+    return undefined
+  }
+  const hasLeadingSlash = token.startsWith('/')
+  const stripped = token.replace(/\/+$/, '')
+  if (stripped === '') {
+    return undefined
+  }
+  const segments = stripped.split('/')
+
+  const acceptRoot = (
+    prefix: string,
+    kind: Exclude<RawCandidateKind, 'explicit' | 'tree'>,
+  ): { root: string; kind: Exclude<RawCandidateKind, 'explicit' | 'tree'> } | undefined => {
+    if (prefix === '' && !hasLeadingSlash) {
+      return undefined
+    }
+    const root = prefix === '' ? '/' : prefix
+    if (isDisallowedPathSyntax(root)) {
+      return undefined
+    }
+    return { root, kind }
+  }
+
+  // `<root>/<placeholder>/spec.md`, `<root>/<placeholder>/map.md`,
+  // `<root>/<placeholder>/issues[/...]`
+  for (let i = 1; i < segments.length - 1; i++) {
+    const seg = segments[i]!
+    const next = segments[i + 1]!.toLowerCase()
+    const isLayoutTail =
+      (next === 'spec.md' || next === 'map.md') && i + 1 === segments.length - 1
+        ? true
+        : next === 'issues'
+    if (isLayoutTail && PLACEHOLDER_SEGMENT.test(seg)) {
+      return acceptRoot(segments.slice(0, i).join('/'), 'layout-placeholder')
+    }
+  }
+
+  // `<root>/<feature>/(spec.md|map.md)` with concrete feature folder name.
+  const last = segments.at(-1)!.toLowerCase()
+  if ((last === 'spec.md' || last === 'map.md') && segments.length >= 3) {
+    const feature = segments.at(-2)!
+    if (feature !== '' && !PLACEHOLDER_SEGMENT.test(feature)) {
+      return acceptRoot(segments.slice(0, -2).join('/'), 'layout-concrete-container')
+    }
+  }
+
+  // `<root>/issues[/<ticket>]`
+  const issuesIndex = segments.findIndex((seg, index) => index >= 1 && seg.toLowerCase() === 'issues')
+  if (issuesIndex >= 1) {
+    const afterIssues = segments.slice(issuesIndex + 1)
+    const isIssuesTail =
+      afterIssues.length === 0 ||
+      (afterIssues.length === 1 &&
+        (HAS_PLACEHOLDER.test(afterIssues[0]!) ||
+          /^\d+(?:-[^/]+)?\.md$/i.test(afterIssues[0]!) ||
+          /\.md$/i.test(afterIssues[0]!)))
+    if (isIssuesTail) {
+      const kind =
+        afterIssues.length === 0
+          ? 'layout-issues-dir'
+          : HAS_PLACEHOLDER.test(afterIssues[0]!)
+            ? 'layout-standalone'
+            : 'layout-concrete-issues'
+      return acceptRoot(segments.slice(0, issuesIndex).join('/'), kind)
+    }
+  }
+
+  return undefined
+}
+
+const KEY_VALUE_DECLARATION =
+  /^\s*(?:[-*+]\s+)?(?:\*\*|__)?(?:(?:(?:task|tasks|issue|issues|local\s+markdown|markdown|local)\s+(?:directory|dir|root|path|folder))|(?:(?:root|base|storage)\s+(?:directory|dir|path|folder))|directory|(?:(?:任务|工单|本地)?(?:根)?(?:目录|路径)))(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?\s*(.+?)\s*$/i
+
+const EN_STORAGE_PASSIVE =
+  /\b(?:issues?|tickets?|specs?|maps?|tasks?|local\s+markdown(?:\s+files)?)\b[^]{0,120}?\b(?:live|stored|kept|tracked|located|reside|placed|saved)\b/gi
+const EN_STORAGE_ACTIVE =
+  /\b(?:stores?|keeps?|tracks?|places?|puts?)\s+(?:all\s+|its\s+|our\s+|the\s+|local\s+|markdown\s+)*(?:issues?|tickets?|specs?|maps?|tasks?)\b/gi
+const EN_PREPOSITION = /\b(?:under|in|at)\s+(?:the\s+)?/gi
+const ZH_STORAGE = /(?:任务|工单|规格|本地\s*Markdown)[^]{0,120}?(?:存放在|保存在|放在|位于|记录在)\s*/gi
+
+const PROSE_CONNECTOR =
+  /^(?:\s*(?:,\s*(?:(?:and|or)\s+)?|(?:and|or)\s+|(?:\/|、|，|和|或)\s*)(?:(?:under|in|at)\s+)?(?:the\s+)?)/i
+
+// Splits a line into clauses at sentence/semicolon boundaries outside
+// backticks so dots inside paths like `.scratch` never split a clause.
+const splitClauses = (line: string): string[] => {
+  const clauses: string[] = []
+  let start = 0
+  let inBackticks = false
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!
+    if (ch === '`') {
+      inBackticks = !inBackticks
+      continue
+    }
+    if (inBackticks) {
+      continue
+    }
+    const isSentenceDot = ch === '.' && (i + 1 === line.length || /\s/.test(line[i + 1]!))
+    if (isSentenceDot || ch === ';' || ch === '。' || ch === '；') {
+      clauses.push(line.slice(start, i))
+      start = i + 1
+    }
+  }
+  if (start < line.length) {
+    clauses.push(line.slice(start))
+  }
+  return clauses
+}
+
+const extractPathListAt = (text: string, start: number, allowBareBacktick: boolean): string[] => {
+  const found: string[] = []
+  let pos = start
+  while (pos < text.length) {
+    while (pos < text.length && /\s/.test(text[pos]!)) {
+      pos++
+    }
+    if (pos >= text.length) {
+      break
+    }
+
+    let token: string | undefined
+    if (text[pos] === '`') {
+      const close = text.indexOf('`', pos + 1)
+      if (close === -1) {
+        break
+      }
+      const inside = text.slice(pos + 1, close).trim()
+      const after = text.slice(close + 1)
+      if (inside === '' || URL_SCHEME.test(inside)) {
+        break
+      }
+      if (parseLayoutToken(inside) !== undefined) {
+        token = inside
+      } else if (
+        !isDisallowedPathSyntax(inside) &&
+        !/\.md$/i.test(inside) &&
+        (allowBareBacktick || hasDirectoryPathCue(inside) || FOLLOWING_DIR_WORD.test(after))
+      ) {
+        token = inside
+      } else {
+        break
+      }
+      pos = close + 1
+    } else {
+      const rawMatch = /^[^\s`"'),;。，）]+/.exec(text.slice(pos))
+      if (rawMatch === null) {
+        break
+      }
+      const candidate = trimUnquotedPath(rawMatch[0])
+      const after = text.slice(pos + rawMatch[0].length)
+      if (candidate === '' || URL_SCHEME.test(candidate)) {
+        break
+      }
+      if (parseLayoutToken(candidate) !== undefined) {
+        token = candidate
+      } else if (!isDisallowedPathSyntax(candidate) && !/\.md$/i.test(candidate)) {
+        const startsLikePath =
+          candidate.startsWith('.') ||
+          candidate.startsWith('~') ||
+          candidate.startsWith('/') ||
+          WINDOWS_DRIVE_PREFIX.test(candidate)
+        const endsWithSlash = candidate.endsWith('/') || candidate.endsWith('\\')
+        const hasSlashWithDirWord = (candidate.includes('/') || candidate.includes('\\')) && FOLLOWING_DIR_WORD.test(after)
+        if (startsLikePath || endsWithSlash || hasSlashWithDirWord) {
+          token = candidate
+        } else {
+          break
+        }
+      } else {
+        break
+      }
+      pos += rawMatch[0].length
+    }
+
+    found.push(token)
+    const connector = PROSE_CONNECTOR.exec(text.slice(pos))
+    if (connector === null) {
+      break
+    }
+    pos += connector[0].length
+  }
+
+  return found
+}
+
+const pushExplicitToken = (candidates: RawCandidate[], token: string, evidence: string) => {
+  if (token === '' || URL_SCHEME.test(token)) {
+    return
+  }
+  const layout = parseLayoutToken(token)
+  if (layout !== undefined) {
+    if (!HAS_PLACEHOLDER.test(layout.root)) {
+      candidates.push({
+        raw: layout.root,
+        evidence,
+        kind: layout.kind === 'layout-issues-dir' ? 'explicit' : layout.kind,
+      })
+    }
+    return
+  }
+  if (HAS_PLACEHOLDER.test(token) || /\.md$/i.test(token) || isDisallowedPathSyntax(token)) {
+    return
+  }
+  candidates.push({ raw: token, evidence, kind: 'explicit' })
+}
+
+const extractExplicitFromLine = (line: string, candidates: RawCandidate[]) => {
+  const evidence = line.trim()
+
+  const kv = KEY_VALUE_DECLARATION.exec(line)
+  if (kv !== null) {
+    const rest = kv[1]!.trim()
+    if (rest.startsWith('`')) {
+      for (const token of extractPathListAt(rest, 0, true)) {
+        pushExplicitToken(candidates, token, evidence)
+      }
+      return
+    }
+    // Accept a single unquoted path token with an explicit path cue (such as
+    // `/`, `\`, leading `.`, leading `~`, or Windows drive prefix), rejecting
+    // descriptive prose words like `Directory: per-feature`.
+    const single = /^([^\s`"'(,;)（。，]+)(?:\s*(?:\([^)]*\)|（[^）]*）))?[.,;。，]*$/.exec(rest)
+    if (single !== null) {
+      const token = trimUnquotedPath(single[1]!)
+      if (token !== '' && hasDirectoryPathCue(token) && !isDisallowedPathSyntax(token)) {
+        pushExplicitToken(candidates, token, evidence)
+      }
+    }
+    return
+  }
+
+  const truncateAtContrast = (text: string) => {
+    const contrast = CONTRAST_STOP.exec(text)
+    return contrast === null ? text : text.slice(0, contrast.index)
+  }
+
+  for (const clause of splitClauses(line)) {
+    for (const verbPattern of [EN_STORAGE_PASSIVE, EN_STORAGE_ACTIVE]) {
+      verbPattern.lastIndex = 0
+      const verbEnds: number[] = []
+      let match: RegExpExecArray | null
+      while ((match = verbPattern.exec(clause)) !== null) {
+        verbEnds.push(match.index + match[0].length)
+      }
+      for (let i = 0; i < verbEnds.length; i++) {
+        const segmentEnd = i + 1 < verbEnds.length ? verbEnds[i + 1]! : clause.length
+        const tail = truncateAtContrast(clause.slice(verbEnds[i]!, segmentEnd))
+        EN_PREPOSITION.lastIndex = 0
+        let prep: RegExpExecArray | null
+        while ((prep = EN_PREPOSITION.exec(tail)) !== null) {
+          const tokens = extractPathListAt(tail, prep.index + prep[0].length, false)
+          if (tokens.length > 0) {
+            for (const token of tokens) {
+              pushExplicitToken(candidates, token, evidence)
+            }
+            break
+          }
+        }
+      }
+    }
+
+    ZH_STORAGE.lastIndex = 0
+    let zhMatch: RegExpExecArray | null
+    while ((zhMatch = ZH_STORAGE.exec(clause)) !== null) {
+      const zhTail = truncateAtContrast(clause.slice(zhMatch.index + zhMatch[0].length))
+      const tokens = extractPathListAt(zhTail, 0, false)
+      for (const token of tokens) {
+        pushExplicitToken(candidates, token, evidence)
+      }
+    }
+  }
+}
+
+const extractLayoutFromLine = (line: string, candidates: RawCandidate[]) => {
+  const evidence = line.trim()
+  const seenInLine = new Set<string>()
+  const inspect = (rawToken: string) => {
+    const token = rawToken.trim()
+    if (token === '' || seenInLine.has(token)) {
+      return
+    }
+    seenInLine.add(token)
+    const parsed = parseLayoutToken(token)
+    if (parsed !== undefined && !HAS_PLACEHOLDER.test(parsed.root)) {
+      candidates.push({ raw: parsed.root, evidence, kind: parsed.kind })
+    }
+  }
+
+  // Inspect backticked spans carefully: skip ticket metadata/heading snippets,
+  // tokenize shell command spans so command prefixes do not pollute `<root>`,
+  // and keep pure path spans whole so directories with spaces stay intact.
+  const outsideBackticks = line.replace(/`([^`\n]+)`/g, (_match, rawInside: string) => {
+    const inside = rawInside.trim()
+    if (inside === '' || inside.startsWith('#') || TICKET_FIELD_PREFIX.test(inside)) {
+      return ' '
+    }
+    const looksLikeCommand =
+      SHELL_COMMAND_PREFIX.test(inside) || CLI_FLAG_TOKEN.test(inside) || /[|&;=]/.test(inside)
+    if (looksLikeCommand) {
+      for (const piece of inside.split(/[\s()"'[\]]+/)) {
+        const trimmed = trimUnquotedPath(piece)
+        if (trimmed !== '') {
+          inspect(trimmed)
+        }
+      }
+      return ' '
+    }
+    const withoutDrive = WINDOWS_DRIVE_PREFIX.test(inside) ? inside.slice(2) : inside
+    if (!withoutDrive.includes(':')) {
+      inspect(inside)
+    }
+    return ' '
+  })
+  for (const piece of outsideBackticks.split(/[\s()"'[\]]+/)) {
+    const trimmed = trimUnquotedPath(piece)
+    if (trimmed !== '') {
+      inspect(trimmed)
+    }
+  }
+}
+
+const TREE_ROOT_LINE = /^([^\s`"'#│├└|+][^`"'#\s]*)\/\s*$/
+const TREE_LAYOUT_CHILD = /^\s*(?:[│├└─|+\-`\s]+)?(?:spec\.md|map\.md|issues\/?)(?:\s|$)/i
+
+const extractLocalMarkdownPaths = (
+  text: string,
+): { valid: { path: string; evidence: string }[]; invalid: LocalMarkdownInvalidPath[] } => {
+  const rawCandidates: RawCandidate[] = []
+  const lines = text.split(/\r?\n/)
+  let fence: CodeFence | undefined
+  let treeRoot: { raw: string; evidence: string; confirmed: boolean } | undefined
+
+  const flushTreeRoot = () => {
+    if (treeRoot !== undefined && treeRoot.confirmed && !HAS_PLACEHOLDER.test(treeRoot.raw)) {
+      rawCandidates.push({ raw: treeRoot.raw, evidence: treeRoot.evidence, kind: 'tree' })
+    }
+    treeRoot = undefined
+  }
+
+  for (const line of lines) {
+    const { nextFence, isFenceLine } = updateCodeFence(line, fence)
+    if (isFenceLine) {
+      flushTreeRoot()
+      fence = nextFence
+      continue
+    }
+
+    if (fence === undefined) {
+      extractExplicitFromLine(line, rawCandidates)
+      extractLayoutFromLine(line, rawCandidates)
+    } else if (TREE_FENCE_LANG.test(fence.lang)) {
+      // Inside plain/text/tree fenced blocks only, recognize indented layout
+      // directory trees; never scan markdown/shell/code examples for paths.
+      const rootMatch = TREE_ROOT_LINE.exec(line)
+      if (rootMatch !== null) {
+        flushTreeRoot()
+        const raw = rootMatch[1]!
+        if (!URL_SCHEME.test(raw) && !isDisallowedPathSyntax(raw)) {
+          treeRoot = { raw: `${raw}/`, evidence: line.trim(), confirmed: false }
+        }
+      } else if (treeRoot !== undefined) {
+        if (line.trim() === '') {
+          flushTreeRoot()
+        } else if (!/^\s|[│├└|+`]/.test(line)) {
+          flushTreeRoot()
+        } else if (TREE_LAYOUT_CHILD.test(line)) {
+          treeRoot.confirmed = true
+        }
+      }
+    }
+  }
+  flushTreeRoot()
+
+  const validMap = new Map<string, string>()
+  const invalidMap = new Map<string, LocalMarkdownInvalidPath>()
+
+  const recordPath = (raw: string, evidence: string) => {
+    const normalized = normalizeLocalMarkdownPath(raw)
+    if (normalized !== undefined) {
+      if (!validMap.has(normalized)) {
+        validMap.set(normalized, evidence)
+      }
+    } else {
+      const invalidKey = raw === '/' ? '/' : raw.replace(/\/+$/, '') || raw
+      if (!invalidMap.has(invalidKey)) {
+        invalidMap.set(invalidKey, {
+          path: raw,
+          evidence,
+          reason: localMarkdownPathProblem(raw) ?? 'invalid local Markdown path',
+        })
+      }
+    }
+  }
+
+  const deferredStandalone: RawCandidate[] = []
+  const deferredIssuesDirs: RawCandidate[] = []
+  for (const candidate of rawCandidates) {
+    if (
+      candidate.kind === 'explicit' ||
+      candidate.kind === 'layout-placeholder' ||
+      candidate.kind === 'layout-concrete-container' ||
+      candidate.kind === 'tree'
+    ) {
+      recordPath(candidate.raw, candidate.evidence)
+    } else if (candidate.kind === 'layout-standalone') {
+      deferredStandalone.push(candidate)
+    } else if (candidate.kind === 'layout-issues-dir') {
+      deferredIssuesDirs.push(candidate)
+    }
+    // Concrete issue file examples (`auth/issues/01-login.md`) are never
+    // promoted to task roots because feature-relative examples cannot be
+    // distinguished from custom root directories.
+  }
+
+  // Resolve `<prefix>/issues/<NN>-<slug>.md` entries after strong roots are
+  // known so a feature example like `.scratch/auth/issues/<NN>-<slug>.md` is
+  // recognized as a child of `.scratch` rather than a conflicting root.
+  const isChildOfKnownRoot = (normalized: string) => {
+    for (const root of validMap.keys()) {
+      if (normalized === root) {
+        return true
+      }
+      if (normalized.startsWith(`${root}/`) && !normalized.slice(root.length + 1).includes('/')) {
+        return true
+      }
+    }
+    return false
+  }
+
+  for (const candidate of deferredStandalone) {
+    const normalized = normalizeLocalMarkdownPath(candidate.raw)
+    if (normalized === undefined) {
+      recordPath(candidate.raw, candidate.evidence)
+      continue
+    }
+    if (isChildOfKnownRoot(normalized)) {
+      continue
+    }
+    recordPath(candidate.raw, candidate.evidence)
+  }
+
+  // Bare `<prefix>/issues/` references without a placeholder ticket filename
+  // establish a root only when no stronger root was declared in the doc.
+  if (validMap.size === 0 && invalidMap.size === 0) {
+    for (const candidate of deferredIssuesDirs) {
+      recordPath(candidate.raw, candidate.evidence)
+    }
+  }
+
+  return {
+    valid: [...validMap.entries()].map(([path, evidence]) => ({ path, evidence })),
+    invalid: [...invalidMap.values()],
+  }
+}
+
+const readTrackerHeading = (text: string): string | null => {
+  let fence: CodeFence | undefined
+  for (const line of text.split(/\r?\n/)) {
+    const { nextFence, isFenceLine } = updateCodeFence(line, fence)
+    if (isFenceLine) {
+      fence = nextFence
+      continue
+    }
+    if (fence !== undefined) {
+      continue
+    }
+    const match = /^#\s*Issue tracker:\s*(.+?)\s*$/.exec(line)
+    if (match !== null) {
+      return match[1]!
+    }
+  }
+  return null
+}
+
+const readTaskSourcePrefill = async (
+  workspace: string,
+  existingTaskSource: TaskSourceConfig | undefined,
+  directoryStateOf: (taskPath: string) => Promise<DirectoryState>,
+): Promise<TaskSourcePrefill | null> => {
   const text = await ifExists(() => readFile(join(workspace, ISSUE_TRACKER_DOC), 'utf8'))
   if (text === undefined) {
     return null
   }
-  const tracker = text.match(/^#\s*Issue tracker:\s*(.+?)\s*$/m)?.[1] ?? null
+  const tracker = readTrackerHeading(text)
+  if (tracker === null) {
+    return { doc: ISSUE_TRACKER_DOC, tracker: null, type: null }
+  }
 
-  return { doc: ISSUE_TRACKER_DOC, tracker, type: tracker === 'GitHub' ? 'github-issues' : null }
+  const existingSummary = async (): Promise<ExistingTaskSourceSummary | undefined> => {
+    if (existingTaskSource === undefined) {
+      return undefined
+    }
+    if (existingTaskSource.type === 'github-issues') {
+      return { type: 'github-issues' }
+    }
+    return {
+      type: 'local-markdown',
+      path: existingTaskSource.path,
+      directoryState: await directoryStateOf(existingTaskSource.path),
+    }
+  }
+
+  if (tracker === 'GitHub') {
+    const existing = await existingSummary()
+    if (existing !== undefined && existing.type !== 'github-issues') {
+      return {
+        doc: ISSUE_TRACKER_DOC,
+        tracker,
+        type: 'github-issues',
+        conflict: {
+          kind: 'existing-config',
+          doc: { type: 'github-issues' },
+          existing,
+        },
+      }
+    }
+    return { doc: ISSUE_TRACKER_DOC, tracker, type: 'github-issues' }
+  }
+
+  if (/^local\s+markdown$/i.test(tracker)) {
+    const { valid, invalid } = extractLocalMarkdownPaths(text)
+    const existing = await existingSummary()
+
+    if (valid.length === 0 && invalid.length > 0) {
+      return {
+        doc: ISSUE_TRACKER_DOC,
+        tracker,
+        type: 'local-markdown',
+        path: null,
+        pathSource: null,
+        conflict: {
+          kind: 'invalid-doc-path',
+          invalidPaths: invalid,
+          defaultPath: DEFAULT_LOCAL_MARKDOWN_PATH,
+          defaultDirectoryState: await directoryStateOf(DEFAULT_LOCAL_MARKDOWN_PATH),
+          ...(existing !== undefined ? { existing } : {}),
+        },
+      }
+    }
+
+    if (valid.length >= 2 || (valid.length >= 1 && invalid.length > 0)) {
+      const candidates: LocalMarkdownCandidate[] = await Promise.all(
+        valid.map(async each => ({
+          path: each.path,
+          evidence: each.evidence,
+          directoryState: await directoryStateOf(each.path),
+        })),
+      )
+      return {
+        doc: ISSUE_TRACKER_DOC,
+        tracker,
+        type: 'local-markdown',
+        path: null,
+        pathSource: null,
+        conflict: {
+          kind: 'multiple-doc-paths',
+          candidates,
+          ...(invalid.length > 0 ? { invalidPaths: invalid } : {}),
+          ...(existing !== undefined ? { existing } : {}),
+        },
+      }
+    }
+
+    const path = valid.length === 1 ? valid[0]!.path : DEFAULT_LOCAL_MARKDOWN_PATH
+    const pathSource: 'default' | 'doc' = valid.length === 1 ? 'doc' : 'default'
+    const pathEvidence = valid.length === 1 ? valid[0]!.evidence : undefined
+    const directoryState = await directoryStateOf(path)
+    const hasExistingConflict =
+      existing !== undefined && (existing.type !== 'local-markdown' || existing.path !== path)
+
+    return {
+      doc: ISSUE_TRACKER_DOC,
+      tracker,
+      type: 'local-markdown',
+      path,
+      pathSource,
+      ...(pathEvidence !== undefined ? { pathEvidence } : {}),
+      directoryState,
+      ...(hasExistingConflict && existing !== undefined
+        ? {
+            conflict: {
+              kind: 'existing-config' as const,
+              doc: {
+                type: 'local-markdown' as const,
+                path,
+                pathSource,
+                ...(pathEvidence !== undefined ? { pathEvidence } : {}),
+                directoryState,
+              },
+              existing,
+            },
+          }
+        : {}),
+    }
+  }
+
+  return { doc: ISSUE_TRACKER_DOC, tracker, type: null }
 }
 
 // A config file that exists counts as configured even when it is malformed:
@@ -205,9 +1036,35 @@ export const surveySetup = async (workspace: string, home: string, hostDirectori
     existing = { ...existing, ...calls }
   }
 
+  const directoryStates = new Map<string, Promise<DirectoryState>>()
+  const directoryStateOf = (taskPath: string): Promise<DirectoryState> => {
+    let pending = directoryStates.get(taskPath)
+    if (pending === undefined) {
+      pending = inspectDirectoryState(workspace, taskPath)
+      directoryStates.set(taskPath, pending)
+    }
+    return pending
+  }
+
+  const existingTaskSource = 'config' in existing ? existing.config.taskSource : undefined
+  const defaultDirectoryState = await directoryStateOf(DEFAULT_LOCAL_MARKDOWN_PATH)
+  const localMarkdown =
+    existingTaskSource?.type === 'local-markdown'
+      ? {
+          defaultPath: DEFAULT_LOCAL_MARKDOWN_PATH,
+          defaultDirectoryState,
+          existingPath: existingTaskSource.path,
+          existingDirectoryState: await directoryStateOf(existingTaskSource.path),
+        }
+      : {
+          defaultPath: DEFAULT_LOCAL_MARKDOWN_PATH,
+          defaultDirectoryState,
+        }
+
   return {
     existing,
-    taskSource: await readTaskSourcePrefill(workspace),
+    taskSource: await readTaskSourcePrefill(workspace, existingTaskSource, directoryStateOf),
+    localMarkdown,
     skillSources: await findSkillSources(workspace, home, hostDirectories, markHostCalls),
   }
 }

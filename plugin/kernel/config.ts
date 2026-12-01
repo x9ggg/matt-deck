@@ -25,30 +25,49 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === 'string' && value !== ''
 
-// Validates and normalizes a local-markdown Task Source path (ADR-0007): a
-// relative POSIX path inside the Workspace, rejecting empty/whitespace strings,
-// control characters, backslashes, Windows drive prefixes, absolute paths,
-// home shorthands (`~`), and `.` or `..` segments.
-export const normalizeLocalMarkdownPath = (value: unknown): string | undefined => {
-  if (typeof value !== 'string' || value === '' || value.trim() !== value) {
-    return undefined
+// Why a local-markdown Task Source path is invalid, or undefined when valid
+// (ADR-0007): must be a relative POSIX path inside the Workspace, rejecting
+// empty/whitespace strings, control characters, backslashes, Windows drive
+// prefixes, absolute paths, home shorthands (`~`), empty segments, and `.` or
+// `..` segments.
+export const localMarkdownPathProblem = (value: unknown): string | undefined => {
+  if (typeof value !== 'string' || value === '' || value.trim() === '') {
+    return 'taskSource.path must be a non-empty relative path under the workspace'
   }
-  if (CONTROL_CHARS.test(value) || value.includes('\\') || WINDOWS_DRIVE.test(value)) {
-    return undefined
+  if (value.trim() !== value) {
+    return 'taskSource.path must not have leading or trailing whitespace'
   }
-  if (isAbsolute(value) || value.startsWith('/') || value.startsWith('~')) {
-    return undefined
+  if (CONTROL_CHARS.test(value)) {
+    return 'taskSource.path must not contain control characters'
+  }
+  if (value.includes('\\') || WINDOWS_DRIVE.test(value)) {
+    return 'taskSource.path must be a POSIX relative path without backslashes or drive prefixes'
+  }
+  if (isAbsolute(value) || value.startsWith('/')) {
+    return 'taskSource.path must be a relative path under the workspace, not an absolute path'
+  }
+  if (value.startsWith('~')) {
+    return 'taskSource.path must be a relative path under the workspace, not a home-relative ("~") path'
   }
   const stripped = value.replace(/\/+$/, '')
-  if (stripped === '') {
-    return undefined
-  }
   const segments = stripped.split('/')
-  if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) {
+  if (segments.some(segment => segment === '')) {
+    return 'taskSource.path must not contain empty path segments ("//")'
+  }
+  if (segments.some(segment => segment === '.' || segment === '..')) {
+    return 'taskSource.path must be a relative path under the workspace without "." or ".." segments'
+  }
+
+  return undefined
+}
+
+// Validates and normalizes a local-markdown Task Source path (ADR-0007).
+export const normalizeLocalMarkdownPath = (value: unknown): string | undefined => {
+  if (localMarkdownPathProblem(value) !== undefined) {
     return undefined
   }
 
-  return segments.join('/')
+  return (value as string).replace(/\/+$/, '')
 }
 
 // Why the config is malformed, or undefined when it is well formed.
@@ -61,8 +80,9 @@ const problemOf = (value: unknown): string | undefined => {
     return 'taskSource must be { "type": "github-issues" } or { "type": "local-markdown", "path": "<relative path>" }'
   }
   if (taskSource.type === 'local-markdown') {
-    if (normalizeLocalMarkdownPath(taskSource.path) === undefined) {
-      return 'taskSource.path must be a relative path under the workspace (not empty, absolute, "~", ".", or "..")'
+    const pathProblem = localMarkdownPathProblem(taskSource.path)
+    if (pathProblem !== undefined) {
+      return pathProblem
     }
   } else if (taskSource.type !== 'github-issues') {
     return 'taskSource.type must be "github-issues" or "local-markdown"'
