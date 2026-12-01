@@ -47,7 +47,7 @@ Codex 桌面应用的标签页里，Pane 的每个画面怎么排。画面在 [`
 ## 进入和返回
 
 - 点一行或一张卡片，当前标签页的内容换成详情，顶上是返回栏；抬头和标签页不动。不开弹窗，不开新窗口。行里的按钮不触发钻取。
-- 返回栏从左到右：“返回”、来路（`任务 / #70`、`地图 / #64 / #76`、`技能 / $implement`）、这一项的动作、“在 GitHub 打开”。
+- 返回栏从左到右：“返回”、来路（`任务 / #70`、`任务 / auth/01`、`地图 / #64 / #76`、`技能 / $implement`）、这一项的动作、“在 GitHub 打开”（仅 GitHub Issues 显示；本地 Markdown 隐藏它，改为在详情正文上方显示 Workspace 相对路径，见“本地 Markdown Task Source”）。
 - “返回”回到来的地方，滚动位置和筛选不变。在详情里点“被阻塞”下面的一行继续往里钻，来路跟着变长，“返回”一次退一层。
 - 在详情里点别的标签页就离开详情。再回到这个标签页时看到的是列表。
 - 进入时从顶上开始看；“返回”回到进入前滚到的位置，一层一层都是。
@@ -171,13 +171,13 @@ Skill Source 里有几份都叫 `implement` 的技能时，“执行”“接管
 
 | 画面 | 什么时候 | 两句话 |
 | --- | --- | --- |
-| `#tasks-empty` | Task Source 里一个 Task 都没有 | Task Source 里还没有 Task。在 Session 里用 Matt skills 建立。 |
+| `#tasks-empty` | Task Source 里一个 Task 都没有 | GitHub Issues：`Task Source 里还没有 Task。在 Session 里用 Matt skills 建立。`；本地 Markdown：`Task Source 里还没有 Task。在 Session 里用 Matt skills 建立，或把任务文件放到 <path>。` |
 | `#tasks-empty-group` | 筛选到“可执行”，是空的 | 没有可执行的 Task。到“下一步”问该做什么。 |
 | | 筛选到“进行中”，是空的 | 没有进行中的 Task。点上面的筛选看别的分组。 |
 | | 筛选到“阻塞”，是空的 | 没有被阻塞的 Task。点上面的筛选看别的分组。 |
 | | 筛选到“已完成”，是空的 | 还没有已完成的 Task。点上面的筛选看别的分组。 |
 
-**读取失败**（`#tasks-error`）。新鲜度的位置写“读取失败”。内容最上面是一条红框的提示，带 ✕（只画给眼睛看，读屏读标题和说明）：标题说哪一步失败，说明说原因和怎么修，例如“`gh` 未登录。运行 `gh auth login` 后点“刷新”重试。”。提示里不放按钮，重试用抬头的“刷新”。例外是技能页的“找不到 Skill Source”（`#skills-missing`）：要修的是配置，不是重试，所以标题那一行右端是“重跑配置”。之前读到过数据时，旧列表留在提示下面。
+**读取失败**（`#tasks-error`、`#tasks-local-error`）。新鲜度的位置写“读取失败”。内容最上面是一条红框的提示，带 ✕（只画给眼睛看，读屏读标题和说明）：标题说哪一步失败，说明说原因和怎么修，例如“`gh` 未登录。运行 `gh auth login` 后点“刷新”重试。”或本地 Markdown 的目录错误（见“本地 Markdown Task Source”）。提示里不放按钮，重试用抬头的“刷新”。例外是技能页的“找不到 Skill Source”（`#skills-missing`）：要修的是配置，不是重试，所以标题那一行右端是“重跑配置”。之前读到过数据时，旧列表留在提示下面。
 
 **正在读取**（`#tasks-loading`）。第一次读取返回之前，内容的位置写一行“正在读取 Task…”；项目配置还没读到时写“正在读取项目配置…”。
 
@@ -247,6 +247,62 @@ Skill Source 里有几份都叫 `implement` 的技能时，“执行”“接管
 - **Skill Source 里没有技能**（`#skills-empty`）：Skill Source 那一行照旧，下面不画空分组，换成虚线框：“Skill Source 里没有技能。”和“确认它是 Matt skills 所在的位置，或重跑配置重新选定。”，下面是“重跑配置”。
 - 每个“重跑配置”都填 `deck_configure` 给的配置技能的调用，它没给时停用。
 - **技能原文**（`#skill-text`）用和 Task 详情一样的返回栏，来路是 `技能 / $implement`，动作是“预填”。下面是命令名、技能文件在 Skill Source 里的路径、frontmatter 以下的正文，正文不改写。页面读原文时把这一行的 `path` 交给 `deck_skill`，同名的几个技能读到的是这一行的那一份；返回栏里的“预填”同样按这一行（#142）。第一次读到之前写“正在读取技能…”；读取失败时（`#skill-text-failed`）返回栏留着，下面是红框“读取技能失败”和原因，读到过的正文留在提示下面。
+
+## 本地 Markdown Task Source
+
+对应里程碑三（#165、#171、ADR-0007）。Codex 标签页里的 Pane（`plugin/codex/pane.html`）以统一字符串 Task Key 驱动全部交互，在本地 Markdown 项目里补充下面四项规范。
+
+### Task Key、标签、状态与时间
+
+- **Task Key**：GitHub Issues 显示 `#70`；本地 Markdown 在 `.dk-id`、抬头 `▶`、面包屑、阻塞关系、Recommendation 与接管/释放提示中直接显示作用域 Task Key（`auth/01`、`auth/spec`、`auth/map`、`issues/01`），不加 `#`。内部焦点标识对含 `/` 的键做 `encodeURIComponent`，不作整数强转。
+- **额外可见标签**：任务行、Task 详情的 `.dk-detail__meta` 以及成就墙卡片（无阻塞/占用/验收证据等关系文案占行时）会展示 `claimed` 与 `wayfinder:*`（不含 `wayfinder:map`）的 `.dk-tag`。
+- **阻塞态与行内诊断标记**：
+  - 阻塞分组里没有有效阻塞者但带有阻塞类解析诊断（`self-blocker`、`colliding-blocker`、`ambiguous-blocker`、`missing-blocker`）时，状态词显示橙色（`is-warn`）“阻塞引用无效”；同时存在有效阻塞者与无效阻塞诊断时，在关系文案后追加橙色“存在无效阻塞”。
+  - 带有 `ambiguous-parent` 诊断的 Task 行在 `.dk-row__meta` 追加橙色“归属不明”。
+  - 带有诊断的 Spec 或 Map 行在 `.dk-row__meta` 追加橙色“诊断 <N>”。
+  - Recommendation 指向存在无效阻塞诊断的 Task 时，主按钮位置写“`<Task Key>` 的阻塞引用无效，现在不能执行。”；指向自定义等待标签的 Task 时写“`<Task Key>` 在等 `<标签>`，现在不能执行。”（无具体标签时回退“分诊”）。
+- **无显式关闭时间**：本地 Markdown 已关闭的 Task 没有显式 `closedAt`（为 `null`）时，任务行右端不显示时间，成就墙卡片脚注写 `更新 MM-DD`，详情元数据行写 `更新 MM-DD`。
+
+### 本地任务详情页相对路径（`#detail-local`）
+
+- 返回栏按 `location.kind` 决定是否画“在 GitHub 打开”：`location.kind === 'url'` 且为合法 `http://` / `https://` 地址时才显示并经 `ui/open-link` 打开；`location.kind === 'workspace-path'` 时隐藏“在 GitHub 打开”，页面不调用 `ui/open-link`，也不渲染 `file://` 链接。
+- 本地 Task 详情在 `.dk-detail__meta` 之下、`.dk-parent`（如有）之上插入 `.dk-detail__location.caption`：左侧标签“路径”，右侧 `<code class="dk-detail__path mono">` 展示 Workspace 相对路径（如 `.scratch/auth/issues/02-session.md`），设置 `user-select: text` 与 `overflow-wrap: anywhere` 方便直接划选复制。
+
+### 本地来源错误文案（`#tasks-local-error`）
+
+本地任务根目录不可用时，新鲜度写“读取失败”（`is-failed`），任务页与地图页顶部（以及 Task 详情页读取失败时）用红框 `.dk-notice.is-danger`（`role="status"`）显示对应中文文案，路径用 `<code>` 包裹：
+
+| `failure.kind` | Pane 说明文案（配置路径已知时带 `<code><path></code>`，未知时省去） |
+| --- | --- |
+| `broken-symlink` | 本地 Markdown 任务目录 `<code><path></code>` 是断开的符号链接。修复链接或重跑配置后点“刷新”重试。 |
+| `unreadable` | 没有权限读取本地 Markdown 任务目录 `<code><path></code>`。检查目录权限后点“刷新”重试。 |
+| `not-directory` | 本地 Markdown 任务路径 `<code><path></code>` 不是目录。检查路径或重跑配置后点“刷新”重试。 |
+| `failed`（本地来源） | 读取本地 Markdown Task 失败：`<message>`。点“刷新”重试。 |
+
+- 任务根目录尚未创建（`ENOENT`）不是读取失败，照常显示 `#tasks-empty` 空列表（附目录路径提示）。
+- 动作调用失败时复用同一套文案：
+  - `deck_execute` 返回 `not-open`（例如命中编号碰撞键或 Task 已关闭/不存在）时，结果提示写“`无法执行：<message>。`”；返回 `broken-symlink` / `unreadable` / `not-directory` 时，把上面文案末尾的“点“刷新”重试。”替换为对应按钮的重试提示（如“再点“执行”重试。”，接管后为“点“释放”之后再点“执行”重试。”）。
+  - `deck_occupy`、`deck_release` 与 `deck_ask` 收到上述本地错误时，同样复用上面文案并把末尾的“点“刷新”重试。”替换为对应动作按钮（“再点“接管”重试。”、“再点“释放”重试。”、“再点“我现在该做什么”重试。”或“再点“再问一次”重试。”）。
+
+### 任务解析诊断（`#tasks-diagnostics`）
+
+非致命解析诊断以橙框 `.dk-notice.is-warn.dk-diagnostics`（`role="status"`，不配状态图形）展示，不阻塞其他正常 Task 的渲染与操作：
+
+- **三处展示位置与标题**：
+  - **“任务”标签页**（画面见 `#tasks-diagnostics`，位于读取失败红框与筛选栏之间）：展示去重后的 `list.diagnostics`，标题为“发现 `<N>` 条任务解析诊断”。
+  - **“地图”标签页**（同 `#tasks-diagnostics` 画法，位于读取失败红框与档案卡/空态之间）：当前有 Spec 或 Map 时展示该容器与它全部墙上 Child Task 的去重诊断；尚无 Spec 或 Map 时展示 `list.diagnostics`，标题同为“发现 `<N>` 条任务解析诊断”。
+  - **Task 详情页**（画面见 `#detail-local`，位于“属于”与“描述”之间的 `诊断 <N>` 小节）：展示合并去重后的 `task.diagnostics` 与列表项 `diagnostics`，标题为“此 Task 有 `<N>` 条解析诊断”。
+- **单条结构**（`.dk-diag-list` / `.dk-diag-item`）：依次为中文分类标签（`.dk-tag`）、可选的展示键（`.dk-diag-item__key.mono`，诊断含 `task` 时展示）、诊断原文（`.dk-diag-item__msg`），以及未在诊断原文中出现过的相关路径（`.dk-diag-item__paths.mono`，逗号分隔）。
+- **诊断 `code` 到标签的映射**（未列出的回退为 `解析诊断`）：
+
+| 诊断 `code` | 标签（`.dk-tag`） |
+| --- | --- |
+| `duplicate-task-number` | `编号碰撞` |
+| `ambiguous-parent` | `归属不明` |
+| `self-blocker`、`colliding-blocker`、`ambiguous-blocker`、`missing-blocker` | `无效阻塞` |
+| `symlink-skipped` | `跳过符号链接` |
+| `unreadable-entry` | `无法读取` |
+| `invalid-scope` | `无效目录名` |
 
 ## 顶部提示
 

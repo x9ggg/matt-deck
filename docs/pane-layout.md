@@ -457,6 +457,7 @@ Pane 里。
 - 验收条件是正文里的勾选项（`- [ ]`、`- [x]`），每项前面写 `[ ]` 或 `[x]`，后面的字用 `Markdown`。正文里没有勾选项时写 `正文里没有验收条件。`。描述是正文去掉 Parent、Blocked by、Acceptance criteria 这几节和勾选项之后剩下的部分；正文顶上的 `Part of #n`、`Blocked by:` 行也去掉。代码块原样留在描述里，里面的标题和勾选项不算。
 - 返回栏右端是这个 Task 的动作，和它在动作栏里的相同，例如 `e: 执行`、`t: 接管`、`x: 释放`。
 - 详情比 Pane 高时由引擎滚动：方向键滚动，Tab 走到“属于”和“被阻塞”下面的行上。
+- 本地 Markdown Task 的详情页不画 `在 GitHub 打开`，改为在末尾画 `文件路径` 小节并展示 Workspace 相对路径；存在解析诊断时在 `属于` 与 `描述` 之间画 `解析诊断 N` 小节（详见“本地 Markdown Task Source 的展示规范”）。
 
 从“任务”里钻进一个已关闭的 Task。执行记录一条一个 Session，Acceptance Evidence 用 ✓ 写在那一条里，带着出处：
 
@@ -852,6 +853,103 @@ matt-deck · 5e1b7a02  ▶ #16   ◇ 1 可执行  ▶ 3 进行中  □ 11 阻塞
 ```
 
 技能原文和 Task 详情一样：按 `o` 之后 Pane 长高，前两行不变，下面是返回栏（`b: 返回  技能 / /ask-matt`，右端 `e: 预填`）、技能文件的路径和原文。
+
+## 本地 Markdown Task Source 的展示规范
+
+里程碑三（#165、ADR-0007）加入本地 Markdown 作为第二种 Task Source 后，Claude Code 一侧的 Pane（`plugin/hooks/pane.tsx`、`plugin/hooks/register.tsx`）保持四标签页结构、图形、主题色和全部快捷键不变，补充下面五项本地来源规则。
+
+### Task Key、标签与状态词
+
+- **Task Key 展示与对齐**：GitHub Issues 的展示键带 `#`（`#16`）；本地 Markdown 直接展示作用域 Task Key（`auth/01`、`auth/spec`、`auth/map`、`issues/01`），不加 `#`。列表里键列按当前列表最宽的展示键对齐，并限制上限为 `Math.min(最宽键列宽, Math.max(8, bodyColumns − 16))`，避免较长的 feature 目录名挤占标题。
+- **解锁提示与已完成时间**：`$.ui.toast` 照展示键写，例如 `◆ 成就已解锁  auth/01 登录表单  ·  1 / 3` 或 `◆ 成就已解锁  auth/01 auth/02`（按 Task Key 排序）。已完成行若没有显式 `closedAt`（本地文件未写 `Closed:`），右端写 `已解锁` 而不是文件修改时间。
+- **空容器**：显式存在的 `spec.md` 或 `map.md` 在尚未拆出 Child Task（`0/0`）时即作为容器展示；进入它的 Map View 后，卡片下方显示 `inactive` 色的 `还没有 Child Task。`（不触发 Pending Closeout）。
+- **动作栏与详情页标签**：动作栏优先显示五角色规范 triage 标签；本地 Markdown 没有规范标签时，依次取 `claimed`、`wayfinder:*`、其余首个标签。本地 Task 详情页的元数据行以 ` · ` 列出全部 `labels`（如 `wayfinder:research · claimed`），后接指派人（默认 `未指派`）与时间（已关闭且有显式 `closedAt` 写短时间，否则写 `更新 MM-DD`）。
+- **阻塞态与推荐不可执行**：被阻塞行若没有未关闭阻塞者，依次按 `needs-triage`/`needs-info`、阻塞类解析诊断中文标签（如 `阻塞引用无效`）、本地自定义等待标签显示右端状态词。Recommendation 指向存在阻塞类解析诊断的 Task 时，主按钮位置显示 `<Task Key> 存在<诊断标签>，现在不能执行。`；指向自定义等待标签时显示 `<Task Key> 在等 <标签>，现在不能执行。`（无标签名时回退 `分诊`）。
+
+### 本地任务详情页相对路径
+
+详情页底部按 `location.kind` 互斥显示：GitHub Issues（合法 `http://` / `https://` URL）画 `<Link>`“在 GitHub 打开”；本地 Markdown（`location.kind === 'workspace-path'`）隐藏“在 GitHub 打开”，在 `执行记录` 下方加空行，画 `inactive` 加粗小节标题 `文件路径` 与 Workspace 相对路径纯文本（不做 `file://` 链接）。若该 Task 带有解析诊断（合并详情与列表的诊断去重），在 `属于` 与 `描述` 之间画 `解析诊断 <N>` 小节，逐条以 `warning` 色展示。
+
+```text
+b: 返回  任务 / auth/spec / auth/02
+──────────────────────────────────────────
+auth/02 会话刷新                            ◀ 标题加粗，Task Key 用状态颜色
+□ 阻塞引用无效                              ◀ 阻塞类解析诊断显示中文标签
+ready-for-agent · claimed · 未指派 · 更新 12-01
+属于 Spec auth/spec 用户认证                ◀ 回车打开 auth/spec 的 Map View
+
+解析诊断 1                                  ◀ 仅存在诊断时出现
+▲ 阻塞引用无效：Unresolved Blocked by       ◀ warning 色
+  "99" on auth/02: no matching Task found
+
+描述
+刷新会话令牌并校验过期时间。
+
+验收条件
+[ ] 过期令牌自动刷新
+
+执行记录
+还没有 Session 执行过这个 Task。
+
+文件路径                                    ◀ 替代“在 GitHub 打开”；纯文本，无 file://
+.scratch/auth/issues/02-session.md
+```
+
+### 本地来源错误文案
+
+任务目录损坏、无权限或被普通文件占用时，新鲜度写 `读取失败`（`error` 色），停靠时画在 `error` 色单线框内（标题 `✕ 读取 Task 失败`，详情页为 `✕ 读取 <Task Key> 失败`），输入框上方占两行（标题加单行截断说明）；`execute`、`takeOver`、`release`、`occupy` 与推荐请求收到前三种本地错误时，toast 复用同一句中文文案：
+
+| `failure.kind` | Pane 文案（配置路径已知时带 ` <path>`，未知时省去） |
+| --- | --- |
+| `broken-symlink` | `本地 Markdown 任务目录 <path> 是失效的符号链接。修复后按 r 重试。` |
+| `unreadable` | `本地 Markdown 任务目录 <path> 无读取权限。检查权限后按 r 重试。` |
+| `not-directory` | `本地 Markdown 任务路径 <path> 不是目录。检查配置后按 r 重试。` |
+| `failed`（本地来源） | `本地 Markdown 出错：<message>。按 r 重试。` |
+
+> 任务根目录尚未创建（`ENOENT`）不是读取失败，照常显示空列表。
+
+### 任务解析诊断的展示规范
+
+非致命解析诊断不阻断其他 Task 的展示，按 `code` 映射为中文标签（未列出的回退为 `解析诊断`），单条格式为 `<标签>：<message>`（`message` 为空时仅显示标签）：
+
+| 诊断 `code` | 中文标签 |
+| --- | --- |
+| `duplicate-task-number` | `编号碰撞` |
+| `ambiguous-parent` | `归属不明` |
+| `missing-blocker` | `阻塞引用无效` |
+| `ambiguous-blocker` | `阻塞引用重名` |
+| `self-blocker` | `自引用阻塞` |
+| `colliding-blocker` | `阻塞目标碰撞` |
+| `symlink-skipped` | `已跳过符号链接` |
+| `unreadable-entry` | `文件无法读取` |
+| `invalid-scope` | `目录名无效` |
+
+不同视图中的排布规则：
+
+- **停靠的“任务”标签页**：画在筛选行上方（若有读取失败框，排在失败框下面），为 `warning` 色单线框；首行 `▲ 解析诊断（<N>）`，最多展示 3 条（每条按 `bodyColumns − 2` 折行，单条最多 3 行，超出截断补 `…`），超出 3 条时末行用 `inactive` 色写 `还有 <M> 条诊断`。诊断框总行数计入固定行数，从列表翻页的可用行数中扣除，避免触发整块滚动：
+
+  ```text
+  ┌────────────────────────────────────────┐  ◀ borderColor 用 warning
+  │▲ 解析诊断（2）                         │  ◀ warning 色
+  │编号碰撞：Duplicate task number for     │
+  │auth/01: .scratch/auth/issues/01-a.md, …│
+  │归属不明：Cannot determine whether      │
+  │auth/03 belongs to auth/spec or auth/m… │
+  └────────────────────────────────────────┘
+  f: 全部 4  ◇ 1  ▶ 0  □ 2  ◆ 1
+  ```
+
+- **输入框上方位置**：顶部第一行（四个标签页共用）在显示计数且存在列表诊断时，于已关闭计数后追加 `warning` 色的 `  ▲ <N> 诊断`；在“任务”标签页里列表为空且有诊断时，第四行显示 `warning` 色单行截断的 `▲ 解析诊断（<N>）：<第一条诊断>`。
+- **“地图”标签页**：当前显示某个 Spec 或 Map 时，展示该容器自身的 `diagnostics`（停靠时用 `warning` 单线框、最多 2 条，画在卡片与动作栏之间；输入框上方在卡片下画标题 `▲ 解析诊断（<N>）` 与最多 2 行截断文本）；动作栏在没有阻塞或挡着关系时，回退显示焦点节点首条诊断的中文标签。项目里尚无 Spec 或 Map 时，在空态文案上方展示列表诊断（停靠最多 3 条；输入框上方单行截断）。
+- **Task 详情页**：`解析诊断 <N>` 小节逐条展示合并去重后的全部诊断，不截断条数。
+
+### 手敲 `/implement` 的本地引用提示
+
+在本地 Markdown 项目里直接输入 `/implement` 时，提交钩子只认已索引的 Workspace 相对路径或完整作用域 Task Key；无效引用不会登记 Occupancy，并通过 `$.ui.toast` 给出原因：
+
+- 裸编号（如 `/implement 01`、`/implement #01`）：`本地 Markdown 任务不支持裸编号，请使用 Workspace 相对路径或完整 Task Key（如 auth/01），没有登记 Occupancy。`
+- 无法识别的本地引用形态：`无法识别本地任务引用，请使用 Workspace 相对路径或完整 Task Key（如 auth/01），没有登记 Occupancy。`
+- 路径未匹配当前索引（如文件已改名或删除）：`路径 "<path>" 未匹配到当前索引的 Task（可能已过期或改名），按 r 刷新任务列表后重试，没有登记 Occupancy。`
 
 ## 在真实 Pane 里验证的结果
 

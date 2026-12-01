@@ -20,8 +20,8 @@ claude plugin install matt-deck --marketplace x9ggg/matt-deck
 ### 前置条件
 
 - Node 22.18 或更高（23.x 需 23.6 或更高）。Deck 服务直接用 Node 运行 TypeScript 源码。
-- `gh` 已安装并已登录（`gh auth status`）。Deck 通过它读写 GitHub Issues。
-- 本机能访问 GitHub，`claude plugin` 从这里拉取插件源。
+- **使用 GitHub Issues 作为 Task Source 时**：`gh` 已安装并已登录（`gh auth status`），且 Workspace 具备指向 GitHub 的 git remote。使用本地 Markdown 作为 Task Source 时，运行期不需要 `gh`、GitHub remote 或网络连接。
+- 首次通过 `claude plugin` 拉取插件源或从 GitHub 克隆本仓库时，本机需能访问 GitHub；安装完成后，本地 Markdown 项目可完全离线使用。
 
 ## 首次配置一个项目
 
@@ -31,7 +31,12 @@ Pane 只在 Configured Project 里出现，也就是仓库根目录有 `.matt-de
 /matt-deck:configure
 ```
 
-配置技能会从仓库的 `docs/agents/issue-tracker.md` 预填 Task Source，在本机找出 Matt skills 供你选作 Skill Source，然后写出 `.matt-deck/config.json`。把它提交进仓库，配置就随仓库走。
+配置技能会先调用 `deck_setup_survey` 摸底：
+
+- 从仓库的 `docs/agents/issue-tracker.md` 预填 Task Source：标题为 `# Issue tracker: GitHub` 时预填 GitHub Issues；标题为 `# Issue tracker: Local Markdown` 时预填本地 Markdown，并自动采用文档唯一明确指向的合法相对目录（未指定时默认 `.scratch`）。若文档出现多个目录、非法路径，或文档与现有 `.matt-deck/config.json` 冲突，配置技能不会静默覆盖，而是把冲突详情与目录状态一并列出由你确认。
+- 没有 `docs/agents/issue-tracker.md` 或标题未写明来源时，由你在 **GitHub Issues** 与 **Local Markdown** 之间选择（若项目已有 `.scratch` 目录且尚无配置，会优先推荐本地 Markdown）；Deck 目前只支持这两种 Task Source。
+- 本地 Markdown 的任务目录尚未创建（`missing`）属正常状态，可直接完成配置，Pane 打开后显示空列表，建出任务文件后自动出现；若目录处于断链、非目录或无权限状态，配置技能会明确提示后再由你确认。
+- 在本机找出 Matt skills 供你选作 Skill Source，最后经 `deck_write_config` 写出只含 `taskSource` 和 `skillSource` 的 `.matt-deck/config.json`。把它提交进仓库，配置就随仓库走。
 
 最后它会问你，要不要在本项目的 `.claude/settings.local.json` 里加一条权限规则 `mcp__plugin_matt-deck_deck`，允许 Deck 服务的工具不再逐次询问。Pane 的每次读取都是对这些工具的调用；没有这条规则时，Session 里等人批准的权限钩子（例如 cmux 注入的）会让 Pane 每次读取都等上一两分钟。
 
@@ -39,9 +44,92 @@ Pane 只在 Configured Project 里出现，也就是仓库根目录有 `.matt-de
 
 Skill Source 是目录时，Pane 的“技能”列出目录里的全部技能，包括不属于 Matt skills 的；只想看 Matt skills，就把 Skill Source 选成 Matt skills 的插件。这要先装上 Matt skills 的插件，它才会出现在配置技能的候选里；已经配置过的项目重跑 `/matt-deck:configure`，在配置技能问是否修改时选择修改。
 
+## 使用本地 Markdown 作为 Task Source
+
+Deck 原生支持本地 Markdown 作为第二种 Task Source（架构决策见 [ADR-0004](docs/adr/0004-one-task-source-per-project.md) 与 [ADR-0007](docs/adr/0007-local-markdown-task-source.md)），直接兼容未改动的 Matt skills 本地模板，无需 `gh`、无需 GitHub remote，可完全离线使用。
+
+### 配置形状与路径边界
+
+`.matt-deck/config.json` 中的 `taskSource` 写作：
+
+```json
+{
+  "taskSource": {
+    "type": "local-markdown",
+    "path": ".scratch"
+  },
+  "skillSource": {
+    "type": "directory",
+    "path": "~/.claude/skills"
+  }
+}
+```
+
+- `path` 是相对 Workspace 根目录的 POSIX 路径（默认 `.scratch`，写入与读取时会自动去掉末尾 `/`）。
+- Deck 拒绝空字符串、首尾空白、控制字符、反斜杠（`\`）、Windows 盘符前缀、绝对路径（`/…`）、家目录简写（`~`）、空段（`//`），以及 `.` 或 `..` 路径段。
+- 允许配置的根目录本身是符号链接（见下面“多 worktree 隔离与软链共享”）；根目录之下只枚举约定层级的普通目录和普通文件，跳过子级符号链接并给出解析诊断。
+
+### 目录结构、Task Key 与 Deck 扩展约定
+
+| 路径位置 | 来源约定 | 种类（`kind`） | 稳定 Task Key | 说明 |
+| --- | --- | --- | --- | --- |
+| `<root>/<feature>/spec.md` | Matt skills（`to-spec` / `to-tickets`） | `spec` | `<feature>/spec` | Spec 容器，即使尚无 Child Task（`0/0`）也展示且不触发 Pending Closeout |
+| `<root>/<feature>/map.md` | Matt skills（`wayfinder`） | `map` | `<feature>/map` | Map 容器 |
+| `<root>/<feature>/issues/<NN>-<slug>.md` | Matt skills（`to-tickets` / `wayfinder`） | `task` | `<feature>/<NN>` | 支持 `<NN>.md`；有容器时归属同目录容器，无 `spec.md`/`map.md` 时作为独立 Task |
+| `<root>/issues/<NN>-<slug>.md` | **Deck 扩展约定** | `task` | `issues/<NN>` | 根目录独立 Task（默认无上级容器，除非显式声明 `Parent:`；用于分诊落地的单张 Task） |
+
+- **Task Key 稳定性**：`<NN>` 按数值归一化为至少两位数字（如 `1`、`01` 都归一为 `01`，`100` 保持 `100`），展示时直接写 `<feature>/01`、`auth/spec`、`issues/01`（不加 `#`）。修改标题或文件名 slug 后缀（例如 `01-login.md` 改为 `01-oauth.md`）不改变 Task Key，原有 Occupancy 与执行回报保持关联；修改 `<feature>` 目录名或编号视为新 Task，同一作用域内的编号不可复用。
+- **同号碰撞保护**：同一作用域出现多个归一到同一编号的文件（例如 `01-a.md` 与 `01-b.md`，或 `1-a.md` 与 `01-b.md`）时，Deck 会记录 `duplicate-task-number` 诊断并列出冲突路径，同时从可执行列表剔除该键、拒绝对其登记 Occupancy 或回报，并抑制对应 Spec 的 Pending Closeout。
+
+### 显式 `Status:` 关闭词与解析约定
+
+- **显式关闭状态**：Deck **只**根据文件顶部的 `Status:` 字段（支持 `Status:`、`**Status:**`、`**Status**:`、带前导 `- ` / `* ` 的元数据行，以及 YAML frontmatter 的 `status:`）判定 Task Status 是否关闭。关闭词不区分大小写，允许附带半角或全角括号备注（如 `done (merged)`、`wontfix（超出范围）`）：
+  - `resolved`、`wontfix`（Matt skills 模板写法）
+  - `done`、`closed`（**Deck 约定**，补足 Matt skills 模板中未定义的普通 Task 关闭词）
+  - 其余取值或省略 `Status:` 均视为开着。**把验收勾选项全部勾成 `- [x]` 或写下 `## Answer` 绝不会自动关闭 Task**。
+- **分区与围栏隔离**：代码围栏（```` ``` ```` / `~~~`）、引文（`>`）、`## Answer` 与 `## Comments`（及其子标题）不会污染顶部元数据、阻塞关系或验收条件，且 `## Answer` 与 `## Comments` 不并入详情页的“描述”。
+- **Wayfinder 与 Triage 标签**：
+  - `Type: <type>`（如 `research`、`prototype`、`grilling`、`task`）映射为可见标签 `wayfinder:<type>`。
+  - `Status: claimed`（可带括号备注）投影为可见标签 `claimed`；它只表示 Task Source 里的事实，**不伪造 Occupancy，Deck 也绝不反写任何 Markdown 文件**。
+  - 读取仓库 `docs/agents/triage-labels.md` 中的五角色标签映射（未配置时默认 `needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`）；无 Occupancy 且带分诊等待标签的打开 Task 进入“阻塞”。
+- **双容器归属**：同一个 `<feature>` 目录下同时存在 `spec.md` 与 `map.md` 时，两个容器都会展示；子项按以下优先级归属：
+  1. 显式声明 `Parent:` / `Part of:` / `## Parent`（`Parent: None` 表示独立 Task）；
+  2. 带有 `Type:`（或 `wayfinder:*` 标签）归属 `<feature>/map`；
+  3. 具备普通实现结构（`## Acceptance criteria`、验收勾选项、`## What to build` 等实现小节，或 triage 标签，且不含孤立的 `## Answer` / `Status: claimed`）归属 `<feature>/spec`；
+  4. 仍无法判定（或显式 `Parent:` 无效/多个/指向自身/命中碰撞键）时，产生 `ambiguous-parent` 诊断、将 `parent` 留空，并**抑制 `<feature>/spec` 的 Pending Closeout**。
+- **Blocking Edge**：读取 frontmatter、顶部元数据或 `## Blocked by` 小节，识别 `None` / `None (can start immediately)` / `N/A` / `-` / `—` / `无` 为无阻塞；支持跨作用域 Task Key（`billing/01`）、归一化相对路径（`./01-login.md`、`../other/issues/01-api.md`、`.scratch/...`）、同作用域文件名干（`01-login`）、同作用域编号（`01`、`#01`、`01 (标题)`、`01: 标题`）、同作用域容器简写（`spec` / `map`）以及同作用域唯一标题兜底。解锁统一以阻塞者关闭为准；引用缺失、重名、指向自身或命中碰撞键时给出诊断，并将该打开的 Task 留在“阻塞”分组、禁止进入“可执行”。
+- **更新时间与关闭时间**：`updatedAt` 优先取显式合法的 ISO-8601 `Updated:` / `updated_at`，否则取文件 `mtime`；`closedAt` **仅**在已关闭且有显式合法 `Closed:` / `closed_at` 时有值，否则为 `null`（绝不拿 `mtime` 充当关闭时间）。
+
+### 执行提示词、手敲钩子与详情路径
+
+- **Execute Prompt**：Deck 预填给 `implement` 技能的是该 Task 的 Workspace 相对路径（路径含空白、引号、反斜杠或全角标点时自动用双引号包裹并转义），契合 Matt skills 直接读文件的约定；提示词里要求回报给 `deck_report` 的参数则是稳定的 Task Key（如 `task "auth/01"`）。Pending Closeout 的收尾核对提示词同样会附上 Spec 的 Workspace 相对路径。
+- **双宿主手敲钩子**：在 Claude Code 手敲 `/implement` 或在 Codex 手敲 `$implement` 时，Deck 仅识别**当前已索引的 Workspace 相对路径**（含 `./` 前缀与带空格的引号路径）或**完整作用域 Task Key**（如 `auth/01`、`issues/01`），**绝不猜测裸编号（`01`、`#01`）**，也不会把已改名或过期的旧路径静默绑定到别的 Task。
+- **详情页位置展示**：本地 Task 详情在 Claude Code 与 Codex 两个宿主里都隐藏“在 GitHub 打开”，改为展示 Workspace 相对路径纯文本（Codex 中可直接划选复制）。
+
+### 多 worktree 隔离、软链共享与结算安全
+
+- **身份与隔离**：本地 Markdown 的本机状态命名空间取 `local:<realpath(任务根目录)>`。不同 git worktree 各自拥有独立的 `.scratch/` 目录时，真实路径不同，Occupancy 与执行回报彼此隔离，不会因为另一 worktree 分支上尚未同步未提交文件而互相干扰。
+- **软链跨 worktree 共享**：如果你希望多个 worktree（以及在其中打开的 Claude Code 与 Codex Session）共用同一份本地任务与 Occupancy，可以把各 worktree 配置的任务根目录本身设为指向同一实体目录的符号链接：
+
+  ```sh
+  ln -s /path/to/shared-scratch .scratch
+  ```
+
+  只要解析后的真实路径相同，两个宿主和多个 worktree 就共享 Occupancy 与执行回报（本机状态存在 `~/.matt-deck/deck.sqlite` 的新增文本键表 `task_occupancies` / `task_reports` 中，与既有 GitHub Issues 整数表互不干扰）。
+- **空目录与结算安全**：任务根目录尚未创建（`ENOENT`）时，Deck 返回空列表、不编造身份、不触发结算，也拒绝写入 Occupancy 或执行回报；目录遇到断链、无权限或被普通文件占用时，双宿主与命令行都会报告可区分的错误原因。本地来源只在**明确读到 Task 处于关闭状态**时自动释放 Occupancy；切分支或编辑器原子保存导致文件短暂缺席时保留 Occupancy，需要时可手动释放或接管。
+- **换源防串**：修改 `.matt-deck/config.json` 切换来源或改指任务根目录符号链接时，Deck 的缓存、在途读取、Occupancy 校验与 `deck_report` 均绑定当前来源身份，避免旧源的迟到响应或跨源回报污染新源。
+
+### 离线可用与已知限制
+
+- 运行期完全离线可用，不需要安装或登录 `gh`，也不需要 git 仓库配置 GitHub remote。
+- 不支持 GitHub Issues 与本地 Markdown 之间的双向同步（ADR-0004）；每个 Configured Project 只有一个 Task Source。
+- Pane 严格只读 Task Source：不在 Pane 里创建、编辑、移动或关闭本地 Markdown 文件，也不反写 `Status: claimed`。
+- 不提供 `file://` 链接打开本地文件，也不启动本地 HTTP 文件预览服务。
+- 双宿主端到端实测步骤与核对标准见 [本地 Markdown 双宿主手动验收清单](docs/local-markdown-manual-checklist.md)。
+
 ## 在 Codex 桌面应用里使用
 
-Codex 桌面应用（`ChatGPT.app`）里，Pane 在 Codex 的标签页里打开，读的是和 Claude Code 同一个 Task Source、同一份项目配置和同一份本机状态。前置条件和上面相同（Node、`gh`）。
+Codex 桌面应用（`ChatGPT.app`）里，Pane 在 Codex 的标签页里打开，读的是和 Claude Code 同一个 Task Source（GitHub Issues 或本地 Markdown）、同一份项目配置和同一份本机状态。前置条件和上面相同：必需 Node；使用 GitHub Issues 时需已登录的 `gh`，使用本地 Markdown 时无需 `gh`。
 
 ### 安装
 
@@ -172,15 +260,19 @@ install 和 uninstall 动手之前，先查一遍这一次要写、要新建或�
 node /path/to/matt-deck/plugin/cli/main.ts
 ```
 
-把路径换成本仓库检出的实际位置。已安装的插件也包含 `cli/main.ts`，可直接用 Node 运行，无需安装依赖或构建；Node 和 `gh` 的前置条件同上。
+把路径换成本仓库检出的实际位置。已安装的插件也包含 `cli/main.ts`，可直接用 Node 运行，无需安装依赖或构建；Node 的前置条件同上，排查 GitHub Issues 项目时还需已登录的 `gh`，排查本地 Markdown 项目时无需 `gh`。
 
 命令输出格式化 JSON，包含：
 
-- `workspace`、`configured`、`config`：识别到的 Workspace 和项目配置。
+- `workspace`、`configured`、`config`：识别到的 Workspace 和项目配置（`config.taskSource` 为 `{ "type": "github-issues" }` 或 `{ "type": "local-markdown", "path": "..." }`）。
 - `stateFile`：Deck 实际使用的本机 SQLite 文件绝对路径。尚未产生状态时文件可能不存在，检查不会创建它。
-- `tasks.groups`：`ready`（可执行）、`inProgress`（进行中）、`blocked`（阻塞）、`done`（已完成）；Spec 和 Map 位于 `tasks.containers`，各自带有 `group`。
-- `occupancies`：当前打开的 Task 的占用，包含 `task`、完整 `session` 和 `isOrphaned`，也包含 Spec 和 Map 的占用。
+- `tasks.groups`：`ready`（可执行）、`inProgress`（进行中）、`blocked`（阻塞）、`done`（已完成），每项包含稳定 Task Key（`key`、`display`）、`kind` 与带类型位置 `location`（GitHub Web URL 或 Workspace 相对路径）；Spec 和 Map 位于 `tasks.containers`，各自带有 `group`。存在非致命解析问题（如编号碰撞、双容器归属不明、无效阻塞、跳过子级软链等）时，另带 `tasks.diagnostics` 与对应 Task 上的 `diagnostics`。
+- `occupancies`：当前有效的 Occupancy，包含 `task`（GitHub Issues 下为正整数，本地 Markdown 下为字符串 Task Key，如 `auth/01`）、完整 `session`、`sessionHost`、`sessionShort` 和 `isOrphaned`，也包含 Spec 和 Map 的占用。
 
-每次运行直接读取 Task Source，分组及 Orphaned 规则与 Pane 共用。检查只读，不登记 Session、更新心跳、释放 Occupancy 或迁移本机状态；已关闭 Task 的残留占用不展示，也不清理。旧版状态库尚未建立的表按空数据读取。
+每次运行直接读取 Task Source，分组及 Orphaned 规则与 Pane 共用。检查只读，不登记 Session、更新心跳、释放 Occupancy 或迁移本机状态：
 
-未配置时输出 `not-configured` 说明；Task Source 读取失败时，`failure` 的 `kind` 和 `message` 就是 Pane 收到的那一份原因，Pane 再把 `kind` 换成中文提示显示；配置和状态路径仍可查看。配置损坏或本机文件无法读取时，错误输出到 stderr。退出码为 `0`（成功）、`1`（未配置或读取失败）、`2`（参数错误）；`--help` 显示用法。
+- 本地 Markdown 的任务根目录尚未创建（`ENOENT`）时，输出 `ok: true`、空任务列表和 `occupancies: []`，退出码为 `0`，不创建状态文件。
+- 已关闭 Task 的残留占用不展示，也不清理；本地 Markdown 下文件临时缺席但未显式关闭的残留占用仍保留展示。
+- 旧版状态库尚未建立的表（包括本地文本键表 `task_occupancies`、`task_reports`）按空数据读取，绝不建表或迁移。
+
+未配置时输出 `not-configured` 说明；Task Source 读取失败时，`failure` 的 `kind`（GitHub 来源为 `gh-missing`、`unauthenticated`、`offline`、`no-repository`、`failed`；本地 Markdown 来源为 `broken-symlink`、`unreadable`、`not-directory`、`failed`）和 `message` 就是 Pane 收到的那一份原因，Pane 再把 `kind` 换成中文提示显示；配置和状态路径仍可查看。配置损坏或本机文件无法读取时，错误输出到 stderr。退出码为 `0`（成功）、`1`（未配置或读取失败）、`2`（参数错误）；`--help` 显示用法。

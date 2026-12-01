@@ -301,6 +301,17 @@ button.dk-group__more:hover{color:var(--ink);text-decoration:underline}
 /* ==== 3. 页面自己：铺满标签页，超过 720px 时居中 ==== */
 body{margin:0;background:var(--ground)}
 .dk-pane{max-width:720px;margin:0 auto}
+/* 本地 Markdown 任务详情的 Workspace 相对路径：可选取纯文本，不做链接。 */
+.dk-detail__location{display:flex;align-items:baseline;gap:var(--space-2);min-width:0;color:var(--ink-muted)}
+.dk-detail__path{min-width:0;color:var(--ink);font-family:var(--font-mono);font-size:12px;line-height:16px;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
+/* 任务解析诊断：任务页、地图页与详情页共用。 */
+.dk-diag-list{display:flex;flex-direction:column;gap:var(--space-1);min-width:0}
+.dk-diag-item{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-1) var(--space-2);min-width:0;color:var(--ink-muted);overflow-wrap:anywhere}
+.dk-diag-item__key{color:var(--ink)}
+.dk-diag-item__msg{min-width:0;overflow-wrap:anywhere}
+.dk-diag-item__paths{color:var(--ink-faint);font-size:12px;line-height:16px;overflow-wrap:anywhere}
+/* 徽章内的文字随徽章自己的颜色走，与 plugin/codex/pane.html 一致。 */
+.dk-pane .dk-badge span{color:inherit}
 /* 行和卡片的“详情”：鼠标所在或有焦点时显出来。只给读屏的字看不见。 */
 .dk-reveal{opacity:0}
 .dk-row:hover .dk-reveal,.dk-row:focus-within .dk-reveal,.dk-card:hover .dk-reveal,.dk-card:focus-within .dk-reveal{opacity:1}
@@ -998,6 +1009,69 @@ body{margin:0;color:var(--ink);font-family:var(--font-sans);font-size:14px;line-
       </section>
     </div></div>
   </section>
+  <section class="shot" id="tasks-local-error">
+    <h3>本地 Markdown 读取失败<code>#tasks-local-error</code><span class="shot__part">只画变化的部分</span></h3>
+    <p>本地任务根目录断链、无权限或被文件占用时，红框说明原因与配置目录（<code>code</code> 包裹），不放按钮，重试用抬头的“刷新”。目录尚未创建（<code>ENOENT</code>）不算失败，照常画 <code>#tasks-empty</code>。</p>
+    <div class="shot__frame"><div class="dk-pane">
+      <div class="dk-notice is-danger" role="status">
+        <span class="dk-plate is-error dk-plate--sm" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" fill="none" stroke="currentColor" stroke-width="1.8"/></svg></span>
+        <div class="dk-notice__body">
+          <span class="dk-notice__title heading">读取 Task 失败</span>
+          <span class="dk-notice__text">本地 Markdown 任务目录 <code>.scratch</code> 是断开的符号链接。修复链接或重跑配置后点“刷新”重试。</span>
+        </div>
+      </div>
+    </div></div>
+  </section>
+  <section class="shot" id="tasks-diagnostics">
+    <h3>本地 Markdown 任务解析诊断<code>#tasks-diagnostics</code><span class="shot__part">只画变化的部分</span></h3>
+    <p>非致命诊断用橙框（不配状态图形）放在筛选栏上方，不阻断正常 Task 展示；作用域 Task Key 不带 <code>#</code>，容器行带 <code>诊断 N</code>，归属不明行带 <code>归属不明</code>，wayfinder 任务带 <code>wayfinder:*</code> 与 <code>claimed</code> 标签。</p>
+    <div class="shot__frame"><div class="dk-pane">
+      <div class="dk-notice is-warn dk-diagnostics" role="status">
+        <div class="dk-notice__body">
+          <div class="dk-notice__line"><span class="dk-notice__title heading">发现 2 条任务解析诊断</span></div>
+          <ul class="dk-diag-list caption">
+            <li class="dk-diag-item"><span class="dk-tag">编号碰撞</span> <span class="dk-diag-item__key mono">auth/01</span> <span class="dk-diag-item__msg">Duplicate task number for auth/01: .scratch/auth/issues/01-a.md, .scratch/auth/issues/01-b.md</span></li>
+            <li class="dk-diag-item"><span class="dk-tag">归属不明</span> <span class="dk-diag-item__key mono">auth/03</span> <span class="dk-diag-item__msg">Cannot determine whether auth/03 belongs to auth/spec or auth/map; declare Parent or Type</span> <span class="dk-diag-item__paths mono">.scratch/auth/issues/03-note.md, .scratch/auth/spec.md, .scratch/auth/map.md</span></li>
+          </ul>
+        </div>
+      </div>
+      <div class="dk-filter" role="group" aria-label="筛选">
+        <button class="dk-filter__chip" type="button" aria-pressed="true">全部<span class="mono">2</span></button>
+        <button class="dk-filter__chip is-ready" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.1 13.9 8 8 13.9 2.1 8z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>可执行<span class="mono">2</span></button>
+        <button class="dk-filter__chip is-running" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5 13.5 8 4 13.5z" fill="currentColor"/></svg>进行中<span class="mono">0</span></button>
+        <button class="dk-filter__chip is-blocked" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.2" y="3.2" width="9.6" height="9.6" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>阻塞<span class="mono">0</span></button>
+        <button class="dk-filter__chip is-closed" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1 15 8 8 15 1 8z" fill="currentColor"/></svg>已完成<span class="mono">0</span></button>
+      </div>
+      <ul class="dk-list">
+      <li class="dk-row is-ready dk-row--container" tabindex="0">
+        <span class="dk-plate is-ready" role="img" aria-label="可执行"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.1 13.9 8 8 13.9 2.1 8z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></span>
+        <div class="dk-row__main">
+          <div class="dk-row__line"><span class="dk-kind label">Spec</span><span class="dk-id is-ready">auth/spec</span><span class="dk-row__title heading">用户认证</span><span class="dk-ring"><svg viewBox="0 0 16 16" aria-hidden="true"><circle class="dk-ring__track" cx="8" cy="8" r="6"/><circle class="dk-ring__arc" cx="8" cy="8" r="6" stroke-dasharray="0 37.70"/></svg>0/0</span></div>
+          <div class="dk-row__line"><span class="dk-row__meta caption"><span>0 可执行 · 0 进行中 · 0 阻塞</span><span class="is-warn">诊断 2</span></span><span class="dk-row__actions"><button class="dk-btn dk-btn--sm" type="button">地图</button></span></div>
+        </div>
+      </li>
+      </ul>
+      <section class="dk-group">
+        <header class="dk-group__head"><span class="label">可执行</span><span class="dk-group__count mono">2</span></header>
+        <ul class="dk-list">
+      <li class="dk-row is-ready" tabindex="0">
+        <span class="dk-plate is-ready" role="img" aria-label="可执行"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.1 13.9 8 8 13.9 2.1 8z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></span>
+        <div class="dk-row__main">
+          <div class="dk-row__line"><span class="dk-id is-ready">auth/02</span><span class="dk-row__title heading">调研令牌刷新策略</span></div>
+          <div class="dk-row__line"><span class="dk-row__meta caption"><span>可执行</span><span class="dk-tag">wayfinder:research</span><span class="dk-tag">claimed</span></span><span class="dk-row__actions"><button class="dk-btn dk-btn--sm dk-btn--go" type="button">执行</button></span></div>
+        </div>
+      </li>
+      <li class="dk-row is-ready" tabindex="0">
+        <span class="dk-plate is-ready" role="img" aria-label="可执行"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.1 13.9 8 8 13.9 2.1 8z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></span>
+        <div class="dk-row__main">
+          <div class="dk-row__line"><span class="dk-id is-ready">auth/03</span><span class="dk-row__title heading">未声明归属的笔记</span></div>
+          <div class="dk-row__line"><span class="dk-row__meta caption"><span>可执行</span><span class="is-warn">归属不明</span></span><span class="dk-row__actions"><button class="dk-btn dk-btn--sm dk-btn--go" type="button">执行</button></span></div>
+        </div>
+      </li>
+        </ul>
+      </section>
+    </div></div>
+  </section>
   <section class="shot" id="tasks-loading">
     <h3>正在读取<code>#tasks-loading</code></h3>
     <p>第一次读取返回之前。</p>
@@ -1157,6 +1231,51 @@ body{margin:0;color:var(--ink);font-family:var(--font-sans);font-size:14px;line-
               <span class="dk-log__text">预先重构合并之后重新跑了一遍测试。</span>
             </div>
           </div>
+        </section>
+      </div>
+    </div></div>
+  </section>
+  <section class="shot" id="detail-local">
+    <h3>本地 Markdown Task 详情<code>#detail-local</code><span class="shot__part">只画变化的部分</span></h3>
+    <p>返回栏隐藏“在 GitHub 打开”；状态元数据下方展示可选取的 Workspace 相对路径（不做 <code>file://</code> 链接）；若该 Task 带有解析诊断，在“属于”与“描述”之间画“诊断”小节。</p>
+    <div class="shot__frame"><div class="dk-pane">
+      <div class="dk-bar">
+        <button class="dk-btn dk-btn--sm" type="button">返回</button>
+        <span class="dk-crumbs">地图 / auth/spec / <b>auth/02</b></span>
+      </div>
+      <div class="dk-detail">
+        <div class="dk-detail__title title"><span class="dk-id is-blocked">auth/02</span><span>会话刷新</span></div>
+        <div class="dk-detail__meta caption">
+          <span class="dk-badge caption is-blocked"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.2" y="3.2" width="9.6" height="9.6" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span class="is-warn">阻塞引用无效</span></span><span class="dk-tag">claimed</span><span>未指派</span><span>更新 12-01</span>
+        </div>
+        <div class="dk-detail__location caption"><span>路径</span><code class="dk-detail__path mono">.scratch/auth/issues/02-session.md</code></div>
+        <div class="dk-parent caption"><span>属于</span><a href="#">Spec auth/spec 用户认证</a></div>
+        <section class="dk-section">
+          <header class="dk-section__head label">诊断<span class="mono">1</span></header>
+          <div class="dk-notice is-warn dk-diagnostics" role="status">
+            <div class="dk-notice__body">
+              <div class="dk-notice__line"><span class="dk-notice__title heading">此 Task 有 1 条解析诊断</span></div>
+              <ul class="dk-diag-list caption">
+                <li class="dk-diag-item"><span class="dk-tag">无效阻塞</span> <span class="dk-diag-item__key mono">auth/02</span> <span class="dk-diag-item__msg">Unresolved Blocked by "99" on auth/02: no matching Task found</span> <span class="dk-diag-item__paths mono">.scratch/auth/issues/02-session.md</span></li>
+              </ul>
+            </div>
+          </div>
+        </section>
+        <section class="dk-section">
+          <header class="dk-section__head label">描述</header>
+          <div class="dk-prose">
+            <p>刷新会话令牌并校验过期时间。</p>
+          </div>
+        </section>
+        <section class="dk-section">
+          <header class="dk-section__head label">验收条件</header>
+          <div class="dk-prose"><ul>
+            <li><span class="dk-sr">未勾</span>过期令牌自动刷新</li>
+          </ul></div>
+        </section>
+        <section class="dk-section">
+          <header class="dk-section__head label">执行记录</header>
+          <span class="dk-why caption">还没有 Session 执行过这个 Task。</span>
         </section>
       </div>
     </div></div>
