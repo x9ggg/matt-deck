@@ -2,7 +2,7 @@
 
 在 Codex 下，Deck 按 Codex 自己的技能目录遍历、frontmatter 解析和 `~/.codex/config.toml` 停用规则，核对项目 Skill Source 里的技能与 Codex 实际会调用的文件是不是同一份。
 
-这套规则对着 `codex-cli 0.172.0` 实测和它的源码（`parser.rs`）定，桌面应用自带的 Codex 是否一样还没有核对，列在[手动检查清单](codex-manual-checklist.md)里。
+这套规则对着 `codex-cli 0.172.0` 实测和它的源码（`parser.rs`）定；[手动检查清单](codex-manual-checklist.md)覆盖的目录软链接加载、候选匹配、配置技能显式调用及 `#147`/`#148` 的 6 项 frontmatter 样本已在 `ChatGPT.app 26.1120.50957`（自带 `codex-cli 0.171.0-alpha.13.2`）核对一致（#81）。
 
 ## 目录遍历与匹配结果
 

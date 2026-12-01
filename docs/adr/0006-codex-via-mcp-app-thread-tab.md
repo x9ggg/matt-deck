@@ -34,4 +34,4 @@ status: accepted
 - 最初的事实调研于 2026-11-11：本机 `codex-cli` 为 0.165.0，桌面应用自带 0.167.0-alpha；源码依据来自 `openai/codex` 的 main 分支。
 - 实验一做于 2026-11-21，桌面版 26.1117.41037，自带 `codex-cli 0.171.0-alpha.13`。上面关于直接发送、预填、忙碌、注册、重启和内嵌的结论都来自这次实验，见[实验一记录及探针](../research/probes/adr6-thread-tab/README.md)。同日补查的事实对的是 `openai/codex` 的 `rust-v0.171.0-alpha.13`、`openai/mcp-extensions` 的 `docs/spec.md` 和 MCP Apps 规范 2026-01-26。
 - 会话标识、钩子和服务进程的结论来自 2026-11-22 的第二个探针，版本同上，见[钩子和会话标识的探针记录](../research/probes/codex-hooks/README.md)。
-- 工具可见性和技能认法的结论来自 2026-11-26 分诊 #97、#95 和 #87 时的实测：本机 `codex-cli 0.172.0`，临时的 `HOME` 和 `CODEX_HOME`，模型端是本机的假服务；源码对的是 `openai/codex` 的 `rust-v0.172.0` 和 main 的 `af71942309`。未在桌面应用里核对，桌面应用自带的是 `0.171.0-alpha.13`。
+- 工具可见性和技能认法的结论最初来自 2026-11-26 分诊 #97、#95 和 #87 时的实测：本机 `codex-cli 0.172.0`，临时的 `HOME` 和 `CODEX_HOME`，模型端是本机的假服务；源码对的是 `openai/codex` 的 `rust-v0.172.0` 和 main 的 `af71942309`。2026-11-30 在真实桌面应用 `ChatGPT.app 26.1120.50957 (30866)`（自带 `codex-cli 0.171.0-alpha.13.2`）完成 #81 验收：12 个 `app` 可见工具全部对模型隐藏、`agents/openai.yaml` 的 `allow_implicit_invocation: false` 生效、目录软链接技能正常注入、`#147`/`#148` 的 6 项 frontmatter 样本表现一致。

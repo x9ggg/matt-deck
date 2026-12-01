@@ -1,6 +1,6 @@
 # Matt Deck
 
-用 Matt skills 推进项目时，放在 Claude Code 对话旁边的任务 Pane。
+用 Matt skills 推进项目时，放在 Claude Code 或 Codex 桌面应用对话旁边的任务 Pane。
 
 ## 安装
 
@@ -87,7 +87,7 @@ node matt-deck/plugin/cli/codex.ts install
 - 钩子要用户信任一次才运行。桌面应用不提示，没信任的钩子只是不跑，要在 Codex 的终端界面里信任。钩子不跑时，发出的 `$implement` 不会登记 Occupancy。Deck 不替你写信任记录。
 - 注册之后只新建会话打不开 Pane，要重启桌面应用。
 
-Codex 把信任记在 `~/.codex/config.toml` 的 `hooks.state` 里，按钩子在文件里的位置和内容的哈希记，位置或内容变了就要重新信任。Deck 写进去的钩子内容固定，升级 Deck 也不改它；你在 `hooks.json` 里挪动了钩子（例如在 `UserPromptSubmit` 上 Deck 的那一组前面加了一组），就再信任一次。卸载不删 `hooks.state` 里的记录。卸载再装之后 Codex 的信任还认不认，还没有在桌面应用里核对。
+Codex 把信任记在 `~/.codex/config.toml` 的 `hooks.state` 里，按钩子在文件里的位置和内容的哈希记，位置或内容变了就要重新信任。Deck 写进去的钩子内容固定，升级 Deck 也不改它；你在 `hooks.json` 里挪动了钩子（例如在 `UserPromptSubmit` 上 Deck 的那一组前面加了一组），就再信任一次。卸载不删 `hooks.state` 里的记录。在 `ChatGPT.app 26.1120.50957`（自带 `codex-cli 0.171.0-alpha.13.2`）实测，卸载再装后（钩子位置与内容未变时）Codex 仍认原有信任记录，不需再进终端重信（#81）。
 
 ### 打开 Pane
 
@@ -101,7 +101,7 @@ Codex 在自己的技能目录（`~/.agents/skills`、`~/.codex/skills`，以及
 - **Codex 目录里不止一份同名技能**：Codex 一份都不调，Pane 同样停用并提示在 Codex 的技能目录里只留一份（重跑配置不能恢复）。
 - **不想改项目配置**：重跑配置会改项目的 `.matt-deck/config.json`（Claude Code 一侧读的也是它）。不想改的话，可以在 `~/.agents/skills/<技能名>` 放指向 Skill Source 里对应技能目录的符号链接；不要把链接放在 `SKILL.md` 文件上（Codex 不跟文件链接），也不要把整个 `~/.agents/skills` 做成链接（install 会把生成的 `matt-deck-configure` 写进目标目录）。
 
-完整的技能目录遍历、候选排序、frontmatter `name`/`description` 解析、Codex 不加载的文件条件及 `[[skills.config]]` 停用规则见 [Codex 技能匹配规则](docs/codex-skill-matching.md)（对着 `codex-cli 0.172.0` 实测和源码定，桌面应用自带的 Codex 是否一致待按[手动检查清单](docs/codex-manual-checklist.md)核对）。
+完整的技能目录遍历、候选排序、frontmatter `name`/`description` 解析、Codex 不加载的文件条件及 `[[skills.config]]` 停用规则见 [Codex 技能匹配规则](docs/codex-skill-matching.md)（对着 `codex-cli 0.172.0` 实测和源码定，[手动检查清单](docs/codex-manual-checklist.md)中的核心路径与 `#147`/`#148` 样本已在 `ChatGPT.app 26.1120.50957`（自带 `codex-cli 0.171.0-alpha.13.2`）核对一致，见 #81）。
 
 ### 钩子未生效的提示
 
@@ -121,7 +121,7 @@ node matt-deck/plugin/cli/codex.ts uninstall
 - 配置技能：只删 Deck 生成的那个 `SKILL.md` 和 Deck 写的 `agents/openai.yaml`，`agents` 目录和技能目录空了才删；不是 Deck 生成或写的，不动。这两个位置有一个是目录的，也不是 Deck 写的：不动它，输出说它是一个目录、没有动它，别的（注册、钩子、Deck 写的另一个文件）照常卸掉（#126）。
 - `hooks.json`：安装之后没改过（按解析后的内容比，只改了空白和换行的也算没改过），就逐字节还原成备份并删掉备份。改过，就只摘掉 Deck 的钩子，备份留着，输出写明在哪里。没有备份时（安装前没有这个文件，或者备份后来没了，或者 Deck 的钩子是手写进去的），Deck 证明不了文件是它建的，只摘掉 Deck 的钩子、写回剩下的内容，不删文件：安装前没有 `hooks.json` 的，卸载后留下一个 `{}`（#109）。比较时键的顺序也算在内：只调换了键的顺序也算改过。
 
-卸载之后重启桌面应用。卸载后入口是否消失，列在[手动检查清单](docs/codex-manual-checklist.md)里待核对。安装前没有 `config.toml` 时，卸载后会留下一个空的，`hooks.json` 也一样留下；`~/.agents/skills` 这类安装时新建的上级目录也会留下。
+卸载之后重启桌面应用，标签页菜单与快捷项里的 Matt Deck 入口随之消失（#81 在 `ChatGPT.app 26.1120.50957` 实测）。安装前没有 `config.toml` 时，卸载后会留下一个空的，`hooks.json` 也一样留下；`~/.agents/skills` 这类安装时新建的上级目录也会留下。
 
 ### install 和 uninstall 不动的 config.toml
 
