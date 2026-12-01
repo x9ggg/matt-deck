@@ -37,7 +37,7 @@ _Avoid_: 绑定会话、当前会话
 一个项目使用的那一份 Matt skills 所在的位置，Deck 展示和 agent 执行都用这一份。首次配置时选定，之后只有重跑配置才会改。
 
 **Workspace（工作区）**:
-一个项目在本机的一份检出目录。同一个项目可以有多个 Workspace，它们共用同一个 Task Source。
+一个项目在本机的一份检出目录。同一个项目可以有多个 Workspace；当它们指向同一个 Task Source 实体（例如同一个 GitHub 仓库，或经符号链接指向同一份本地 Markdown 任务目录）时共用 Occupancy 与执行回报，否则各自独立。
 _Avoid_: 工作副本、工作树、工作目录（Session 启动时所在的目录，可以是 Workspace 里的子目录）
 
 ### 任务
@@ -49,6 +49,10 @@ _Avoid_: 后端、tracker、任务库
 **Task（任务）**:
 Task Source 里的一项工作。Matt skills 称之为 ticket 或 issue。
 _Avoid_: 工单、票、ticket、issue
+
+**Task Key（任务键）**:
+一个 Task 在其 Task Source 内的稳定唯一标识，用来关联 Occupancy、执行回报和阻塞关系；它不同于标题，也不同于本地文件的具体路径。
+_Avoid_: 编号（仅 GitHub Issues 的任务键是纯数字）、slug、文件路径
 
 **Spec（规格）**:
 描述一项多会话构建的 Task，其下挂着拆出来的 Child Task。
@@ -91,7 +95,7 @@ _Avoid_: 超时、过期
 _Avoid_: 完成证明
 
 **Pending Closeout（待收尾核对）**:
-一个 Spec 的 Child Task 已全部关闭、但 Spec 自身的收尾核对尚未完成的状态。它不代表验收通过。
+一个已有至少一个 Child Task 的 Spec，其全部 Child Task 已关闭、但 Spec 自身的收尾核对尚未完成的状态。它不代表验收通过。
 _Avoid_: 已完成、done、验收通过
 
 ### 推荐与执行
