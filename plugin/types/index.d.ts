@@ -2,8 +2,10 @@
 // types; the Mod runs apart from the kernel and cannot import it.
 export type SkillSource = { type: 'directory'; path: string } | { type: 'plugin'; name: string }
 
+export type TaskSourceConfig = { type: 'github-issues' } | { type: 'local-markdown'; path: string }
+
 export type ProjectConfig = {
-  taskSource: { type: 'github-issues' }
+  taskSource: TaskSourceConfig
   skillSource: SkillSource
 }
 
@@ -17,20 +19,50 @@ export type Host = 'claude-code' | 'codex'
 
 export type Group = 'ready' | 'inProgress' | 'blocked' | 'done'
 
-// A Task as `deck_tasks` lists it: `blockers` are the open Tasks blocking an
-// open one, `blockedBy` every Task it declares a Blocking Edge to, closed
-// ones too; `occupant` the Session whose Occupancy holds it, or null,
-// `occupantHost` and `occupantShort` its host and its id cut short, and
-// `isOrphaned` whether that Session has ended while the Task is open;
-// `hasEvidence` whether a report gave Acceptance Evidence for it.
+// Stable unique identifier of a Task within its Task Source (GLOSSARY.md:
+// Task Key; ADR-0007): canonical decimal string ("12") on GitHub Issues, or
+// scoped key ("auth/01", "auth/spec", "auth/map", "issues/01") on local
+// Markdown.
+export type TaskKey = string
+
+export type TaskKind = 'task' | 'spec' | 'map'
+
+export type TaskLocation =
+  | { kind: 'url'; url: string }
+  | { kind: 'workspace-path'; path: string }
+
+export type TaskDiagnostic = {
+  code: string
+  message: string
+  task?: TaskKey
+  paths?: string[]
+}
+
+// A Task as `deck_tasks` lists it: `key` is its stable Task Key and `display`
+// how it is shown (`#12` on GitHub Issues, `auth/01` on local Markdown).
+// `number`, `parent`, `blockers` and `blockedBy` keep the GitHub integer fields
+// for backward compatibility while `parentKey`, `blockerKeys` and
+// `blockedByKeys` carry canonical Task Keys across every Task Source; optional
+// fields allow reading older Deck service payloads gracefully. `occupant` is
+// the Session whose Occupancy holds it, or null, `occupantHost` and
+// `occupantShort` its host and its id cut short, and `isOrphaned` whether that
+// Session has ended while the Task is open; `hasEvidence` whether a report gave
+// Acceptance Evidence for it.
 export type Task = {
-  number: number
+  key?: TaskKey
+  display?: string
+  number: number | null
+  kind?: TaskKind
+  location?: TaskLocation
   title: string
   isOpen: boolean
   labels: string[]
   parent: number | null
+  parentKey?: TaskKey | null
   blockers: number[]
+  blockerKeys?: TaskKey[]
   blockedBy: number[]
+  blockedByKeys?: TaskKey[]
   closedAt: string | null
   occupant: string | null
   occupantHost: Host | null
@@ -39,6 +71,7 @@ export type Task = {
   hasEvidence: boolean
   // Executable: a Task, not a Spec or Map, ready or in progress.
   isExecutable: boolean
+  diagnostics?: TaskDiagnostic[]
 }
 
 // A Spec or a Map, in no group.
@@ -47,6 +80,7 @@ export type Container = Task & {
   isPendingCloseout: boolean
   group: Group
   children: number[]
+  childKeys?: TaskKey[]
   progress: { closed: number; inProgress: number; total: number }
   // The closeout check to prefill, Pending Closeout; else null.
   closeoutPrompt: string | null
@@ -57,12 +91,22 @@ export type TaskList = {
   fetchedAt: number
   containers: Container[]
   groups: Record<Group, Task[]>
+  diagnostics?: TaskDiagnostic[]
 }
 
 // Why the Tasks could not be read: the kernel's reasons, or the Deck service
 // itself failing.
 export type TaskFailure = {
-  kind: 'gh-missing' | 'unauthenticated' | 'offline' | 'no-repository' | 'failed' | 'unreachable'
+  kind:
+    | 'gh-missing'
+    | 'unauthenticated'
+    | 'offline'
+    | 'no-repository'
+    | 'broken-symlink'
+    | 'unreadable'
+    | 'not-directory'
+    | 'failed'
+    | 'unreachable'
   message: string
 }
 
@@ -72,16 +116,21 @@ export type DeckTasksAnswer = TaskList | { ok: false; failure: TaskFailure }
 // A Task as `deck_task` reads it: the body split into the description and
 // the acceptance criteria, the body's checklist items.
 export type TaskDetail = {
-  number: number
+  key?: TaskKey
+  display?: string
+  number: number | null
+  kind?: TaskKind
+  location?: TaskLocation
   title: string
   isOpen: boolean
   closedAt: string | null
   updatedAt: string
   labels: string[]
   assignees: string[]
-  url: string
+  url: string | null
   description: string
   acceptance: { text: string; isChecked: boolean }[]
+  diagnostics?: TaskDiagnostic[]
 }
 
 // One report `deck_report` kept of a Task: the Session reporting it, with its
@@ -105,7 +154,7 @@ export type DeckTaskAnswer = { ok: true; task: TaskDetail; reports: Report[] } |
 // why the Task cannot be occupied.
 // Given a reference, it names as `task` the Task it read; one referring to
 // none answers kind no-reference.
-export type DeckOccupyAnswer = { task?: number } & (
+export type DeckOccupyAnswer = { task?: number | TaskKey } & (
   | { ok: true; occupied: true; occupant: string; occupantHost: Host; occupantShort: string }
   | { ok: true; occupied: false; occupant: string; occupantHost: Host; occupantShort: string; isOrphaned: boolean }
   | { ok: false; failure: { kind: TaskFailure['kind'] | 'not-open' | 'no-reference'; message: string } }
@@ -116,8 +165,10 @@ export type DeckOccupyAnswer = { task?: number } & (
 export type DeckReleaseAnswer = { ok: true; released: boolean } | { ok: false; failure: TaskFailure }
 
 // What `deck_execute` answers: the Execute Prompt of a Task, or why the
-// Skill Source gives none.
-export type DeckExecuteAnswer = { ok: true; prompt: string } | { ok: false; failure: SkillFailure }
+// Skill Source or Task Source gives none.
+export type DeckExecuteAnswer =
+  | { ok: true; prompt: string }
+  | { ok: false; failure: SkillFailure | TaskFailure | { kind: 'not-open'; message: string } }
 
 // A skill of the Skill Source as `deck_skills` lists it: `call` is how this
 // Session invokes it, `path` its file.
@@ -146,8 +197,15 @@ export type DeckAskAnswer =
   | { ok: false; failure: TaskFailure | SkillFailure }
 
 // What the agent reported through `deck_recommend`: the Task to do next by
-// number, or null; each text "" where there was nothing to say.
-export type Recommendation = { task: number | null; nextStep: string; skill: string; reason: string; blockers: string }
+// GitHub issue number or canonical string Task Key, or null; each text ""
+// where there was nothing to say.
+export type Recommendation = {
+  task: number | TaskKey | null
+  nextStep: string
+  skill: string
+  reason: string
+  blockers: string
+}
 
 // What `deck_recommendation` answers for a request.
 export type DeckRecommendationAnswer = { found: true; recommendation: Recommendation } | { found: false }
@@ -209,8 +267,8 @@ export type View = {
   sessionId: string
   config: ConfigView
   tasks: TasksView
-  // Each Task's detail as last read, by number.
-  details: Record<number, DetailView>
+  // Each Task's detail as last read, by Task Key.
+  details: Record<TaskKey, DetailView>
   skills: SkillsView
   // Each skill's text as last read, by name.
   skillTexts: Record<string, SkillTextView>
@@ -235,14 +293,14 @@ export type Filter = 'all' | Group
 // next tab shows the whole answer of the request. `takeover` is the Task
 // another Session holds that the person is asked to confirm taking over.
 export type Nav = {
-  takeover?: number
+  takeover?: TaskKey
   isAnswerShown?: boolean
   tab: Tab
   filter: Filter
   page: number
   focus?: string
-  detail?: { from: Tab; path: number[] }
-  map?: number
+  detail?: { from: Tab; path: TaskKey[] }
+  map?: TaskKey
   switching?: boolean
   mapPage?: number
   skill?: string

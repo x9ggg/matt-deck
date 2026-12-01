@@ -19,8 +19,13 @@ import type {
   SkillTextView,
   Tab,
   Task,
+  TaskDetail,
+  TaskDiagnostic,
   TaskFailure,
+  TaskKey,
   TaskList,
+  TaskLocation,
+  TaskSourceConfig,
   View,
 } from '../types'
 
@@ -33,40 +38,163 @@ export type Actions = {
   showGroup: (group: Group) => void
   // Shows another page and moves the focus onto the row `key`.
   turnPage: (page: number, key: string | undefined) => void
-  // Drills into the Task `number`, from a row or from the detail shown.
-  openTask: (number: number) => void
+  // Drills into the Task `task`, from a row or from the detail shown.
+  openTask: (task: TaskKey) => void
   // Goes back one step from a detail.
   back: () => void
-  // Shows the Map View of the Spec or Map `number`.
-  showMap: (number: number) => void
+  // Shows the Map View of the Spec or Map `task`.
+  showMap: (task: TaskKey) => void
   // Lists the Specs and Maps to switch the Map View to, the focus on the
   // one shown, `current`; and goes back to the Map View without switching.
-  openSwitch: (current: number) => void
+  openSwitch: (current: TaskKey) => void
   closeSwitch: () => void
   // Drills into a skill's text from its row, and goes back to the list.
   openSkill: (name: string) => void
   closeSkill: () => void
   // Puts `text` in the prompt box for the person to send; puts the Execute
-  // Prompt of the Task `number` there.
+  // Prompt of the Task `task` there.
   prefill: (text: string) => void
-  execute: (number: number) => void
+  execute: (task: TaskKey) => void
   // Puts a Pending Closeout Spec's check in the prompt box, without sending.
-  closeout: (number: number) => void
-  // Asks to confirm taking over the Task `number` from the Session holding
+  closeout: (task: TaskKey) => void
+  // Asks to confirm taking over the Task `task` from the Session holding
   // it; takes it over from `from`, the Session the asking named, and
   // executes it; gives up the asking.
-  askTakeOver: (number: number) => void
-  takeOver: (number: number, from: string) => void
+  askTakeOver: (task: TaskKey) => void
+  takeOver: (task: TaskKey, from: string) => void
   cancelTakeOver: () => void
-  // Releases the Occupancy `session` holds of the Task `number`: this
+  // Releases the Occupancy `session` holds of the Task `task`: this
   // Session's, or an Orphaned one's.
-  release: (number: number, session: string) => void
+  release: (task: TaskKey, session: string) => void
   // Asks what to do now; cancels the request held; shows the whole answer
   // above the prompt, or goes back from it.
   ask: () => void
   cancelAsk: () => void
   showAnswer: (isShown: boolean) => void
 }
+
+const CANONICAL_INT_KEY = /^[1-9]\d*$/
+
+// The positive integer a canonical GitHub Issues Task Key names, or null for
+// non-numeric Task Keys such as local Markdown scoped keys (`auth/01`).
+export const numericTaskKey = (key: TaskKey): number | null => {
+  if (!CANONICAL_INT_KEY.test(key)) {
+    return null
+  }
+  const parsed = Number(key)
+
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null
+}
+
+// Normalizes a number or string Task Key (from tool calls, recommendations or
+// legacy GitHub payloads) to a canonical string TaskKey.
+export const normalizeTaskKey = (value: unknown): TaskKey | undefined => {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 1 ? String(value) : undefined
+  }
+  if (typeof value === 'string' && value !== '') {
+    return value
+  }
+
+  return undefined
+}
+
+// How a Task Key is displayed to the person: `#12` for GitHub Issues, or the
+// scoped Task Key itself (`auth/01`, `auth/spec`) for local Markdown.
+export const displayTaskKey = (key: TaskKey): string => (numericTaskKey(key) !== null ? `#${key}` : key)
+
+// MCP argument value for tools taking `task`: positive integer for GitHub
+// numeric keys (backward-compatible with older Deck services), string Task Key
+// otherwise.
+export const taskArg = (key: TaskKey): number | TaskKey => numericTaskKey(key) ?? key
+
+const SCOPED_ITEM_RANK: Record<string, number> = { spec: 0, map: 1 }
+
+const scopedParts = (key: TaskKey): [string, string] | null => {
+  const slash = key.indexOf('/')
+  if (slash <= 0 || key.indexOf('/', slash + 1) !== -1) {
+    return null
+  }
+
+  return [key.slice(0, slash), key.slice(slash + 1)]
+}
+
+// Stable total order for Task Keys (mirrors plugin/kernel/keys.ts).
+export const compareTaskKeys = (a: TaskKey, b: TaskKey): number => {
+  if (a === b) {
+    return 0
+  }
+  const numA = numericTaskKey(a)
+  const numB = numericTaskKey(b)
+  if (numA !== null || numB !== null) {
+    if (numA !== null && numB !== null) {
+      return numA - numB
+    }
+
+    return numA !== null ? -1 : 1
+  }
+  const scopeA = scopedParts(a)
+  const scopeB = scopedParts(b)
+  if (scopeA !== null || scopeB !== null) {
+    if (scopeA !== null && scopeB !== null) {
+      if (scopeA[0] !== scopeB[0]) {
+        return scopeA[0] < scopeB[0] ? -1 : 1
+      }
+      const itemA = scopeA[1]
+      const itemB = scopeB[1]
+      const rankA = SCOPED_ITEM_RANK[itemA]
+      const rankB = SCOPED_ITEM_RANK[itemB]
+      if (rankA !== undefined && rankB !== undefined) {
+        return rankA - rankB
+      }
+      if (rankA !== undefined) {
+        return -1
+      }
+      if (rankB !== undefined) {
+        return 1
+      }
+      const nA = /^\d+$/.test(itemA) ? Number(itemA) : null
+      const nB = /^\d+$/.test(itemB) ? Number(itemB) : null
+      if (nA !== null || nB !== null) {
+        if (nA !== null && nB !== null && nA !== nB) {
+          return nA - nB
+        }
+        if (nA !== null && nB !== null) {
+          return itemA < itemB ? -1 : 1
+        }
+
+        return nA !== null ? -1 : 1
+      }
+
+      return itemA < itemB ? -1 : 1
+    }
+
+    return scopeA !== null ? -1 : 1
+  }
+
+  return a < b ? -1 : 1
+}
+
+export const taskKeyOf = (task: Pick<Task, 'key' | 'number'>): TaskKey =>
+  task.key ?? (task.number === null ? '' : String(task.number))
+
+export const taskDisplayOf = (task: Pick<Task, 'key' | 'display' | 'number'>): string =>
+  task.display ?? displayTaskKey(taskKeyOf(task))
+
+export const parentKeyOf = (task: Pick<Task, 'parent' | 'parentKey'>): TaskKey | null =>
+  task.parentKey !== undefined ? task.parentKey : task.parent === null ? null : String(task.parent)
+
+export const blockerKeysOf = (task: Pick<Task, 'blockers' | 'blockerKeys'>): TaskKey[] =>
+  task.blockerKeys ?? task.blockers.map(String)
+
+export const blockedByKeysOf = (task: Pick<Task, 'blockedBy' | 'blockedByKeys'>): TaskKey[] =>
+  task.blockedByKeys ?? task.blockedBy.map(String)
+
+export const childKeysOf = (container: Pick<Container, 'children' | 'childKeys'>): TaskKey[] =>
+  container.childKeys ?? container.children.map(String)
+
+export const locationOf = (task: Pick<TaskDetail, 'location' | 'url'>): TaskLocation | undefined =>
+  task.location ?? (typeof task.url === 'string' && task.url !== '' ? { kind: 'url', url: task.url } : undefined)
 
 // Columns a text takes in the terminal: wide East Asian characters take two,
 // everything else one, the status glyphs included (see the layout doc).
@@ -133,13 +261,83 @@ const EMPTY_GROUP: Record<Group, [string, string]> = {
 
 const TRIAGE_LABELS = ['needs-triage', 'needs-info', 'ready-for-agent', 'ready-for-human', 'wontfix']
 
-const FAILURE: Record<TaskFailure['kind'], (message: string) => string> = {
-  unauthenticated: () => 'gh 未登录。运行 gh auth login 后按 r 重试。',
-  offline: () => '连不上 GitHub。检查网络后按 r 重试。',
-  'gh-missing': () => '找不到 gh 命令。安装 GitHub CLI 后按 r 重试。',
-  'no-repository': () => '这个 Workspace 没有指向 GitHub 的 remote，读不到 Issues。',
-  failed: message => `gh 出错：${message}。按 r 重试。`,
-  unreachable: message => `Deck 服务未连接：${message}`,
+const DIAGNOSTIC_TITLE: Record<string, string> = {
+  'duplicate-task-number': '编号碰撞',
+  'ambiguous-parent': '归属不明',
+  'missing-blocker': '阻塞引用无效',
+  'ambiguous-blocker': '阻塞引用重名',
+  'self-blocker': '自引用阻塞',
+  'colliding-blocker': '阻塞目标碰撞',
+  'symlink-skipped': '已跳过符号链接',
+  'unreadable-entry': '文件无法读取',
+  'invalid-scope': '目录名无效',
+}
+
+const BLOCKER_DIAGNOSTIC_CODES = new Set([
+  'missing-blocker',
+  'ambiguous-blocker',
+  'self-blocker',
+  'colliding-blocker',
+])
+
+const diagnosticLabel = (code: string) => DIAGNOSTIC_TITLE[code] ?? '解析诊断'
+
+const formatDiagnostic = (diag: TaskDiagnostic) => {
+  const label = diagnosticLabel(diag.code)
+  const message = diag.message.trim()
+
+  return message === '' ? label : `${label}：${message}`
+}
+
+const mergeDiagnostics = (...groups: (TaskDiagnostic[] | undefined)[]): TaskDiagnostic[] => {
+  const seen = new Set<string>()
+  const result: TaskDiagnostic[] = []
+  for (const group of groups) {
+    if (group === undefined) {
+      continue
+    }
+    for (const diag of group) {
+      const id = `${diag.code}\0${diag.task ?? ''}\0${diag.message}`
+      if (!seen.has(id)) {
+        seen.add(id)
+        result.push(diag)
+      }
+    }
+  }
+
+  return result
+}
+
+export const formatTaskFailure = (failure: TaskFailure, taskSource?: TaskSourceConfig): string => {
+  const isLocal = taskSource?.type === 'local-markdown'
+  const dir = taskSource?.type === 'local-markdown' ? ` ${taskSource.path}` : ''
+  switch (failure.kind) {
+    case 'unauthenticated':
+      return 'gh 未登录。运行 gh auth login 后按 r 重试。'
+    case 'offline':
+      return '连不上 GitHub。检查网络后按 r 重试。'
+    case 'gh-missing':
+      return '找不到 gh 命令。安装 GitHub CLI 后按 r 重试。'
+    case 'no-repository':
+      return '这个 Workspace 没有指向 GitHub 的 remote，读不到 Issues。'
+    case 'broken-symlink':
+      return dir === ''
+        ? '本地 Markdown 任务目录是失效的符号链接。修复后按 r 重试。'
+        : `本地 Markdown 任务目录${dir} 是失效的符号链接。修复后按 r 重试。`
+    case 'unreadable':
+      return dir === ''
+        ? '本地 Markdown 任务目录无读取权限。检查权限后按 r 重试。'
+        : `本地 Markdown 任务目录${dir} 无读取权限。检查权限后按 r 重试。`
+    case 'not-directory':
+      return dir === ''
+        ? '本地 Markdown 任务路径不是目录。检查配置后按 r 重试。'
+        : `本地 Markdown 任务路径${dir} 不是目录。检查配置后按 r 重试。`
+    case 'unreachable':
+      return `Deck 服务未连接：${failure.message}`
+    case 'failed':
+    default:
+      return isLocal ? `本地 Markdown 出错：${failure.message}。按 r 重试。` : `gh 出错：${failure.message}。按 r 重试。`
+  }
 }
 
 const SKILL_FAILURE: Record<SkillFailure['kind'], (message: string) => string> = {
@@ -179,6 +377,9 @@ const pad = (n: number) => String(n).padStart(2, '0')
 // Task's closing time, and a report's.
 const shortTime = (at: string | number) => {
   const date = new Date(at)
+  if (Number.isNaN(date.getTime())) {
+    return ''
+  }
 
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
@@ -190,19 +391,54 @@ const shortTime = (at: string | number) => {
 export const sessionName = (host: Host, short: string, isInSentence = false) =>
   host === 'codex' ? `Codex ${short}` : isInSentence ? `Session ${short}` : short
 
+// The label the action bar highlights for a Task: its canonical triage label,
+// or on local Markdown `claimed` (when present) before `wayfinder:*` or a
+// custom label.
+const actionLabelOf = (task: Task, isLocal: boolean) =>
+  task.labels.find(label => TRIAGE_LABELS.includes(label)) ??
+  (isLocal
+    ? (task.labels.includes('claimed')
+        ? 'claimed'
+        : (task.labels.find(label => label.startsWith('wayfinder:')) ?? task.labels[0]))
+    : undefined)
+
 // The status word at a Task row's right end; in progress, the Session
 // occupying it: this one, `session`, or another by its name; or that it is
 // Orphaned.
-const statusOf = (task: Task, group: Group, session: string) => {
+const statusOf = (
+  task: Task,
+  group: Group,
+  session: string,
+  isLocal: boolean,
+  displayOf: (key: TaskKey) => string,
+) => {
   switch (group) {
     case 'ready':
       return '可执行'
-    case 'blocked':
-      return task.blockers.length > 0
-        ? `被 ${task.blockers.map(number => `#${number}`).join(' ')} 阻塞`
-        : (task.labels.find(label => label === 'needs-triage' || label === 'needs-info') ?? '')
+    case 'blocked': {
+      const blockers = blockerKeysOf(task)
+      if (blockers.length > 0) {
+        return `被 ${blockers.map(displayOf).join(' ')} 阻塞`
+      }
+      const waiting = task.labels.find(label => label === 'needs-triage' || label === 'needs-info')
+      if (waiting !== undefined) {
+        return waiting
+      }
+      const blockerDiag = task.diagnostics?.find(diag => BLOCKER_DIAGNOSTIC_CODES.has(diag.code))
+      if (blockerDiag !== undefined) {
+        return diagnosticLabel(blockerDiag.code)
+      }
+      if (isLocal) {
+        return (
+          task.labels.find(label => label !== 'claimed' && !label.startsWith('wayfinder:') && !TRIAGE_LABELS.includes(label)) ??
+          ''
+        )
+      }
+
+      return ''
+    }
     case 'done':
-      return task.closedAt === null ? '已解锁' : shortTime(task.closedAt)
+      return task.closedAt === null ? '已解锁' : shortTime(task.closedAt) || '已解锁'
     case 'inProgress':
       return task.isOrphaned
         ? 'Orphaned'
@@ -218,7 +454,7 @@ type Row = { key: string } & ({ container: Container } | { task: Task; group: Gr
 // A row's glyph: its character, its color and whether it is dimmed.
 type Mark = { text: string; color: string | undefined; dim: boolean }
 
-const keyOf = (number: number) => `task:${number}`
+const keyOf = (task: TaskKey) => `task:${task}`
 
 // The list the filter shows: open Specs and Maps first under "all", then each
 // group with its rows.
@@ -226,24 +462,29 @@ const listOf = (list: TaskList, filter: Filter) => ({
   containers: filter === 'all' ? list.containers.filter(container => container.isOpen) : [],
   groups: (filter === 'all' ? GROUPS : [filter]).map(group => ({
     group,
-    rows: list.groups[group].map((task): Row => ({ key: keyOf(task.number), task, group })),
+    rows: list.groups[group].map((task): Row => ({ key: keyOf(taskKeyOf(task)), task, group })),
   })),
 })
 
-const containerRow = (container: Container): Row => ({ key: keyOf(container.number), container })
+const containerRow = (container: Container): Row => ({ key: keyOf(taskKeyOf(container)), container })
 
-const numberOf = (row: Row) => ('container' in row ? row.container.number : row.task.number)
+const taskIdOf = (row: Row): TaskKey => ('container' in row ? taskKeyOf(row.container) : taskKeyOf(row.task))
 
 // How each of a Spec's or Map's Child Tasks stands, by group. A Child Task
 // that is a Spec or Map itself counts where it stands as a Task, so the
 // four counts add up to its progress.
-const childCounts = (list: TaskList, container: Container) =>
-  GROUPS.map(group => ({
+const childCounts = (list: TaskList, container: Container) => {
+  const id = taskKeyOf(container)
+
+  return GROUPS.map(group => ({
     group,
     count: [...list.containers.filter(child => child.group === group), ...list.groups[group]].filter(
-      child => child.parent === container.number,
+      child => parentKeyOf(child) === id,
     ).length,
   }))
+}
+
+const isWebUrl = (url: string) => /^https?:\/\//i.test(url)
 
 const progressText = (container: Container) => `${container.progress.closed}/${container.progress.total}`
 
@@ -279,23 +520,51 @@ export const drawPane = (
   }
 
   const project = config.workspace.slice(config.workspace.lastIndexOf('/') + 1)
+  const taskSource = config.config.taskSource
+  const isLocal = taskSource.type === 'local-markdown'
   const session = view.sessionId.slice(0, 8)
   const list = tasks.status === 'loaded' ? tasks.list : tasks.status === 'failed' ? tasks.list : undefined
+  const listDiagnostics = list?.diagnostics ?? []
   const counts = Object.fromEntries(GROUPS.map(group => [group, list?.groups[group].length ?? 0])) as Record<
     Group,
     number
   >
   const total = GROUPS.reduce((sum, group) => sum + counts[group], 0)
-  // Every number in a row is padded to the widest one, so titles line up.
-  const numberColumns =
+  // Every Task Key display in a row is padded to the widest one (capped so
+  // very long local Markdown scope names do not crush titles in docked mode).
+  const rawKeyColumns =
     list === undefined
       ? 0
       : Math.max(
           0,
-          ...list.containers.map(container => width(`#${container.number}`)),
-          ...GROUPS.flatMap(group => list.groups[group].map(task => width(`#${task.number}`))),
+          ...list.containers.map(container => width(taskDisplayOf(container))),
+          ...GROUPS.flatMap(group => list.groups[group].map(task => width(taskDisplayOf(task)))),
         )
-  const numbered = (number: number) => `#${number}`.padEnd(numberColumns + 1)
+  const keyColumns = Math.min(rawKeyColumns, Math.max(8, columns - 16))
+  const paddedKey = (display: string) => `${display}${spaces(Math.max(1, keyColumns - width(display) + 1))}`
+
+  // A Task the list holds, a Spec or Map among them, with where it stands.
+  const entryOf = (key: TaskKey): { task: Task; group: Group; kind?: Container['kind'] } | undefined => {
+    const container = list?.containers.find(container => taskKeyOf(container) === key)
+    if (container !== undefined) {
+      return { task: container, group: container.group, kind: container.kind }
+    }
+    for (const group of GROUPS) {
+      const task = list?.groups[group].find(task => taskKeyOf(task) === key)
+      if (task !== undefined) {
+        return { task, group }
+      }
+    }
+
+    return undefined
+  }
+  const displayOf = (key: TaskKey) => {
+    const found = entryOf(key)
+
+    return found === undefined ? displayTaskKey(key) : taskDisplayOf(found.task)
+  }
+  const refs = (keys: TaskKey[]) => keys.map(displayOf).join(' ')
+  const listed = list === undefined ? [] : [...list.containers, ...GROUPS.flatMap(group => list.groups[group])]
 
   // How fresh the Tasks are, at the top's right end.
   const freshness = (() => {
@@ -343,11 +612,12 @@ export const drawPane = (
   // this Session holds one, else ◐; with none, a Task's row's by its own
   // Occupancy and group, the row dimmed when blocked.
   const containerMark = (container: Container): Mark => {
+    const id = taskKeyOf(container)
     const inProgress =
       container.group === 'done'
         ? []
         : [...list!.containers.filter(child => child.group === 'inProgress'), ...list!.groups.inProgress].filter(
-            child => child.parent === container.number,
+            child => parentKeyOf(child) === id,
           )
 
     return container.isPendingCloseout
@@ -375,7 +645,7 @@ export const drawPane = (
   )
   const glyph = (group: Group) => markGlyph({ text: GLYPH[group], color: GLYPH_COLOR[group], dim: false })
   const taskGlyph = (task: Task, group: Group, dim = false) => markGlyph(taskMark(task, group, dim))
-  const status = (task: Task, group: Group) => statusOf(task, group, view.sessionId)
+  const status = (task: Task, group: Group) => statusOf(task, group, view.sessionId, isLocal, displayOf)
   // This Session's Task in progress, for the top.
   const executing = list?.groups.inProgress.find(task => task.occupant === view.sessionId && !task.isOrphaned)
 
@@ -412,21 +682,73 @@ export const drawPane = (
     </Button>
   )
 
-  // The reason of a failed read in rows of the docked box's inner width,
-  // broken at spaces here and not by the engine, so that the pages under the
-  // box know its height. A word wider than the box is cut where it is drawn.
-  const reasonRows = (failure: TaskFailure) => {
-    const reason: string[] = []
-    for (const word of FAILURE[failure.kind](failure.message).split(/\s+/)) {
-      const row = reason.at(-1)
-      if (row !== undefined && width(row) + 1 + width(word) <= columns - 2) {
-        reason[reason.length - 1] = `${row} ${word}`
+  const wrapRows = (text: string, maxColumns: number, breakLongWords = false) => {
+    const inner = Math.max(1, maxColumns)
+    const out: string[] = []
+    for (const word of text.split(/\s+/)) {
+      if (word === '') {
+        continue
+      }
+      const row = out.at(-1)
+      if (row !== undefined && width(row) + 1 + width(word) <= inner) {
+        out[out.length - 1] = `${row} ${word}`
+      } else if (breakLongWords && width(word) > inner) {
+        let chunk = ''
+        for (const char of word) {
+          if (chunk !== '' && width(chunk + char) > inner) {
+            out.push(chunk)
+            chunk = char
+          } else {
+            chunk += char
+          }
+        }
+        if (chunk !== '') {
+          out.push(chunk)
+        }
       } else {
-        reason.push(word)
+        out.push(word)
       }
     }
 
-    return reason
+    return out
+  }
+
+  // The reason of a failed read in rows of the docked box's inner width,
+  // broken at spaces here and not by the engine, so that the pages under the
+  // box know its height. A word wider than the box is cut where it is drawn.
+  const reasonRows = (failure: TaskFailure) => wrapRows(formatTaskFailure(failure, taskSource), columns - 2)
+
+  // Non-fatal parsing diagnostics from a Task Source (duplicate numbers,
+  // ambiguous dual-container attribution, invalid blockers, skipped symlinks).
+  const diagnosticsBox = (diagnostics: TaskDiagnostic[], maxItems = 3) => {
+    if (diagnostics.length === 0) {
+      return { element: undefined, rows: 0 }
+    }
+    const inner = Math.max(1, columns - 2)
+    const shownDiags = diagnostics.slice(0, maxItems)
+    const more = diagnostics.length - shownDiags.length
+    const lines = shownDiags.flatMap(diag => {
+      const wrapped = wrapRows(formatDiagnostic(diag), inner, true)
+      if (wrapped.length <= 3) {
+        return wrapped
+      }
+
+      return [...wrapped.slice(0, 2), cut(wrapped.slice(2).join(''), inner)]
+    })
+    const rowsCount = lines.length + (more > 0 ? 1 : 0) + 3
+
+    return {
+      rows: rowsCount,
+      element: (
+        <Box borderStyle="single" borderColor="warning" flexDirection="column">
+          <Text color="warning">▲ 解析诊断（{diagnostics.length}）</Text>
+          {lines.map(line => (
+            <Text wrap="truncate-end">{line}</Text>
+          ))}
+          {more > 0 && <Text color="inactive">还有 {more} 条诊断</Text>}
+        </Box>
+      ),
+    }
   }
 
   // In place of the Tasks while they are first read.
@@ -436,7 +758,7 @@ export const drawPane = (
     isInline ? (
       <Box flexDirection="column">
         <Text color="error">✕ 读取 Task 失败</Text>
-        <Text wrap="truncate-end">{FAILURE[failure.kind](failure.message)}</Text>
+        <Text wrap="truncate-end">{formatTaskFailure(failure, taskSource)}</Text>
       </Box>
     ) : (
       <Box borderStyle="single" borderColor="error" flexDirection="column">
@@ -471,30 +793,30 @@ export const drawPane = (
   // released, this Session's, or taken over, another's, and an Orphaned one
   // either; a Spec or Map opens its Map View as well. Docked, a row with two
   // actions leaves out o, which enter does all the same.
-  const executeButton = (number: number) => (
-    <Button key="execute" plain hotkey="e" label="执行" onPress={() => actions.execute(number)} />
+  const executeButton = (task: TaskKey) => (
+    <Button key="execute" plain hotkey="e" label="执行" onPress={() => actions.execute(task)} />
   )
-  const closeoutButton = (number: number, primary = false) => (
+  const closeoutButton = (task: TaskKey, primary = false) => (
     <Button
-      key={`closeout:${number}`}
+      key={`closeout:${task}`}
       plain={primary ? undefined : true}
       variant={primary ? 'primary' : undefined}
       hotkey="k"
       label="收尾核对"
-      onPress={() => actions.closeout(number)}
+      onPress={() => actions.closeout(task)}
     >
       <Text color="warning">收尾核对</Text>
     </Button>
   )
   const releaseButton = (task: Task) => (
-    <Button key="release" plain hotkey="x" label="释放" onPress={() => actions.release(task.number, task.occupant!)} />
+    <Button key="release" plain hotkey="x" label="释放" onPress={() => actions.release(taskKeyOf(task), task.occupant!)} />
   )
   const takeOverButton = (task: Task) => (
-    <Button key="takeover" plain hotkey="t" label="接管" onPress={() => actions.askTakeOver(task.number)} />
+    <Button key="takeover" plain hotkey="t" label="接管" onPress={() => actions.askTakeOver(taskKeyOf(task))} />
   )
   const taskAction = (task: Task, group: Group) =>
     group === 'ready'
-      ? { text: 'e: 执行', button: executeButton(task.number) }
+      ? { text: 'e: 执行', button: executeButton(taskKeyOf(task)) }
       : group !== 'inProgress'
         ? undefined
         : task.isOrphaned
@@ -516,7 +838,7 @@ export const drawPane = (
     'group' in row
       ? taskAction(row.task, row.group)
       : row.container.isPendingCloseout
-        ? { text: 'k: 收尾核对', button: closeoutButton(row.container.number), isTwo: true }
+        ? { text: 'k: 收尾核对', button: closeoutButton(taskKeyOf(row.container)), isTwo: true }
         : undefined
   const isOpenShown = (row: Row) => isInline || rowAction(row)?.isTwo !== true
   const rowActions = (row: Row) => (
@@ -529,12 +851,12 @@ export const drawPane = (
       )}
       {'container' in row && (
         <Box flexDirection="row">
-          <Button key="map" plain hotkey="m" label="地图" onPress={() => actions.showMap(row.container.number)} />
+          <Button key="map" plain hotkey="m" label="地图" onPress={() => actions.showMap(taskKeyOf(row.container))} />
           <Text>{'  '}</Text>
         </Box>
       )}
       {isOpenShown(row) && (
-        <Button key="open" plain hotkey="o" label="详情" onPress={() => actions.openTask(numberOf(row))} />
+        <Button key="open" plain hotkey="o" label="详情" onPress={() => actions.openTask(taskIdOf(row))} />
       )}
     </Box>
   )
@@ -554,20 +876,21 @@ export const drawPane = (
     nav.takeover === undefined
       ? undefined
       : list?.groups.inProgress.find(
-          task => task.number === nav.takeover && (task.isOrphaned || task.occupant !== view.sessionId),
+          task => taskKeyOf(task) === nav.takeover && (task.isOrphaned || task.occupant !== view.sessionId),
         )
   const takeOverConfirm = (task: Task) => {
+    const id = taskDisplayOf(task)
     const title = (
       <Text color="warning">
         {task.isOrphaned
-          ? `▲ #${task.number} 的 Session 已结束`
-          : `◐ #${task.number} 正由 ${sessionName(task.occupantHost!, task.occupantShort!, true)} 执行`}
+          ? `▲ ${id} 的 Session 已结束`
+          : `◐ ${id} 正由 ${sessionName(task.occupantHost!, task.occupantShort!, true)} 执行`}
       </Text>
     )
     const note = <Text>接管会把 Occupancy 转给本 Session。</Text>
     const keys = (
       <Box flexDirection="row">
-        <Button key="takeover:confirm" plain hotkey="t" label="接管" onPress={() => actions.takeOver(task.number, task.occupant!)} />
+        <Button key="takeover:confirm" plain hotkey="t" label="接管" onPress={() => actions.takeOver(taskKeyOf(task), task.occupant!)} />
         <Text>{'  '}</Text>
         <Button key="takeover:cancel" plain hotkey="c" label="取消" onPress={actions.cancelTakeOver} />
       </Box>
@@ -605,35 +928,43 @@ export const drawPane = (
   // What the action bar says of a row before its actions: a Task's triage
   // label, or what is given in its place, and a closed Task's Acceptance
   // Evidence; a Spec's or Map's Child Tasks by group.
-  const actionBar = (row: Row, label?: string) => (
-    <Box flexDirection="row" justifyContent="space-between">
-      {'container' in row ? (
-        <Box flexDirection="row">
-          <Text>{numbered(row.container.number)}</Text>
-          {row.container.isPendingCloseout ? <Text color="warning">{CLOSEOUT}</Text> : childCountItems(row.container)}
+  const actionBar = (row: Row, label?: string) => {
+    if ('container' in row) {
+      return (
+        <Box flexDirection="row" justifyContent="space-between">
+          <Box flexDirection="row">
+            <Text>{paddedKey(taskDisplayOf(row.container))}</Text>
+            {row.container.isPendingCloseout ? <Text color="warning">{CLOSEOUT}</Text> : childCountItems(row.container)}
+          </Box>
+          {rowActions(row)}
         </Box>
-      ) : (
+      )
+    }
+    const id = paddedKey(taskDisplayOf(row.task))
+
+    return (
+      <Box flexDirection="row" justifyContent="space-between">
         <Box flexDirection="row">
           <Text>
-            {numbered(row.task.number)}
+            {id}
             {cut(
-              label ?? row.task.labels.find(label => TRIAGE_LABELS.includes(label)) ?? '',
-              columns - numberColumns - 1 - actionsWidth(row) - (isEvidenced(row.task) ? width(`  ${EVIDENCE}`) : 0),
+              label ?? actionLabelOf(row.task, isLocal) ?? '',
+              columns - width(id) - actionsWidth(row) - (isEvidenced(row.task) ? width(`  ${EVIDENCE}`) : 0),
             )}
           </Text>
           {isEvidenced(row.task) && evidenceMark}
         </Box>
-      )}
-      {rowActions(row)}
-    </Box>
-  )
+        {rowActions(row)}
+      </Box>
+    )
+  }
 
-  // Inline, the action bar names the row as well: glyph, number, title,
-  // status, then what the docked one says after the number.
+  // Inline, the action bar names the row as well: glyph, Task Key, title,
+  // status, then what the docked one says after the Task Key.
   const inlineActionBar = (row: Row) => {
     if ('container' in row) {
       const { container } = row
-      const head = `${container.kind === 'spec' ? 'Spec' : 'Map'} #${container.number} `
+      const head = `${container.kind === 'spec' ? 'Spec' : 'Map'} ${taskDisplayOf(container)} `
       const tail = container.isPendingCloseout ? `   ${CLOSEOUT}` : `   ${progressText(container)}   `
       const countsWidth = container.isPendingCloseout
         ? 0
@@ -661,8 +992,9 @@ export const drawPane = (
       )
     }
     const { task, group } = row
+    const id = paddedKey(taskDisplayOf(task))
     const said = status(task, group)
-    const label = task.labels.find(label => TRIAGE_LABELS.includes(label)) ?? ''
+    const label = actionLabelOf(task, isLocal) ?? ''
     // A Task waiting on triage or information says its label as its status,
     // and so only once.
     const tail = `${said === '' ? '' : `   ${said}`}${label === '' || label === said ? '' : `   ${label}`}`
@@ -674,8 +1006,8 @@ export const drawPane = (
           {taskGlyph(task, group, group === 'blocked')}
           <Text dimColor={group === 'blocked'}>
             {' '}
-            {numbered(task.number)}
-            {cut(task.title, columns - 2 - numberColumns - 1 - width(tail) - evidenceWidth - actionsWidth(row))}
+            {id}
+            {cut(task.title, columns - 2 - width(id) - width(tail) - evidenceWidth - actionsWidth(row))}
             {tail}
           </Text>
           {isEvidenced(task) && evidenceMark}
@@ -685,21 +1017,21 @@ export const drawPane = (
     )
   }
 
-  // A docked list row, filling the pane's width: glyph, number, title cut to
+  // A docked list row, filling the pane's width: glyph, Task Key, title cut to
   // what is left, the status at the right end. It takes the focus when the
   // pane takes the keyboard if it is where the focus lands (told by key: a
   // Spec's or Map's row is drawn from a Row built anew), and opens its Task
   // when pressed, unless told otherwise.
   const docked = (
     row: Row,
-    { isLanding = row.key === landing?.key, onPress = () => actions.openTask(numberOf(row)) } = {},
+    { isLanding = row.key === landing?.key, onPress = () => actions.openTask(taskIdOf(row)) } = {},
   ) => {
     if ('container' in row) {
       const { container } = row
       const head = ` ${container.kind === 'spec' ? 'Spec' : 'Map'} `
-      const number = `#${container.number}`
+      const id = taskDisplayOf(container)
       const progress = progressText(container)
-      const room = columns - 1 - width(head) - width(number) - 1 - 1 - width(progress)
+      const room = columns - 1 - width(head) - width(id) - 1 - 1 - width(progress)
       const title = cut(container.title, room)
       const mark = containerMark(container)
       const { dim } = mark
@@ -709,7 +1041,7 @@ export const drawPane = (
           {markGlyph(mark)}
           <Text dimColor={dim}>{head}</Text>
           <Text color="inactive" dimColor={dim}>
-            {number}
+            {id}
           </Text>
           <Text dimColor={dim}>
             {' '}
@@ -724,8 +1056,9 @@ export const drawPane = (
     }
     const { task, group } = row
     const dim = group === 'blocked'
+    const id = paddedKey(taskDisplayOf(task))
     const said = status(task, group)
-    const room = columns - 2 - (numberColumns + 1) - 1 - width(said)
+    const room = columns - 2 - width(id) - 1 - width(said)
     const title = cut(task.title, room)
 
     return (
@@ -733,7 +1066,7 @@ export const drawPane = (
         {taskGlyph(task, group, dim)}
         <Text color="inactive" dimColor={dim}>
           {' '}
-          {numbered(task.number)}
+          {id}
         </Text>
         <Text dimColor={dim}>
           {title}
@@ -829,9 +1162,11 @@ export const drawPane = (
       return tasks.status === 'failed' ? failureBox(tasks.failure) : readingTasks
     }
     const failure = tasks.status === 'failed' ? failureBox(tasks.failure) : undefined
+    const diags = diagnosticsBox(listDiagnostics)
     const head = (
       <Box flexDirection="column">
         {failure}
+        {diags.element}
         <Box flexDirection="row">{filterButton()}</Box>
       </Box>
     )
@@ -853,7 +1188,7 @@ export const drawPane = (
     // its first row after a blank line, each further row, a group's fold.
     const units: Unit[] = shown.containers.map(container => ({
       lines: [docked(containerRow(container)), progressBar(container)],
-      keys: [keyOf(container.number)],
+      keys: [keyOf(taskKeyOf(container))],
       blankFirst: false,
     }))
     for (const { group, rows: groupRows } of shown.groups) {
@@ -896,7 +1231,7 @@ export const drawPane = (
     // the blank line under it; and under the reason of a failed read, which
     // is its rows, its title and its border.
     const failureRows = tasks.status === 'failed' ? reasonRows(tasks.failure).length + 3 : 0
-    const room = Math.max(3, props.scroll.bodyRows - 7 - failureRows - takeOverRows)
+    const room = Math.max(3, props.scroll.bodyRows - 7 - failureRows - diags.rows - takeOverRows)
 
     return (
       <Box flexDirection="column">
@@ -985,7 +1320,13 @@ export const drawPane = (
             <Text>{fact}</Text>
             {filterButton(nav.filter)}
           </Box>
-          <Text color="inactive">{where}</Text>
+          {listDiagnostics.length > 0 ? (
+            <Text color="warning" wrap="truncate-end">
+              ▲ 解析诊断（{listDiagnostics.length}）：{formatDiagnostic(listDiagnostics[0]!)}
+            </Text>
+          ) : (
+            <Text color="inactive">{where}</Text>
+          )}
         </Box>
       )
     }
@@ -1005,15 +1346,15 @@ export const drawPane = (
                   : taskMark(row.task, row.group, row.group === 'blocked')
               const label =
                 'container' in row
-                  ? `${mark.text} ${row.container.kind === 'spec' ? 'Spec' : 'Map'} #${row.container.number} ${progressText(row.container)}`
-                  : `${mark.text} #${row.task.number} ${cut(row.task.title, 28)}`
+                  ? `${mark.text} ${row.container.kind === 'spec' ? 'Spec' : 'Map'} ${taskDisplayOf(row.container)} ${progressText(row.container)}`
+                  : `${mark.text} ${taskDisplayOf(row.task)} ${cut(row.task.title, 28)}`
 
               return {
                 key: row.key,
                 label,
                 draw: [markGlyph(mark), <Text dimColor={mark.dim}>{label.slice(1)}</Text>],
                 isLanding: row.key === landing?.key,
-                onPress: () => actions.openTask(numberOf(row)),
+                onPress: () => actions.openTask(taskIdOf(row)),
               }
             }),
             columns - filterWidth - 2,
@@ -1025,83 +1366,67 @@ export const drawPane = (
     )
   }
 
-  // A Task the list holds, a Spec or Map among them, with where it stands.
-  const entryOf = (number: number): { task: Task; group: Group; kind?: Container['kind'] } | undefined => {
-    const container = list?.containers.find(container => container.number === number)
-    if (container !== undefined) {
-      return { task: container, group: container.group, kind: container.kind }
-    }
-    for (const group of GROUPS) {
-      const task = list?.groups[group].find(task => task.number === number)
-      if (task !== undefined) {
-        return { task, group }
-      }
-    }
-
-    return undefined
-  }
-
-  const refs = (numbers: number[]) => numbers.map(number => `#${number}`).join(' ')
-  const listed = list === undefined ? [] : [...list.containers, ...GROUPS.flatMap(group => list.groups[group])]
-
   // A Spec's or Map's Child Tasks as a tree of Blocking Edges: a Task hangs
-  // under the lowest-numbered of its fellow Child Tasks it declares one to,
-  // closed or not, so the tree keeps its shape as they close. The top level
-  // is ready, in progress, blocked, closed; Tasks under one go by number. A
-  // loop of Blocking Edges, which the Task Source does not forbid, is cut
-  // where it is first reached. `line` is what a node's row starts with,
-  // `more` the start of the row under it.
-  type TreeNode = { number: number; task: Task; group: Group; under?: number; line: string; more: string }
+  // under the first (by Task Key order) of its fellow Child Tasks it declares
+  // one to, closed or not, so the tree keeps its shape as they close. The top
+  // level is ready, in progress, blocked, closed; Tasks under one go by Task
+  // Key order. A loop of Blocking Edges, which the Task Source does not
+  // forbid, is cut where it is first reached. `line` is what a node's row
+  // starts with, `more` the start of the row under it.
+  type TreeNode = { key: TaskKey; task: Task; group: Group; under?: TaskKey; line: string; more: string }
   const treeOf = (container: Container) => {
-    const members = container.children.flatMap(number => {
-      const entry = entryOf(number)
+    const childKeys = childKeysOf(container)
+    const members = childKeys.flatMap(key => {
+      const entry = entryOf(key)
 
-      return entry === undefined ? [] : [{ number, ...entry }]
+      return entry === undefined ? [] : [{ key, ...entry }]
     })
     const hangsUnder = new Map(
       members.map(member => [
-        member.number,
-        member.task.blockedBy.find(number => number !== member.number && container.children.includes(number)),
+        member.key,
+        blockedByKeysOf(member.task).find(key => key !== member.key && childKeys.includes(key)),
       ]),
     )
-    const drawn = new Set<number>()
+    const drawn = new Set<TaskKey>()
     const nodes: TreeNode[] = []
-    const visit = (member: (typeof members)[number], under: number | undefined, prefix: string, isLast: boolean) => {
-      drawn.add(member.number)
-      const below = members.filter(other => hangsUnder.get(other.number) === member.number && !drawn.has(other.number))
+    const visit = (member: (typeof members)[number], under: TaskKey | undefined, prefix: string, isLast: boolean) => {
+      drawn.add(member.key)
+      const below = members.filter(other => hangsUnder.get(other.key) === member.key && !drawn.has(other.key))
       const own = under === undefined ? '' : `${prefix}${isLast ? '   ' : '│  '}`
       nodes.push({
-        number: member.number,
+        key: member.key,
         task: member.task,
         group: member.group,
         under,
         line: under === undefined ? '' : `${prefix}${isLast ? '└─ ' : '├─ '}`,
         more: `${own}${below.length > 0 ? '│ ' : '  '}`,
       })
-      below.forEach((other, index) => visit(other, member.number, own, index === below.length - 1))
+      below.forEach((other, index) => visit(other, member.key, own, index === below.length - 1))
     }
     // In the order the tasks tab lists them: by group, then as in the group.
-    const listOrder = GROUPS.flatMap(group => list!.groups[group].map(task => task.number))
+    const listOrder = GROUPS.flatMap(group => list!.groups[group].map(taskKeyOf))
     const inOrder = [...members].sort(
       (a, b) =>
-        GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group) || listOrder.indexOf(a.number) - listOrder.indexOf(b.number),
+        GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group) ||
+        listOrder.indexOf(a.key) - listOrder.indexOf(b.key) ||
+        compareTaskKeys(a.key, b.key),
     )
-    for (const member of inOrder.filter(member => hangsUnder.get(member.number) === undefined)) {
+    for (const member of inOrder.filter(member => hangsUnder.get(member.key) === undefined)) {
       visit(member, undefined, '', true)
     }
     // What is left hangs on a loop: walked up to the loop, which is cut
     // there, so a Task under the loop stays under it.
     for (const member of inOrder) {
-      if (drawn.has(member.number)) {
+      if (drawn.has(member.key)) {
         continue
       }
-      const walked = new Set<number>()
-      let at = member.number
+      const walked = new Set<TaskKey>()
+      let at = member.key
       while (!walked.has(at)) {
         walked.add(at)
         at = hangsUnder.get(at)!
       }
-      visit(members.find(other => other.number === at)!, undefined, '', true)
+      visit(members.find(other => other.key === at)!, undefined, '', true)
     }
 
     return nodes
@@ -1109,40 +1434,46 @@ export const drawPane = (
 
   // What the Map View's action bar says of a Task where the tasks tab has
   // its triage label: every open Task blocking it, else the open ones it
-  // blocks.
+  // blocks, else a diagnostic label if it holds one.
   const relationOf = (task: Task) => {
-    if (task.blockers.length > 0) {
-      return `被 ${refs(task.blockers)} 阻塞`
+    const blockers = blockerKeysOf(task)
+    if (blockers.length > 0) {
+      return `被 ${refs(blockers)} 阻塞`
     }
-    const blocking = listed.filter(other => other.blockers.includes(task.number)).map(other => other.number)
+    const id = taskKeyOf(task)
+    const blocking = listed.filter(other => blockerKeysOf(other).includes(id)).map(taskKeyOf)
+    if (blocking.length > 0) {
+      return `挡着 ${refs(blocking.sort(compareTaskKeys))}`
+    }
+    const diag = task.diagnostics?.[0]
 
-    return blocking.length > 0 ? `挡着 ${refs(blocking.sort((a, b) => a - b))}` : undefined
+    return diag === undefined ? undefined : diagnosticLabel(diag.code)
   }
 
   // The Specs and Maps to choose from, open ones first, and the one the map
   // tab shows: the one chosen, else the first.
   const choices = [...(list?.containers ?? [])].sort((a, b) => Number(b.isOpen) - Number(a.isOpen))
-  const mapped = choices.find(container => container.number === nav.map) ?? choices[0]
+  const mapped = choices.find(container => taskKeyOf(container) === nav.map) ?? choices[0]
 
   // A node of the tree: at the top a row as the tasks tab draws it; under
-  // another, the tree's lines, its glyph, number and title. A blocked node is
+  // another, the tree's lines, its glyph, Task Key and title. A blocked node is
   // dimmed whole.
   const nodeRow = (node: TreeNode, isLanding: boolean) => {
-    const container = list!.containers.find(container => container.number === node.number)
+    const container = list!.containers.find(container => taskKeyOf(container) === node.key)
     const row: Row =
-      container === undefined ? { key: keyOf(node.number), task: node.task, group: node.group } : containerRow(container)
+      container === undefined ? { key: keyOf(node.key), task: node.task, group: node.group } : containerRow(container)
     if (node.under === undefined) {
       return docked(row, { isLanding })
     }
     const dim = node.group === 'blocked'
-    const number = `#${node.number} `
+    const id = `${taskDisplayOf(node.task)} `
 
     return (
       <Button
         key={row.key}
         plain
         autoFocus={isLanding ? true : undefined}
-        onPress={() => actions.openTask(node.number)}
+        onPress={() => actions.openTask(node.key)}
       >
         <Text color="inactive" dimColor={dim}>
           {node.line}
@@ -1150,9 +1481,9 @@ export const drawPane = (
         {taskGlyph(node.task, node.group, dim)}
         <Text color="inactive" dimColor={dim}>
           {' '}
-          {number}
+          {id}
         </Text>
-        <Text dimColor={dim}>{cut(node.task.title, columns - width(node.line) - 2 - width(number))}</Text>
+        <Text dimColor={dim}>{cut(node.task.title, columns - width(node.line) - 2 - width(id))}</Text>
       </Button>
     )
   }
@@ -1166,9 +1497,20 @@ export const drawPane = (
     }
     const failure = tasks.status === 'failed' ? failureBox(tasks.failure) : undefined
     if (mapped === undefined) {
+      const emptyDiags = isInline
+        ? listDiagnostics.length > 0
+          ? (
+              <Text color="warning" wrap="truncate-end">
+                ▲ 解析诊断（{listDiagnostics.length}）：{formatDiagnostic(listDiagnostics[0]!)}
+              </Text>
+            )
+          : undefined
+        : diagnosticsBox(listDiagnostics).element
+
       return (
         <Box flexDirection="column">
           {failure}
+          {emptyDiags}
           <Text>还没有 Spec 或 Map。</Text>
           <Text color="inactive">带 Child Task 的 Task 会出现在这里。</Text>
         </Box>
@@ -1177,17 +1519,21 @@ export const drawPane = (
     if (nav.switching === true) {
       // The Specs and Maps drawn as the tasks tab draws them, the one shown
       // where the focus is; enter shows the one pressed.
-      const units: Unit[] = choices.map(container => ({
-        lines: [
-          docked(
-            { key: `switch:${container.number}`, container },
-            { isLanding: container === mapped, onPress: () => actions.showMap(container.number) },
-          ),
-          progressBar(container),
-        ],
-        keys: [`switch:${container.number}`],
-        blankFirst: false,
-      }))
+      const units: Unit[] = choices.map(container => {
+        const cid = taskKeyOf(container)
+
+        return {
+          lines: [
+            docked(
+              { key: `switch:${cid}`, container },
+              { isLanding: container === mapped, onPress: () => actions.showMap(cid) },
+            ),
+            progressBar(container),
+          ],
+          keys: [`switch:${cid}`],
+          blankFirst: false,
+        }
+      })
 
       return (
         <Box flexDirection="column">
@@ -1200,13 +1546,15 @@ export const drawPane = (
         </Box>
       )
     }
+    const mappedKey = taskKeyOf(mapped)
+    const mappedDisplay = taskDisplayOf(mapped)
     const kind = mapped.kind === 'spec' ? 'Spec' : 'Map'
     const { closed, total } = mapped.progress
     const progress = `${closed} / ${total} · ${total === 0 ? 0 : Math.round((closed / total) * 100)}%`
     const switcher = choices.length > 1 && (
-      <Button key="switch" plain hotkey="s" label="切换" onPress={() => actions.openSwitch(mapped.number)} />
+      <Button key="switch" plain hotkey="s" label="切换" onPress={() => actions.openSwitch(mappedKey)} />
     )
-    const closeoutTitle = `◈ Spec #${mapped.number} · ${CLOSEOUT}`
+    const closeoutTitle = `◈ Spec ${mappedDisplay} · ${CLOSEOUT}`
     const closeoutNote = 'Child Task 已全部解锁，Spec 还没关闭。'
     const closeoutLines = mapped.isPendingCloseout && !isInline
       ? [
@@ -1222,7 +1570,7 @@ export const drawPane = (
           progressBar(mapped, columns - 2, ''),
           <Text>{closeoutNote}</Text>,
           <Box flexDirection="row">
-            {closeoutButton(mapped.number, true)}
+            {closeoutButton(mappedKey, true)}
             <Text color="inactive"> k</Text>
           </Box>,
         ]
@@ -1245,7 +1593,7 @@ export const drawPane = (
           {progressBar(mapped, columns, '')}
           <Box flexDirection="row" justifyContent="space-between">
             <Text>{closeoutNote}</Text>
-            {closeoutButton(mapped.number)}
+            {closeoutButton(mappedKey)}
           </Box>
         </Box>
       ) : (
@@ -1267,8 +1615,8 @@ export const drawPane = (
       <Box flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between">
           <Text>
-            {kind} #{mapped.number}{' '}
-            {cut(mapped.title, columns - width(`${kind} #${mapped.number} `) - width(progress) - 2 - (switcher ? width('  s: 切换') : 0))}
+            {kind} {mappedDisplay}{' '}
+            {cut(mapped.title, columns - width(`${kind} ${mappedDisplay} `) - width(progress) - 2 - (switcher ? width('  s: 切换') : 0))}
           </Text>
           <Box flexDirection="row">
             <Text>{progress}</Text>
@@ -1282,7 +1630,7 @@ export const drawPane = (
       <Box borderStyle="single" borderColor="subtle" flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between">
           <Text>
-            {kind} #{mapped.number}
+            {kind} {mappedDisplay}
           </Text>
           {switcher}
         </Box>
@@ -1295,21 +1643,40 @@ export const drawPane = (
         {progressBar(mapped, columns - 2, '')}
       </Box>
     )
+    const mappedDiags = mapped.diagnostics ?? []
+    const mapDiagnostics = isInline
+      ? mappedDiags.length === 0
+        ? { element: undefined, rows: 0 }
+        : {
+            rows: 1 + Math.min(2, mappedDiags.length),
+            element: (
+              <Box flexDirection="column">
+                <Text color="warning">▲ 解析诊断（{mappedDiags.length}）</Text>
+                {mappedDiags.slice(0, 2).map(diag => (
+                  <Text color="warning" wrap="truncate-end">
+                    {formatDiagnostic(diag)}
+                  </Text>
+                ))}
+              </Box>
+            ),
+          }
+      : diagnosticsBox(mappedDiags, 2)
     const nodes = treeOf(mapped)
     if (nodes.length === 0) {
       return (
         <Box flexDirection="column">
           {failure}
           {card}
+          {mapDiagnostics.element}
           <Text color="inactive">还没有 Child Task。</Text>
         </Box>
       )
     }
     // Where the focus lands, and the node the action bar is about.
     const landingNode = nodes.find(node => node.group === 'ready') ?? nodes[0]!
-    const focusedNode = nodes.find(node => keyOf(node.number) === nav.focus) ?? landingNode
+    const focusedNode = nodes.find(node => keyOf(node.key) === nav.focus) ?? landingNode
     const units: Unit[] = nodes.map(node => {
-      const others = node.task.blockers.filter(number => number !== node.under)
+      const others = blockerKeysOf(node.task).filter(key => key !== node.under)
       const more =
         node.under !== undefined && others.length > 0
           ? [
@@ -1319,13 +1686,13 @@ export const drawPane = (
             ]
           : []
 
-      return { lines: [nodeRow(node, node === landingNode), ...more], keys: [keyOf(node.number)], blankFirst: false }
+      return { lines: [nodeRow(node, node === landingNode), ...more], keys: [keyOf(node.key)], blankFirst: false }
     })
-    const focusedContainer = list.containers.find(container => container.number === focusedNode.number)
+    const focusedContainer = list.containers.find(container => taskKeyOf(container) === focusedNode.key)
     const bar =
       focusedContainer === undefined
         ? actionBar(
-            { key: keyOf(focusedNode.number), task: focusedNode.task, group: focusedNode.group },
+            { key: keyOf(focusedNode.key), task: focusedNode.task, group: focusedNode.group },
             relationOf(focusedNode.task),
           )
         : actionBar(containerRow(focusedContainer))
@@ -1337,13 +1704,19 @@ export const drawPane = (
       tasks.status === 'failed' ? (isInline ? 2 : reasonRows(tasks.failure).length + 3) : 0
     const room = Math.max(
       3,
-      props.scroll.bodyRows - (isInline ? 5 : 12) - Number(mapped.isPendingCloseout) - failureRows - takeOverRows,
+      props.scroll.bodyRows -
+        (isInline ? 5 : 12) -
+        Number(mapped.isPendingCloseout) -
+        failureRows -
+        mapDiagnostics.rows -
+        takeOverRows,
     )
 
     return (
       <Box flexDirection="column">
         {failure}
         {card}
+        {mapDiagnostics.element}
         {takingOver === undefined ? bar : takeOverConfirm(takingOver)}
         {paged(units, room, nav.mapPage ?? 0)}
       </Box>
@@ -1360,45 +1733,51 @@ export const drawPane = (
   // the list knows of it (its status, what it belongs to, what blocks it)
   // comes from the list, the rest from its own read.
   const detailView = ({ from, path }: NonNullable<Nav['detail']>) => {
-    const number = path.at(-1)!
-    const entry = entryOf(number)
-    const firstParent = entryOf(path[0]!)?.task.parent ?? null
+    const id = path.at(-1)!
+    const entry = entryOf(id)
+    const idDisplay = displayOf(id)
+    const firstParent = entryOf(path[0]!) === undefined ? null : parentKeyOf(entryOf(path[0]!)!.task)
     const crumbs = [
       TABS.find(({ tab }) => tab === from)!.label,
-      ...(firstParent === null ? [] : [`#${firstParent}`]),
-      ...path.map(number => `#${number}`),
+      ...(firstParent === null ? [] : [displayOf(firstParent)]),
+      ...path.map(displayOf),
     ].join(' / ')
-    const shown: DetailView = view.details[number] ?? { status: 'loading' }
+    const shown: DetailView = view.details[id] ?? { status: 'loading' }
 
     const body = (() => {
       if (shown.status === 'loading') {
-        return [<Text color="inactive">正在读取 #{number}…</Text>]
+        return [<Text color="inactive">正在读取 {idDisplay}…</Text>]
       }
       if (shown.status === 'failed') {
         return [
-          <Text color="error">✕ 读取 #{number} 失败</Text>,
-          <Text>{FAILURE[shown.failure.kind](shown.failure.message)}</Text>,
+          <Text color="error">✕ 读取 {idDisplay} 失败</Text>,
+          <Text>{formatTaskFailure(shown.failure, taskSource)}</Text>,
         ]
       }
       const { task, reports } = shown
       const hasEvidence = reports.some(report => report.evidence.length > 0)
-      const label = task.labels.find(label => TRIAGE_LABELS.includes(label))
+      const label = isLocal
+        ? task.labels.length > 0
+          ? task.labels.join(' · ')
+          : undefined
+        : task.labels.find(label => TRIAGE_LABELS.includes(label))
       const updated = new Date(task.updatedAt)
-      const time =
-        task.closedAt === null
-          ? `更新 ${pad(updated.getMonth() + 1)}-${pad(updated.getDate())}`
-          : shortTime(task.closedAt)
-      const meta = [...(label === undefined ? [] : [label]), task.assignees.join(', ') || '未指派', time].join(' · ')
-      const parent = entry?.task.parent == null ? undefined : list?.containers.find(c => c.number === entry.task.parent)
-      const blockers = (entry?.task.blockers ?? []).flatMap(blocker => {
+      const updatedText = Number.isNaN(updated.getTime()) ? '' : `更新 ${pad(updated.getMonth() + 1)}-${pad(updated.getDate())}`
+      const time = task.closedAt === null ? updatedText : shortTime(task.closedAt) || updatedText
+      const meta = [...(label === undefined ? [] : [label]), task.assignees.join(', ') || '未指派', ...(time === '' ? [] : [time])].join(' · ')
+      const parentKey = entry === undefined ? null : parentKeyOf(entry.task)
+      const parent = parentKey === null ? undefined : list?.containers.find(c => taskKeyOf(c) === parentKey)
+      const blockers = (entry === undefined ? [] : blockerKeysOf(entry.task)).flatMap(blocker => {
         const found = entryOf(blocker)
 
-        return found === undefined ? [] : [{ ...found, number: blocker }]
+        return found === undefined ? [] : [{ ...found, key: blocker }]
       })
+      const taskDiagnostics = mergeDiagnostics(task.diagnostics, entry?.task.diagnostics)
+      const location = locationOf(task) ?? entry?.task.location
 
       return [
         <Box flexDirection="row">
-          <Text color={entry === undefined ? undefined : GLYPH_COLOR[entry.group]}>#{task.number}</Text>
+          <Text color={entry === undefined ? undefined : GLYPH_COLOR[entry.group]}>{taskDisplayOf(task)}</Text>
           <Text> </Text>
           <Text bold>{task.title}</Text>
         </Box>,
@@ -1422,11 +1801,18 @@ export const drawPane = (
         ...(parent === undefined
           ? []
           : [
-              <Button key={`parent:${parent.number}`} plain onPress={() => actions.showMap(parent.number)}>
+              <Button key={`parent:${taskKeyOf(parent)}`} plain onPress={() => actions.showMap(taskKeyOf(parent))}>
                 <Text>
-                  {cut(`属于 ${parent.kind === 'spec' ? 'Spec' : 'Map'} #${parent.number} ${parent.title}`, columns)}
+                  {cut(`属于 ${parent.kind === 'spec' ? 'Spec' : 'Map'} ${taskDisplayOf(parent)} ${parent.title}`, columns)}
                 </Text>
               </Button>,
+            ]),
+        ...(taskDiagnostics.length === 0
+          ? []
+          : [
+              <Text> </Text>,
+              sectionTitle(`解析诊断 ${taskDiagnostics.length}`),
+              ...taskDiagnostics.map(diag => <Text color="warning">▲ {formatDiagnostic(diag)}</Text>),
             ]),
         <Text> </Text>,
         sectionTitle('描述'),
@@ -1446,16 +1832,20 @@ export const drawPane = (
           : [
               <Text> </Text>,
               sectionTitle(`被阻塞 ${blockers.length}`),
-              ...blockers.map(blocker => (
-                <Button key={`blocker:${blocker.number}`} plain onPress={() => actions.openTask(blocker.number)}>
-                  {taskGlyph(blocker.task, blocker.group, blocker.group === 'blocked')}
-                  <Text dimColor={blocker.group === 'blocked'}>
-                    {' '}
-                    {numbered(blocker.number)}
-                    {cut(blocker.task.title, columns - 2 - (numberColumns + 1))}
-                  </Text>
-                </Button>
-              )),
+              ...blockers.map(blocker => {
+                const blockerId = paddedKey(taskDisplayOf(blocker.task))
+
+                return (
+                  <Button key={`blocker:${blocker.key}`} plain onPress={() => actions.openTask(blocker.key)}>
+                    {taskGlyph(blocker.task, blocker.group, blocker.group === 'blocked')}
+                    <Text dimColor={blocker.group === 'blocked'}>
+                      {' '}
+                      {blockerId}
+                      {cut(blocker.task.title, columns - 2 - width(blockerId))}
+                    </Text>
+                  </Button>
+                )
+              }),
             ]),
         // One record a report, the first first: the Session and when, the
         // result, and each Acceptance Evidence with where it comes from.
@@ -1479,20 +1869,27 @@ export const drawPane = (
                 </Box>
               )),
             ])),
-        <Text> </Text>,
-        <Link href={task.url}>
-          <Text color="suggestion" underline>
-            在 GitHub 打开
-          </Text>
-        </Link>,
+        ...(location?.kind === 'url' && isWebUrl(location.url)
+          ? [
+              <Text> </Text>,
+              <Link href={location.url}>
+                <Text color="suggestion" underline>
+                  在 GitHub 打开
+                </Text>
+              </Link>,
+            ]
+          : location?.kind === 'workspace-path'
+            ? [<Text> </Text>, sectionTitle('文件路径'), <Text>{location.path}</Text>]
+            : []),
       ]
     })()
 
     // The Task's action, as in the action bar; asked to take it over, the
     // asking under the way back.
     // The way back keeps no t of its own beside the asking's.
+    const takingOverKey = takingOver === undefined ? undefined : taskKeyOf(takingOver)
     const action =
-      entry === undefined || entry.kind !== undefined || takingOver?.number === number
+      entry === undefined || entry.kind !== undefined || takingOverKey === id
         ? undefined
         : taskAction(entry.task, entry.group)
 
@@ -1509,7 +1906,7 @@ export const drawPane = (
           {action?.button}
         </Box>
         <Text color="subtle">{'─'.repeat(columns)}</Text>
-        {takingOver?.number === number && takeOverConfirm(takingOver)}
+        {takingOverKey === id && takeOverConfirm(takingOver!)}
         {body}
       </Box>
     )
@@ -1774,24 +2171,18 @@ export const drawPane = (
   const recommendation = ask.answer !== undefined && 'recommendation' in ask.answer ? ask.answer.recommendation : undefined
   const answerText = ask.answer !== undefined && 'text' in ask.answer ? ask.answer.text : ''
   // The recommended Task with its glyph and title, as the list knows it.
+  const recommendedKey = normalizeTaskKey(recommendation?.task)
   const recommendedTask = () => {
-    if (recommendation?.task == null) {
+    if (recommendedKey === undefined) {
       return <Text>无</Text>
     }
-    const number = recommendation.task
-    const found =
-      list === undefined
-        ? undefined
-        : [
-            ...list.containers.map(container => ({ group: container.group, task: container as Task })),
-            ...GROUPS.flatMap(group => list.groups[group].map(task => ({ group, task }))),
-          ].find(({ task }) => task.number === number)
+    const found = entryOf(recommendedKey)
 
     return found === undefined ? (
-      <Text>#{number}</Text>
+      <Text>{displayTaskKey(recommendedKey)}</Text>
     ) : (
       <Text>
-        {taskGlyph(found.task, found.group)} #{number} {found.task.title}
+        {taskGlyph(found.task, found.group)} {taskDisplayOf(found.task)} {found.task.title}
       </Text>
     )
   }
@@ -1812,31 +2203,58 @@ export const drawPane = (
   // the primary button's place; with the Map View to go to, for a Spec or
   // Map. Undefined where it can be, or nothing is recommended. With no list
   // read yet, it says so.
-  const recommendedNumber = recommendation?.task
-  const recommendedEntry = recommendedNumber == null ? undefined : listed.find(task => task.number === recommendedNumber)
-  const unexecutable: { said: string; map?: number } | undefined =
-    recommendedNumber == null || recommendedEntry?.isExecutable === true
-      ? undefined
-      : list === undefined
-        ? { said: '任务列表还没读到。' }
-        : recommendedEntry === undefined
-          ? { said: `任务列表里没有 #${recommendedNumber}。` }
-          : 'kind' in recommendedEntry
-            ? { said: `#${recommendedNumber} 是 ${recommendedEntry.kind === 'spec' ? 'Spec' : 'Map'}，不能直接执行。`, map: recommendedNumber }
-            : !recommendedEntry.isOpen
-              ? { said: `#${recommendedNumber} 已关闭。` }
-              : recommendedEntry.blockers.length > 0
-                ? { said: `#${recommendedNumber} 被 ${refs(recommendedEntry.blockers)} 阻塞，现在不能执行。` }
-                : { said: `#${recommendedNumber} 在等 ${recommendedEntry.labels.find(label => label === 'needs-triage' || label === 'needs-info') ?? '分诊'}，现在不能执行。` }
+  const recommendedEntry = recommendedKey === undefined ? undefined : listed.find(task => taskKeyOf(task) === recommendedKey)
+  const recommendedContainer =
+    recommendedKey === undefined ? undefined : list?.containers.find(container => taskKeyOf(container) === recommendedKey)
+  const unexecutable: { said: string; map?: TaskKey } | undefined = (() => {
+    if (recommendedKey === undefined || recommendedEntry?.isExecutable === true) {
+      return undefined
+    }
+    if (list === undefined) {
+      return { said: '任务列表还没读到。' }
+    }
+    const display = recommendedEntry === undefined ? displayTaskKey(recommendedKey) : taskDisplayOf(recommendedEntry)
+    if (recommendedEntry === undefined) {
+      return { said: `任务列表里没有 ${display}。` }
+    }
+    if (recommendedContainer !== undefined) {
+      return {
+        said: `${display} 是 ${recommendedContainer.kind === 'spec' ? 'Spec' : 'Map'}，不能直接执行。`,
+        map: recommendedKey,
+      }
+    }
+    if (!recommendedEntry.isOpen) {
+      return { said: `${display} 已关闭。` }
+    }
+    const blockers = blockerKeysOf(recommendedEntry)
+    if (blockers.length > 0) {
+      return { said: `${display} 被 ${refs(blockers)} 阻塞，现在不能执行。` }
+    }
+    const blockerDiag = recommendedEntry.diagnostics?.find(diag => BLOCKER_DIAGNOSTIC_CODES.has(diag.code))
+    if (blockerDiag !== undefined) {
+      return { said: `${display} 存在${diagnosticLabel(blockerDiag.code)}，现在不能执行。` }
+    }
+    const waiting =
+      recommendedEntry.labels.find(label => label === 'needs-triage' || label === 'needs-info') ??
+      (isLocal
+        ? recommendedEntry.labels.find(
+            label => label !== 'claimed' && !label.startsWith('wayfinder:') && !TRIAGE_LABELS.includes(label),
+          )
+        : undefined)
+
+    return { said: `${display} 在等 ${waiting ?? '分诊'}，现在不能执行。` }
+  })()
   // The screen's primary button once an Executable Task is recommended:
   // execute it, after taking it over when another Session holds it.
   const isRecommendedOthers =
+    recommendedKey !== undefined &&
     list?.groups.inProgress.some(
-      task => task.number === recommendation?.task && (task.isOrphaned || task.occupant !== view.sessionId),
+      task => taskKeyOf(task) === recommendedKey && (task.isOrphaned || task.occupant !== view.sessionId),
     ) === true
-  const recommendedTakeOver = takingOver !== undefined && takingOver.number === recommendation?.task ? takingOver : undefined
+  const recommendedTakeOver =
+    takingOver !== undefined && taskKeyOf(takingOver) === recommendedKey ? takingOver : undefined
   const executeRecommended =
-    recommendation?.task == null ? undefined : unexecutable !== undefined ? (
+    recommendedKey === undefined ? undefined : unexecutable !== undefined ? (
       <Box flexDirection="row">
         <Text color="inactive">{unexecutable.said}</Text>
         {unexecutable.map !== undefined && <Text>{'  '}</Text>}
@@ -1851,9 +2269,7 @@ export const drawPane = (
           variant="primary"
           hotkey="e"
           label="执行这个 Task"
-          onPress={() =>
-            isRecommendedOthers ? actions.askTakeOver(recommendation.task!) : actions.execute(recommendation.task!)
-          }
+          onPress={() => (isRecommendedOthers ? actions.askTakeOver(recommendedKey) : actions.execute(recommendedKey))}
         />
         <Text color="inactive"> e</Text>
       </Box>
@@ -1989,14 +2405,16 @@ export const drawPane = (
     // leaves the row without counts, with a list read before it or not.
     const hasCounts = list !== undefined && tasks.status !== 'failed'
     const doneGlyph = list?.containers.some(container => container.isPendingCloseout) ? '◈' : GLYPH.done
+    const diagBadge = hasCounts && listDiagnostics.length > 0 ? `  ▲ ${listDiagnostics.length} 诊断` : ''
     const right = width(freshness.text) + 2 + 7
     const countsText = (words: boolean) =>
       !hasCounts
         ? ''
         : `   ${GROUPS.slice(0, 3)
             .map(group => `${GLYPH[group]} ${counts[group]}${words ? ` ${GROUP_TITLE[group]}` : ''}`)
-            .join('  ')}  ${doneGlyph} ${counts.done}/${total}`
-    const executingText = executing === undefined ? '' : `  ▶ #${executing.number}`
+            .join('  ')}  ${doneGlyph} ${counts.done}/${total}${diagBadge}`
+    const executingDisplay = executing === undefined ? '' : taskDisplayOf(executing)
+    const executingText = executing === undefined ? '' : `  ▶ ${executingDisplay}`
     const fits = (words: boolean, withSession: boolean, withFreshness: boolean) =>
       width(project) + (withSession ? 3 + session.length : 0) + width(executingText) + width(countsText(words)) + 1 <=
       columns - (withFreshness ? right : 9)
@@ -2021,7 +2439,7 @@ export const drawPane = (
               <Box flexDirection="row">
                 <Text>{'  '}</Text>
                 {glyph('inProgress')}
-                <Text> #{executing.number}</Text>
+                <Text> {executingDisplay}</Text>
               </Box>
             )}
             {hasCounts &&
@@ -2036,6 +2454,7 @@ export const drawPane = (
                   </Text>
                 </Box>
               ))}
+            {diagBadge !== '' && <Text color="warning">{diagBadge}</Text>}
           </Box>
           <Box flexDirection="row">
             {withFreshness && <Text color={freshness.color}>{freshness.text}</Text>}
@@ -2064,6 +2483,8 @@ export const drawPane = (
     )
   }
 
+  const dockedExecutingDisplay = executing === undefined ? '' : taskDisplayOf(executing)
+
   return (
     <Box flexDirection="column">
       <Box flexDirection="row" justifyContent="space-between">
@@ -2083,8 +2504,11 @@ export const drawPane = (
             <Text>本 Session </Text>
             {glyph('inProgress')}
             <Text>
-              {' '}#{executing.number}{' '}
-              {cut(executing.title, columns - width(`本 Session ▶ #${executing.number} `) - 2 - width(freshness.text))}
+              {' '}{dockedExecutingDisplay}{' '}
+              {cut(
+                executing.title,
+                columns - width(`本 Session ▶ ${dockedExecutingDisplay} `) - 2 - width(freshness.text),
+              )}
             </Text>
           </Box>
         )}

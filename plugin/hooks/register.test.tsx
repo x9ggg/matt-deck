@@ -68,6 +68,7 @@ const tasks = (lists: {
   inProgress?: object[]
   blocked?: object[]
   done?: object[]
+  diagnostics?: object[]
 }) => ({
   isError: false,
   structuredContent: {
@@ -82,6 +83,7 @@ const tasks = (lists: {
       blocked: (lists.blocked ?? []).map(each => ({ isExecutable: false, ...each })),
       done: (lists.done ?? []).map(each => ({ isExecutable: false, ...each })),
     },
+    ...(lists.diagnostics === undefined ? {} : { diagnostics: lists.diagnostics }),
   },
 })
 
@@ -237,8 +239,8 @@ let clock: MockClock
 // `#12` or `12`, which it names in the answer, and answers any other
 // reference, a link included, as referring to none. How the service reads a
 // reference is tested on the service.
-const occupiedBy = (args: Record<string, unknown>, occupy: (session: string, task: number) => Answer): Answer => {
-  if (args.reference === undefined) return occupy(args.session as string, args.task as number)
+const occupiedBy = (args: Record<string, unknown>, occupy: (session: string, task: any) => Answer): Answer => {
+  if (args.reference === undefined) return occupy(args.session as string, args.task)
   const number = /^#?(\d+)/.exec((args.reference as string).trim())?.[1]
   if (number === undefined) {
     return { isError: false, structuredContent: { ok: false, failure: { kind: 'no-reference', message: 'refers to no Task' } } }
@@ -252,7 +254,7 @@ const engine = (
   {
     config,
     tasks = () => PROJECT,
-    detail = number => detailOf(number),
+    detail = task => detailOf(task as number),
     isNarrow = false,
     skills = () => SKILLS,
     skillText = name => skillTextOf(skills(), name),
@@ -263,17 +265,18 @@ const engine = (
     ask = asked,
     recommendation = () => ({ isError: false, structuredContent: { found: false } }),
     occupy = session => ({ isError: false, structuredContent: { ok: true, occupied: true, ...heldBy(session) } }),
+    occupyRaw,
     release = () => ({ isError: false, structuredContent: { ok: true, released: true } }),
     execute = task =>
       (skills().structuredContent as any)?.skills?.some((skill: any) => skill.name === 'implement')
-        ? { isError: false, structuredContent: { ok: true, prompt: executedBy(task) } }
+        ? { isError: false, structuredContent: { ok: true, prompt: executedBy(task as number) } }
         : { isError: false, structuredContent: { ok: false, failure: { kind: 'unknown-skill', message: 'the Skill Source has no skill named implement' } } },
     isDropped = () => false,
     run = () => ({ exitCode: 0, stdout: '', stderr: '' }),
   }: {
     config: Answer | undefined
     tasks?: () => Answer | Promise<Answer>
-    detail?: (number: number) => Answer
+    detail?: (task: any) => Answer
     isNarrow?: boolean
     skills?: () => Answer
     skillText?: (name: string) => Answer
@@ -289,14 +292,15 @@ const engine = (
     // for a request.
     ask?: (count: number) => Answer
     recommendation?: (requestId: string) => Answer
-    // What `deck_occupy` answers for a Session and a Task.
-    occupy?: (session: string, task: number) => Answer
+    // What `deck_occupy` answers for a Session and a Task, or raw arguments.
+    occupy?: (session: string, task: any) => Answer
+    occupyRaw?: (args: Record<string, unknown>) => Answer
     // What `deck_release` answers for a Task.
-    release?: (task: number) => Answer
+    release?: (task: any) => Answer
     // What `deck_execute` answers for a Task: by default its Execute Prompt
     // as this fake Deck service writes it where the Skill Source holds
     // implement, else why not.
-    execute?: (task: number) => Answer
+    execute?: (task: any) => Answer
     // Whether a hook beneath stops a prompt sent with `text`.
     isDropped?: (text: string) => boolean
     // What a command the Mod runs on the host ends with; one that throws
@@ -351,7 +355,7 @@ const engine = (
       e.tool === 'deck_tasks'
         ? await tasks()
         : e.tool === 'deck_task'
-          ? detail(e.args!.number as number)
+          ? detail(e.args!.number ?? e.args!.task)
           : e.tool === 'deck_skills'
             ? skills()
             : e.tool === 'deck_skill'
@@ -361,11 +365,13 @@ const engine = (
                 : e.tool === 'deck_recommendation'
                   ? recommendation(e.args!.requestId as string)
                   : e.tool === 'deck_occupy'
-                    ? occupiedBy(e.args!, occupy)
+                    ? occupyRaw !== undefined
+                      ? occupyRaw(e.args!)
+                      : occupiedBy(e.args!, occupy)
                     : e.tool === 'deck_release'
-                      ? release(e.args!.task as number)
+                      ? release(e.args!.task)
                       : e.tool === 'deck_execute'
-                        ? execute(e.args!.task as number)
+                        ? execute(e.args!.task)
                         : config!
 
     return {
@@ -5039,4 +5045,887 @@ test('after /resume from an unanswered task read, the stale unanswered notice cl
   expect(await texts(loaded)).not.toContain(UNANSWERED[0])
   expect(await loaded.find({ type: 'Text', text: /2c9f224f/ })).toBeDefined()
   await loaded.unmount()
+})
+
+// Local Markdown Task Source fixtures and behavioral Mod tests (#170).
+const LOCAL_CONFIGURED = {
+  configured: true,
+  workspace: WORKSPACE,
+  config: {
+    taskSource: { type: 'local-markdown', path: '.scratch' },
+    skillSource: { type: 'plugin', name: 'mattpocock-skills' },
+  },
+}
+
+const localPathOf = (key: string) => {
+  const [scope, item] = key.split('/')
+  if (scope === 'issues') return `.scratch/issues/${item}-ticket.md`
+  if (item === 'spec' || item === 'map') return `.scratch/${scope}/${item}.md`
+  return `.scratch/${scope}/issues/${item}-ticket.md`
+}
+
+const localTask = (
+  key: string,
+  title: string,
+  more: {
+    path?: string
+    parentKey?: string | null
+    blockerKeys?: string[]
+    blockedByKeys?: string[]
+    occupant?: string
+    [field: string]: unknown
+  } = {},
+) => {
+  const { path, blockerKeys = [], blockedByKeys, ...rest } = more
+  return {
+    key,
+    display: key,
+    number: null,
+    kind: 'task',
+    location: { kind: 'workspace-path', path: path ?? localPathOf(key) },
+    title,
+    isOpen: true,
+    labels: [] as string[],
+    parent: null,
+    parentKey: null as string | null,
+    blockers: [] as number[],
+    blockerKeys,
+    blockedBy: [] as number[],
+    blockedByKeys: blockedByKeys ?? blockerKeys,
+    closedAt: null as string | null,
+    occupant: null as string | null,
+    occupantHost: more.occupant === undefined ? null : 'claude-code',
+    occupantShort: more.occupant?.slice(0, 8) ?? null,
+    isOrphaned: false,
+    hasEvidence: false,
+    ...rest,
+  }
+}
+
+const localContainer = (
+  key: string,
+  kind: 'spec' | 'map',
+  title: string,
+  childKeys: string[],
+  progress: { closed: number; inProgress: number; total: number },
+  more: Parameters<typeof localTask>[2] = {},
+) => ({
+  ...localTask(key, title, more),
+  kind,
+  isPendingCloseout: false,
+  group: 'ready',
+  children: [] as number[],
+  childKeys,
+  progress,
+  closeoutPrompt: null as string | null,
+  ...more,
+})
+
+const localDetailOf = (
+  key: string,
+  title: string,
+  more: {
+    path?: string
+    url?: string | null
+    location?: { kind: 'workspace-path'; path: string } | { kind: 'url'; url: string }
+    reports?: object[]
+    [field: string]: unknown
+  } = {},
+): Answer => {
+  const { path, reports = [], location, url = null, ...rest } = more
+  return {
+    isError: false,
+    structuredContent: {
+      ok: true,
+      reports,
+      task: {
+        key,
+        display: key,
+        number: null,
+        kind: key.endsWith('/spec') ? 'spec' : key.endsWith('/map') ? 'map' : 'task',
+        location: location ?? { kind: 'workspace-path', path: path ?? localPathOf(key) },
+        title,
+        isOpen: true,
+        closedAt: null,
+        updatedAt: '2026-11-11T09:00:00Z',
+        labels: ['ready-for-agent'],
+        assignees: [],
+        url,
+        description: `本地任务 ${key} 的说明。`,
+        acceptance: [{ text: '通过本地 Markdown 验收', isChecked: false }],
+        ...rest,
+      },
+    },
+  }
+}
+
+const LOCAL_PROJECT = tasks({
+  containers: [
+    localContainer('auth/spec', 'spec', '登录改造', ['auth/01', 'auth/02', 'auth/04'], { closed: 1, inProgress: 1, total: 3 }),
+    localContainer('auth/map', 'map', '登录方案探索', ['auth/03'], { closed: 0, inProgress: 0, total: 1 }),
+    localContainer('draft/spec', 'spec', '尚未拆票的空规格', [], { closed: 0, inProgress: 0, total: 0 }),
+  ],
+  ready: [
+    localTask('auth/03', '调研会话过期策略', {
+      parentKey: 'auth/map',
+      labels: ['wayfinder:research', 'claimed'],
+      path: '.scratch/auth/issues/03-session-expiry.md',
+    }),
+    localTask('issues/01', '根目录独立任务', {
+      labels: ['ready-for-agent'],
+      path: '.scratch/issues/01-standalone.md',
+    }),
+  ],
+  inProgress: [
+    localTask('auth/01', '实现登录入口', {
+      parentKey: 'auth/spec',
+      labels: ['ready-for-agent'],
+      occupant: 'a1b2c3d4-session',
+      path: '.scratch/auth/issues/01-login.md',
+    }),
+    localTask('billing/01', '账单对账任务', {
+      labels: ['ready-for-agent'],
+      ...BY_CODEX,
+      path: '.scratch/billing/issues/01-reconcile.md',
+    }),
+  ],
+  blocked: [
+    localTask('auth/02', '令牌刷新机制', {
+      parentKey: 'auth/spec',
+      labels: ['ready-for-agent'],
+      blockerKeys: ['auth/01', 'issues/01'],
+      path: '.scratch/auth/issues/02-refresh.md',
+    }),
+  ],
+  done: [
+    localTask('auth/04', '初始化认证目录', {
+      isOpen: false,
+      parentKey: 'auth/spec',
+      closedAt: null,
+      labels: ['ready-for-agent'],
+      path: '.scratch/auth/issues/04-init.md',
+    }),
+  ],
+})
+
+test('local Markdown project renders grouped Task Keys, dual containers, empty Spec, header executing mark, and labels in both placements', async ($, on) => {
+  const seen = engine(on, {
+    config: { structuredContent: LOCAL_CONFIGURED, isError: false },
+    tasks: () => LOCAL_PROJECT,
+  })
+  await start($)
+  await seen.clock.settle()
+
+  expect(seen.opened).toEqual([PANE])
+
+  // Docked view: canonical Task Keys (no `#` prefix), header executing mark, dual containers, empty Spec.
+  const docked = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  const dockedTexts = await texts(docked)
+  expect(dockedTexts.join('')).toContain('本 Session ▶ auth/01 实现登录入口')
+  expect(dockedTexts.join('')).not.toContain('#auth/')
+  expect(dockedTexts.join('')).not.toContain('#null')
+  expect((await docked.find({ key: 'task:auth/spec' }))?.text).toMatch(/^▶ Spec auth\/spec 登录改造 +1\/3$/)
+  expect((await docked.find({ key: 'task:auth/map' }))?.text).toMatch(/^◇ Map auth\/map 登录方案探索 +0\/1$/)
+  expect((await docked.find({ key: 'task:draft/spec' }))?.text).toMatch(/^◇ Spec draft\/spec 尚未拆票的空规格 +0\/0$/)
+  expect((await docked.find({ key: 'task:auth/03' }))?.text).toMatch(/^◇ auth\/03 +调研会话过期策略 +可执行$/)
+  expect((await docked.find({ key: 'task:issues/01' }))?.text).toMatch(/^◇ issues\/01 +根目录独立任务 +可执行$/)
+  expect((await docked.find({ key: 'task:auth/01' }))?.text).toMatch(/^▶ auth\/01 +实现登录入口 +本 Session$/)
+  expect((await docked.find({ key: 'task:billing/01' }))?.text).toMatch(/^◐ billing\/01 +账单对账任务 +Codex 045b96fc$/)
+  expect((await docked.find({ key: 'task:auth/02' }))?.text).toMatch(/^□ auth\/02 +令… 被 auth\/01 issues\/01 阻塞$/)
+  expect((await docked.find({ key: 'task:auth/04' }))?.text).toMatch(/^◆ auth\/04 +初始化认证目录 +已解锁$/)
+
+  // Empty Spec offers map & open, never closeout or execute.
+  await focus($, 'task:draft/spec')
+  expect((await docked.find({ key: 'map' }))?.text).toBe('地图')
+  expect((await docked.find({ key: 'open' }))?.text).toBe('详情')
+  expect(await docked.find({ key: 'closeout:draft/spec' })).toBeUndefined()
+  expect(await docked.find({ key: 'execute' })).toBeUndefined()
+
+  // Wayfinder/claimed Task stays ready (does not fake Occupancy) and highlights its label in action bar.
+  await focus($, 'task:auth/03')
+  expect((await docked.find({ key: 'execute' }))?.text).toBe('执行')
+  expect(await texts(docked)).toContain('auth/03    claimed')
+  await docked.unmount()
+
+  // Inline view: header shows ▶ auth/01 and rows show canonical Task Keys.
+  const inlineUi = await $.ui.mount({ ...INLINE, surface: 'terminal' })
+  const inlineJoined = (await texts(inlineUi)).join('')
+  expect(inlineJoined).toContain('▶ auth/01')
+  expect(inlineJoined).not.toContain('#auth/')
+  await focus($, 'task:auth/02')
+  expect(await texts(inlineUi, 'Box')).toContain('□ auth/02    令牌刷新机制   被 auth/01 issues/01 阻塞   ready-for-agent')
+  await inlineUi.unmount()
+})
+
+test('local Markdown Map View draws Blocking Edge trees, switches dual containers and empty Spec, and drills into detail', async ($, on) => {
+  const seen = engine(on, {
+    config: { structuredContent: LOCAL_CONFIGURED, isError: false },
+    tasks: () => LOCAL_PROJECT,
+    detail: task => localDetailOf(String(task), '令牌刷新机制', { path: '.scratch/auth/issues/02-refresh.md' }),
+  })
+  await start($)
+  await seen.clock.settle()
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+
+  await ui.press({ key: 'tab:map' })
+  const boxes = await texts(ui, 'Box')
+  expect(boxes).toContain('Spec auth/spec切换')
+  expect(boxes).toContain('解锁进度1 / 3 · 33%')
+  expect((await texts(ui, 'Button')).filter(text => /^[◇▶□◆├└│ ]/.test(text))).toEqual([
+    expect.stringMatching(/^▶ auth\/01 +实现登录入口 +本 Session$/),
+    '└─ □ auth/02 令牌刷新机制',
+    expect.stringMatching(/^◆ auth\/04 +初始化认证目录 +已解锁$/),
+  ])
+  expect(await texts(ui)).toContain('     还被 issues/01 阻塞')
+  // Action bar on auth/01 says it blocks auth/02.
+  expect(boxes).toContain('auth/01    挡着 auth/02释放  详情')
+
+  // Drill into a tree node and return to Map View.
+  await ui.press({ key: 'task:auth/02' })
+  await seen.clock.settle()
+  expect(seen.calls.at(-1)).toEqual({ server: SERVER, tool: 'deck_task', args: { task: 'auth/02' } })
+  expect(await texts(ui, 'Box')).toContain('返回  地图 / auth/spec / auth/02')
+  await ui.press({ key: 'back' })
+  expect(await texts(ui, 'Box')).toContain('auth/02    被 auth/01 issues/01 …详情')
+
+  // Switch to dual Map container and to empty Spec.
+  await ui.press({ key: 'switch' })
+  expect((await ui.findAll({ type: 'Button', text: /^[▶◇] / })).map(b => b.key)).toEqual([
+    'switch:auth/spec',
+    'switch:auth/map',
+    'switch:draft/spec',
+  ])
+  await ui.press({ key: 'switch:auth/map' })
+  expect(await texts(ui, 'Box')).toContain('Map auth/map切换')
+  expect((await ui.find({ key: 'task:auth/03' }))?.text).toMatch(/^◇ auth\/03 +调研会话过期策略 +可执行$/)
+
+  await ui.press({ key: 'switch' })
+  await ui.press({ key: 'switch:draft/spec' })
+  expect(await texts(ui, 'Box')).toContain('Spec draft/spec切换')
+  expect(await texts(ui, 'Box')).toContain('解锁进度0 / 0 · 0%')
+  expect(await texts(ui)).toContain('还没有 Child Task。')
+  expect(await ui.find({ key: 'closeout:draft/spec' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('local Markdown detail displays Workspace-relative path without GitHub link, never renders file://, and reloads on string-key deck_report', async ($, on) => {
+  let reports: object[] = []
+  const seen = engine(on, {
+    config: { structuredContent: LOCAL_CONFIGURED, isError: false },
+    tasks: () => LOCAL_PROJECT,
+    detail: task =>
+      task === 'auth/02'
+        ? localDetailOf('auth/02', '令牌刷新机制', {
+            path: '.scratch/auth/issues/02-refresh.md',
+            labels: ['wayfinder:task', 'claimed'],
+            reports,
+          })
+        : localDetailOf(String(task), `本地任务 ${task}`, {
+            // Defensively test that a file:// URL is never rendered as a Link.
+            location: { kind: 'url', url: 'file:///etc/hosts' },
+            url: 'file:///etc/hosts',
+          }),
+  })
+  await start($)
+  await seen.clock.settle()
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+
+  await ui.press({ key: 'task:auth/02' })
+  await seen.clock.settle()
+
+  expect(callsOf(seen, 'deck_task')).toEqual([{ task: 'auth/02' }])
+  const lines = await texts(ui)
+  expect(await texts(ui, 'Box')).toContain('返回  任务 / auth/spec / auth/02')
+  expect(await texts(ui, 'Box')).toContain('auth/02 令牌刷新机制')
+  expect(lines).toContain('wayfinder:task · claimed · 未指派 · 更新 11-11')
+  expect((await ui.find({ key: 'parent:auth/spec' }))?.text).toContain('属于 Spec auth/spec 登录改造')
+  expect(lines).toContain('文件路径')
+  expect(lines).toContain('.scratch/auth/issues/02-refresh.md')
+  expect(lines).not.toContain('在 GitHub 打开')
+  expect(await ui.find({ type: 'Link' })).toBeUndefined()
+
+  // Agent calls deck_report with string Task Key: Mod injects session and reloads detail immediately.
+  reports = [
+    {
+      session: 'a1b2c3d4-session',
+      sessionHost: 'claude-code',
+      sessionShort: 'a1b2c3d4',
+      reportedAt: NOW,
+      result: '完成了令牌刷新实现。',
+      evidence: [{ text: '刷新测试通过', source: 'npm test' }],
+    },
+  ]
+  await $.tool.call({ tool: REPORT, task: 'auth/02', result: '完成了令牌刷新实现。', evidence: [] } as never)
+  await seen.clock.settle()
+  expect(seen.tools.at(-1)).toEqual(expect.objectContaining({ task: 'auth/02', session: 'a1b2c3d4-session' }))
+  expect(callsOf(seen, 'deck_task')).toEqual([{ task: 'auth/02' }, { task: 'auth/02' }])
+  expect(await texts(ui)).toContain('完成了令牌刷新实现。')
+  expect(await texts(ui)).toContain('刷新测试通过（npm test）')
+
+  // Drill into a blocker (`auth/01`) and verify file:// is never rendered as a Link, then step back.
+  await ui.press({ key: 'blocker:auth/01' })
+  await seen.clock.settle()
+  expect(await texts(ui, 'Box')).toContain('auth/01 本地任务 auth/01')
+  expect(await ui.find({ type: 'Link' })).toBeUndefined()
+  await ui.unmount()
+
+  // Inline detail (96 cols) shows the full multi-step Task Key breadcrumbs, and b steps back to auth/02.
+  const inlineUi = await $.ui.mount({ ...INLINE, surface: 'terminal' })
+  expect(await texts(inlineUi, 'Box')).toContain('返回  任务 / auth/spec / auth/02 / auth/01')
+  await inlineUi.press({ key: 'back' })
+  expect(await texts(inlineUi, 'Box')).toContain('返回  任务 / auth/spec / auth/02')
+  await inlineUi.unmount()
+})
+
+test('local Markdown Execute Prompt prefills relative path, and submit hook handles paths, Task Keys, bare numbers, stale paths, and conflicts', async ($, on) => {
+  const localPrompt =
+    '/mattpocock-skills:implement ".scratch/my auth/issues/03-session-expiry.md"\n\n' +
+    'When you finish, call the tool deck_report with task "auth/03": what you did, ' +
+    'and the Acceptance Evidence for each acceptance criterion with where it comes from.'
+  const seen = engine(on, {
+    config: { structuredContent: LOCAL_CONFIGURED, isError: false },
+    tasks: () => LOCAL_PROJECT,
+    skills: () => PLUGIN_SKILLS_WITH_IMPLEMENT,
+    execute: task =>
+      task === 'auth/03'
+        ? { isError: false, structuredContent: { ok: true, prompt: localPrompt } }
+        : { isError: false, structuredContent: { ok: false, failure: { kind: 'not-open', message: `${task} is closed` } } },
+    occupyRaw: args => {
+      const ref = String(args.reference ?? '')
+      if (ref.startsWith('".scratch/my auth/issues/03-session-expiry.md"') || ref.startsWith('auth/03')) {
+        return { isError: false, structuredContent: { ok: true, task: 'auth/03', occupied: true, ...heldBy(String(args.session)) } }
+      }
+      if (ref === '01' || ref === '#01') {
+        return {
+          isError: false,
+          structuredContent: {
+            ok: false,
+            failure: {
+              kind: 'no-reference',
+              message: `Bare task number ${JSON.stringify(ref)} is not supported for local Markdown; use an indexed Workspace-relative path or full Task Key`,
+            },
+          },
+        }
+      }
+      if (ref === '.scratch/auth/issues/01-old-slug.md') {
+        return {
+          isError: false,
+          structuredContent: {
+            ok: false,
+            failure: {
+              kind: 'not-open',
+              message: 'Path ".scratch/auth/issues/01-old-slug.md" does not match any indexed Task; refresh the Task list and try again',
+            },
+          },
+        }
+      }
+      if (ref === 'billing/01') {
+        return {
+          isError: false,
+          structuredContent: { ok: true, task: 'billing/01', occupied: false, ...BY_CODEX, isOrphaned: false },
+        }
+      }
+      if (ref === 'auth/04') {
+        return {
+          isError: false,
+          structuredContent: { ok: true, task: 'auth/04', occupied: false, ...heldBy('9043fe32-ended'), isOrphaned: true },
+        }
+      }
+      return {
+        isError: false,
+        structuredContent: { ok: false, failure: { kind: 'no-reference', message: `${JSON.stringify(ref)} refers to no Task` } },
+      }
+    },
+  })
+  await start($)
+  await seen.clock.settle()
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+
+  // Pressing e prefills the local relative path prompt without occupying.
+  await focus($, 'task:auth/03')
+  await ui.press({ key: 'execute' })
+  await seen.clock.settle()
+  expect(callsOf(seen, 'deck_execute')).toEqual([{ task: 'auth/03' }])
+  expect(seen.filled.map(fill => fill.text)).toEqual([`${localPrompt} `])
+  expect(callsOf(seen, 'deck_occupy')).toEqual([])
+
+  // Sending the Execute Prompt (quoted relative path) and full Task Key both occupy silently.
+  const promptArgs = localPrompt.slice(localPrompt.indexOf(' ') + 1)
+  await submit($, localPrompt, { name: 'mattpocock-skills:implement', args: promptArgs })
+  await submit($, '/mattpocock-skills:implement auth/03', { name: 'mattpocock-skills:implement', args: 'auth/03' })
+  await seen.clock.settle()
+  expect(callsOf(seen, 'deck_occupy')).toEqual([
+    { session: 'a1b2c3d4-session', reference: promptArgs },
+    { session: 'a1b2c3d4-session', reference: 'auth/03' },
+  ])
+  expect(seen.toasts).toEqual([])
+
+  // Bare numbers warn clearly without occupying.
+  await submit($, '/mattpocock-skills:implement 01', { name: 'mattpocock-skills:implement', args: '01' })
+  await submit($, '/mattpocock-skills:implement #01', { name: 'mattpocock-skills:implement', args: '#01' })
+  await seen.clock.settle()
+  expect(seen.toasts).toEqual([
+    '本地 Markdown 任务不支持裸编号，请使用 Workspace 相对路径或完整 Task Key（如 auth/01），没有登记 Occupancy。',
+    '本地 Markdown 任务不支持裸编号，请使用 Workspace 相对路径或完整 Task Key（如 auth/01），没有登记 Occupancy。',
+  ])
+
+  // Stale path shows refresh notice mentioning r without occupying.
+  seen.toasts.length = 0
+  await submit($, '/mattpocock-skills:implement .scratch/auth/issues/01-old-slug.md', {
+    name: 'mattpocock-skills:implement',
+    args: '.scratch/auth/issues/01-old-slug.md',
+  })
+  await seen.clock.settle()
+  expect(seen.toasts).toEqual([
+    '路径 ".scratch/auth/issues/01-old-slug.md" 未匹配到当前索引的 Task（可能已过期或改名），按 r 刷新任务列表后重试，没有登记 Occupancy。',
+  ])
+
+  // Malformed path attempt warns; ordinary prose stays silent.
+  seen.toasts.length = 0
+  await submit($, '/mattpocock-skills:implement ../outside.md', { name: 'mattpocock-skills:implement', args: '../outside.md' })
+  await submit($, '/mattpocock-skills:implement 先看看', { name: 'mattpocock-skills:implement', args: '先看看' })
+  await seen.clock.settle()
+  expect(seen.toasts).toEqual([
+    '无法识别本地任务引用，请使用 Workspace 相对路径或完整 Task Key（如 auth/01），没有登记 Occupancy。',
+  ])
+
+  // Another Session's or Orphaned Occupancy formats canonical Task Key without `#`.
+  seen.toasts.length = 0
+  await submit($, '/mattpocock-skills:implement billing/01', { name: 'mattpocock-skills:implement', args: 'billing/01' })
+  await submit($, '/mattpocock-skills:implement auth/04', { name: 'mattpocock-skills:implement', args: 'auth/04' })
+  await seen.clock.settle()
+  expect(seen.toasts).toEqual([
+    'billing/01 正由 Codex 045b96fc 执行，本 Session 没有登记 Occupancy。',
+    'auth/04 的 Session 已结束，本 Session 没有登记 Occupancy。在 Pane 里按 t 接管或 x 释放。',
+  ])
+  await ui.unmount()
+})
+
+test('local Markdown takeover and release pass string Task Keys and format confirmations and toasts without #', async ($, on) => {
+  const localOccupied = tasks({
+    inProgress: [
+      localTask('auth/01', '实现登录入口', { occupant: 'a1b2c3d4-session' }),
+      localTask('billing/01', '账单对账任务', { ...BY_CODEX }),
+      localTask('issues/01', '失联任务', { occupant: '9043fe32-ended', isOrphaned: true }),
+    ],
+  })
+  const seen = engine(on, {
+    config: { structuredContent: LOCAL_CONFIGURED, isError: false },
+    tasks: () => localOccupied,
+    skills: () => PLUGIN_SKILLS_WITH_IMPLEMENT,
+    execute: task => ({ isError: false, structuredContent: { ok: true, prompt: `/mattpocock-skills:implement ${localPathOf(String(task))}` } }),
+  })
+  await start($)
+  await seen.clock.settle()
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+
+  // Take over Codex Session's local Task.
+  await focus($, 'task:billing/01')
+  await ui.press({ key: 'takeover' })
+  expect((await texts(ui)).join('\n')).toContain('◐ billing/01 正由 Codex 045b96fc 执行')
+  await ui.press({ key: 'takeover:confirm' })
+  await seen.clock.settle()
+  expect(callsOf(seen, 'deck_occupy')).toEqual([
+    { session: 'a1b2c3d4-session', task: 'billing/01', takeOver: BY_CODEX.occupant },
+  ])
+  expect(callsOf(seen, 'deck_execute')).toEqual([{ task: 'billing/01' }])
+  expect(seen.filled.map(fill => fill.text)).toEqual(['/mattpocock-skills:implement .scratch/billing/issues/01-ticket.md '])
+
+  // Confirm Orphaned wording, cancel, then release both Orphaned and own local Tasks.
+  await focus($, 'task:issues/01')
+  await ui.press({ key: 'takeover' })
+  expect((await texts(ui)).join('\n')).toContain('▲ issues/01 的 Session 已结束')
+  await ui.press({ key: 'takeover:cancel' })
+  await ui.press({ key: 'release' })
+  await focus($, 'task:auth/01')
+  await ui.press({ key: 'release' })
+  await seen.clock.settle()
+  expect(callsOf(seen, 'deck_release')).toEqual([
+    { task: 'issues/01', session: '9043fe32-ended' },
+    { task: 'auth/01', session: 'a1b2c3d4-session' },
+  ])
+  await ui.unmount()
+})
+
+test('local Markdown Recommendation card executes string Task Keys, confirms takeover, and distinguishes kind: task from Spec/Map', async ($, on) => {
+  const localWithInvalidBlocker = tasks({
+    containers: [
+      localContainer('auth/spec', 'spec', '登录改造', ['auth/01', 'auth/02', 'auth/04'], { closed: 1, inProgress: 1, total: 3 }),
+      localContainer('auth/map', 'map', '登录方案探索', ['auth/03'], { closed: 0, inProgress: 0, total: 1 }),
+    ],
+    ready: [localTask('auth/03', '调研会话过期策略', { parentKey: 'auth/map' })],
+    inProgress: [localTask('billing/01', '账单对账任务', { ...BY_CODEX })],
+    blocked: [
+      localTask('auth/02', '令牌刷新机制', { parentKey: 'auth/spec', blockerKeys: ['auth/03'] }),
+      localTask('auth/05', '阻塞引用缺失', {
+        parentKey: 'auth/spec',
+        diagnostics: [{ code: 'missing-blocker', task: 'auth/05', message: 'Unresolved Blocked by "99" on auth/05: no matching Task found' }],
+      }),
+      localTask('auth/06', '自定义等分诊', {
+        parentKey: 'auth/spec',
+        labels: ['ready-for-agent', 'triage:needed'],
+      }),
+    ],
+    done: [localTask('auth/04', '初始化认证目录', { isOpen: false, parentKey: 'auth/spec', closedAt: null })],
+  })
+
+  // Executable local Task: executes via string Task Key.
+  let recTask: string = 'auth/03'
+  const seen = engine(on, {
+    config: { structuredContent: LOCAL_CONFIGURED, isError: false },
+    tasks: () => localWithInvalidBlocker,
+    skills: () => PLUGIN_SKILLS_WITH_IMPLEMENT,
+    execute: task => ({ isError: false, structuredContent: { ok: true, prompt: `/mattpocock-skills:implement ${localPathOf(String(task))}` } }),
+    recommendation: () => ({
+      isError: false,
+      structuredContent: {
+        found: true,
+        recommendation: {
+          task: recTask,
+          nextStep: '先完成调研。',
+          skill: '/mattpocock-skills:implement',
+          reason: '它挡着 auth/02。',
+          blockers: '',
+        },
+      },
+    }),
+  })
+  await start($)
+  await seen.clock.settle()
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  await ui.press({ key: 'tab:next' })
+  await ui.press({ key: 'ask' })
+  await turnStart($, 't1', 'Matt Deck Recommendation Request request-1. 快照 1')
+  await turnEnd($, 't1')
+  await seen.clock.settle()
+
+  expect((await texts(ui)).some(line => line.includes('auth/03 调研会话过期策略'))).toBe(true)
+  expect((await texts(ui)).join('')).not.toContain('#auth/03')
+  await ui.press({ key: 'execute' })
+  await seen.clock.settle()
+  expect(callsOf(seen, 'deck_execute')).toEqual([{ task: 'auth/03' }])
+
+  // Non-executable cases (including regular Tasks with kind: 'task', never misidentified as Map!).
+  const nonExecCases: [string, string, boolean][] = [
+    ['auth/spec', 'auth/spec 是 Spec，不能直接执行。', true],
+    ['auth/map', 'auth/map 是 Map，不能直接执行。', true],
+    ['auth/02', 'auth/02 被 auth/03 阻塞，现在不能执行。', false],
+    ['auth/05', 'auth/05 存在阻塞引用无效，现在不能执行。', false],
+    ['auth/06', 'auth/06 在等 triage:needed，现在不能执行。', false],
+    ['auth/04', 'auth/04 已关闭。', false],
+    ['auth/99', '任务列表里没有 auth/99。', false],
+  ]
+  let turn = 1
+  for (const [taskKey, expected, hasMap] of nonExecCases) {
+    recTask = taskKey
+    turn++
+    await ui.press({ key: 'ask' })
+    await turnStart($, `t${turn}`, `Matt Deck Recommendation Request request-${turn}. 快照 ${turn}`)
+    await turnEnd($, `t${turn}`)
+    await seen.clock.settle()
+    expect(await texts(ui)).toContain(expected)
+    expect(await ui.find({ key: 'execute' })).toBeUndefined()
+    expect((await ui.find({ key: 'recommended-map' })) !== undefined).toBe(hasMap)
+  }
+
+  // Pressing m on Spec/Map recommendation opens its Map View; recommending another Session's local Task confirms takeover.
+  recTask = 'auth/map'
+  turn++
+  await ui.press({ key: 'ask' })
+  await turnStart($, `t${turn}`, `Matt Deck Recommendation Request request-${turn}. 快照 ${turn}`)
+  await turnEnd($, `t${turn}`)
+  await seen.clock.settle()
+  await ui.press({ key: 'recommended-map' })
+  expect(await texts(ui, 'Box')).toContain('Map auth/map切换')
+
+  await ui.press({ key: 'tab:next' })
+  recTask = 'billing/01'
+  turn++
+  await ui.press({ key: 'ask' })
+  await turnStart($, `t${turn}`, `Matt Deck Recommendation Request request-${turn}. 快照 ${turn}`)
+  await turnEnd($, `t${turn}`)
+  await seen.clock.settle()
+  await ui.press({ key: 'execute' })
+  expect((await texts(ui)).join('\n')).toContain('◐ billing/01 正由 Codex 045b96fc 执行')
+  await ui.press({ key: 'takeover:cancel' })
+  await ui.unmount()
+
+  // Inline Recommendation card also renders canonical local Task Key without `#`.
+  const inlineUi = await $.ui.mount({ ...INLINE, surface: 'terminal' })
+  expect((await texts(inlineUi)).join('')).toContain('billing/01 账单对账任务')
+  expect((await texts(inlineUi)).join('')).not.toContain('#billing/01')
+  await inlineUi.unmount()
+})
+
+test('local Markdown Pending Closeout prefills closeout check with k and unlock toasts format and sort Task Keys without #', async ($, on) => {
+  const closeoutCheck = '请对当前项目的 Spec auth/spec 做收尾核对（路径：.scratch/auth/spec.md）。'
+  let answer = tasks({
+    containers: [
+      localContainer('auth/spec', 'spec', '登录改造', ['auth/01', 'auth/02', 'auth/10'], { closed: 0, inProgress: 0, total: 3 }),
+    ],
+    ready: [
+      localTask('auth/01', '实现登录入口', { parentKey: 'auth/spec' }),
+      localTask('auth/02', '令牌刷新机制', { parentKey: 'auth/spec' }),
+      localTask('auth/10', '登出清理', { parentKey: 'auth/spec' }),
+      localTask('billing/01', '账单任务'),
+      localTask('issues/01', '独立工单'),
+    ],
+  })
+  const seen = engine(on, {
+    config: { structuredContent: LOCAL_CONFIGURED, isError: false },
+    tasks: () => answer,
+  })
+  await start($)
+  await seen.clock.settle()
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+
+  // 1. Single closed Child Task announces Task Key, title, and Spec progress.
+  answer = tasks({
+    containers: [
+      localContainer('auth/spec', 'spec', '登录改造', ['auth/01', 'auth/02', 'auth/10'], { closed: 1, inProgress: 0, total: 3 }),
+    ],
+    ready: [
+      localTask('auth/02', '令牌刷新机制', { parentKey: 'auth/spec' }),
+      localTask('auth/10', '登出清理', { parentKey: 'auth/spec' }),
+      localTask('billing/01', '账单任务'),
+      localTask('issues/01', '独立工单'),
+    ],
+    done: [localTask('auth/01', '实现登录入口', { isOpen: false, parentKey: 'auth/spec' })],
+  })
+  await ui.press({ key: 'refresh' })
+  await seen.clock.settle()
+  expect(seen.toasts).toEqual(['◆ 成就已解锁  auth/01 实现登录入口  ·  1 / 3'])
+
+  // 2. Multiple Tasks closed in one read sort by canonical Task Key order (auth/02 before auth/10 before billing/01),
+  // and auth/spec enters Pending Closeout (offering k without occupying).
+  seen.toasts.length = 0
+  answer = tasks({
+    containers: [
+      localContainer(
+        'auth/spec',
+        'spec',
+        '登录改造',
+        ['auth/01', 'auth/02', 'auth/10'],
+        { closed: 3, inProgress: 0, total: 3 },
+        { isPendingCloseout: true, closeoutPrompt: closeoutCheck },
+      ),
+    ],
+    ready: [localTask('issues/01', '独立工单')],
+    done: [
+      localTask('billing/01', '账单任务', { isOpen: false }),
+      localTask('auth/10', '登出清理', { isOpen: false, parentKey: 'auth/spec' }),
+      localTask('auth/02', '令牌刷新机制', { isOpen: false, parentKey: 'auth/spec' }),
+      localTask('auth/01', '实现登录入口', { isOpen: false, parentKey: 'auth/spec' }),
+    ],
+  })
+  await ui.press({ key: 'refresh' })
+  await seen.clock.settle()
+  expect(seen.toasts).toEqual(['◆ 成就已解锁  auth/02 auth/10 billing/01'])
+  await focus($, 'task:auth/spec')
+  expect((await ui.find({ key: 'closeout:auth/spec' }))?.text).toBe('收尾核对')
+  await ui.press({ key: 'closeout:auth/spec' })
+  await seen.clock.settle()
+  expect(seen.filled.map(fill => fill.text)).toEqual([`${closeoutCheck} `])
+  expect(callsOf(seen, 'deck_occupy')).toEqual([])
+
+  // Map View Pending Closeout card uses canonical Task Key without `#`.
+  await ui.press({ key: 'tab:map' })
+  expect(await texts(ui)).toContain('◈ Spec auth/spec · 待收尾核对')
+
+  // 3. Single standalone Task closed announces without progress suffix.
+  seen.toasts.length = 0
+  answer = tasks({
+    containers: [
+      localContainer(
+        'auth/spec',
+        'spec',
+        '登录改造',
+        ['auth/01', 'auth/02', 'auth/10'],
+        { closed: 3, inProgress: 0, total: 3 },
+        { isPendingCloseout: true, closeoutPrompt: closeoutCheck },
+      ),
+    ],
+    done: [
+      localTask('issues/01', '独立工单', { isOpen: false }),
+      localTask('billing/01', '账单任务', { isOpen: false }),
+      localTask('auth/10', '登出清理', { isOpen: false, parentKey: 'auth/spec' }),
+      localTask('auth/02', '令牌刷新机制', { isOpen: false, parentKey: 'auth/spec' }),
+      localTask('auth/01', '实现登录入口', { isOpen: false, parentKey: 'auth/spec' }),
+    ],
+  })
+  await ui.press({ key: 'refresh' })
+  await seen.clock.settle()
+  expect(seen.toasts).toEqual(['◆ 成就已解锁  issues/01 独立工单'])
+
+  // 4. Closing the Spec itself announces the Spec title with its canonical Task Key.
+  seen.toasts.length = 0
+  answer = tasks({
+    containers: [
+      localContainer(
+        'auth/spec',
+        'spec',
+        '登录改造',
+        ['auth/01', 'auth/02', 'auth/10'],
+        { closed: 3, inProgress: 0, total: 3 },
+        { isOpen: false, group: 'done' },
+      ),
+    ],
+    done: [
+      localTask('issues/01', '独立工单', { isOpen: false }),
+      localTask('billing/01', '账单任务', { isOpen: false }),
+      localTask('auth/10', '登出清理', { isOpen: false, parentKey: 'auth/spec' }),
+      localTask('auth/02', '令牌刷新机制', { isOpen: false, parentKey: 'auth/spec' }),
+      localTask('auth/01', '实现登录入口', { isOpen: false, parentKey: 'auth/spec' }),
+    ],
+  })
+  await ui.press({ key: 'refresh' })
+  await seen.clock.settle()
+  expect(seen.toasts).toEqual(['◆ 成就已解锁  auth/spec 登录改造'])
+  await ui.unmount()
+})
+
+const LOCAL_FAILURES = [
+  {
+    answer: failed('broken-symlink', 'Local Markdown task directory .scratch is a broken symbolic link'),
+    says: '本地 Markdown 任务目录 .scratch 是失效的符号链接。修复后按 r 重试。',
+  },
+  {
+    answer: failed('unreadable', 'Local Markdown task directory .scratch cannot be read: permission denied'),
+    says: '本地 Markdown 任务目录 .scratch 无读取权限。检查权限后按 r 重试。',
+  },
+  {
+    answer: failed('not-directory', 'Local Markdown task path .scratch is not a directory'),
+    says: '本地 Markdown 任务路径 .scratch 不是目录。检查配置后按 r 重试。',
+  },
+  {
+    answer: failed('failed', 'unexpected disk error'),
+    says: '本地 Markdown 出错：unexpected disk error。按 r 重试。',
+  },
+]
+
+for (const { answer, says } of LOCAL_FAILURES) {
+  test(`local Markdown Task Source failure maps to clear Chinese notice: ${says}`, async ($, on) => {
+    const seen = engine(on, {
+      config: { structuredContent: LOCAL_CONFIGURED, isError: false },
+      tasks: () => answer,
+    })
+    await start($)
+    await seen.clock.settle()
+
+    for (const target of [PANE_TARGET, INLINE]) {
+      const ui = await $.ui.mount({ ...target, surface: 'terminal' })
+      const lines = await texts(ui)
+      expect(lines).toContain('✕ 读取 Task 失败')
+      expect(lines.join(' ')).toContain(says)
+      expect(lines.join(' ')).not.toContain('gh 出错')
+      expect(lines).not.toContain('Task Source 里还没有 Task。')
+      await ui.unmount()
+    }
+  })
+}
+
+test('local Markdown missing root shows empty Task Source state, while diagnostics surface clearly across list, Map View, and Detail without crashing', async ($, on) => {
+  // 1. Missing root directory returns an empty list with no diagnostics: shown as empty, not failed.
+  let answer = tasks({})
+  const seen = engine(on, {
+    config: { structuredContent: LOCAL_CONFIGURED, isError: false },
+    tasks: () => answer,
+    detail: task =>
+      task === 'auth/02'
+        ? localDetailOf('auth/02', '阻塞无效的任务', {
+            diagnostics: [
+              { code: 'missing-blocker', task: 'auth/02', message: 'Unresolved Blocked by "99" on auth/02: no matching Task found' },
+            ],
+          })
+        : failed('broken-symlink', 'Local Markdown task directory .scratch is a broken symbolic link'),
+  })
+  await start($)
+  await seen.clock.settle()
+  let ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(ui)).toContain('Task Source 里还没有 Task。')
+  expect(await texts(ui)).not.toContain('✕ 读取 Task 失败')
+  await ui.unmount()
+
+  // 2. Duplicate-number collision with zero valid tasks still surfaces in both placements.
+  const collisionDiag = {
+    code: 'duplicate-task-number',
+    task: 'auth/01',
+    paths: ['.scratch/auth/issues/01-a.md', '.scratch/auth/issues/01-b.md'],
+    message: 'Duplicate task number for auth/01: .scratch/auth/issues/01-a.md, .scratch/auth/issues/01-b.md',
+  }
+  answer = tasks({ diagnostics: [collisionDiag] })
+  await seen.clock.advance(60_000)
+  for (const target of [PANE_TARGET, INLINE]) {
+    ui = await $.ui.mount({ ...target, surface: 'terminal' })
+    const joined = (await texts(ui)).join('')
+    expect(joined).toContain('▲ 解析诊断（1）')
+    expect(joined).toContain('编号碰撞')
+    expect(joined).toContain('01-a.md')
+    await ui.unmount()
+  }
+
+  // 3. Multiple diagnostics (>3) + ambiguous parent + invalid blocker surface in list, inline badge, Map View, and Detail.
+  const ambiguousDiag = {
+    code: 'ambiguous-parent',
+    task: 'auth/05',
+    paths: ['.scratch/auth/issues/05-unclear.md', '.scratch/auth/spec.md', '.scratch/auth/map.md'],
+    message: 'Cannot determine whether auth/05 belongs to auth/spec or auth/map; declare Parent or Type',
+  }
+  const missingBlockerDiag = {
+    code: 'missing-blocker',
+    task: 'auth/02',
+    paths: ['.scratch/auth/issues/02-broken.md'],
+    message: 'Unresolved Blocked by "99" on auth/02: no matching Task found',
+  }
+  const symlinkDiag = {
+    code: 'symlink-skipped',
+    paths: ['.scratch/auth/issues/09-link.md'],
+    message: 'Skipped symbolic link .scratch/auth/issues/09-link.md',
+  }
+  answer = tasks({
+    containers: [
+      localContainer('auth/spec', 'spec', '登录改造', ['auth/02'], { closed: 0, inProgress: 0, total: 1 }, {
+        diagnostics: [collisionDiag, ambiguousDiag],
+      }),
+    ],
+    ready: [localTask('auth/05', '归属不明任务', { diagnostics: [ambiguousDiag] })],
+    blocked: [localTask('auth/02', '阻塞无效的任务', { parentKey: 'auth/spec', diagnostics: [missingBlockerDiag] })],
+    diagnostics: [collisionDiag, ambiguousDiag, missingBlockerDiag, symlinkDiag],
+  })
+  await seen.clock.advance(60_000)
+
+  ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  const dockedLines = await texts(ui)
+  expect(dockedLines).toContain('▲ 解析诊断（4）')
+  expect(dockedLines).toContain('还有 1 条诊断')
+  expect((await ui.find({ key: 'task:auth/02' }))?.text).toMatch(/^□ auth\/02 +阻塞无效的任务 +阻塞引用无效$/)
+
+  // Map View shows the Spec's diagnostics under its card and labels invalid blocker in action bar.
+  await ui.press({ key: 'tab:map' })
+  expect((await texts(ui)).join('')).toContain('▲ 解析诊断（2）')
+  expect((await texts(ui)).join('')).toContain('归属不明')
+  expect(await texts(ui, 'Box')).toContain('auth/02   阻塞引用无效详情')
+
+  // Detail View shows Task diagnostics in full without crashing.
+  await ui.press({ key: 'task:auth/02' })
+  await seen.clock.settle()
+  const detailLines = await texts(ui)
+  expect(detailLines).toContain('解析诊断 1')
+  expect(detailLines.some(line => line.includes('阻塞引用无效') && line.includes('Unresolved Blocked by "99"'))).toBe(true)
+
+  // Detail read failure on local Markdown shows Chinese local error, not GitHub wording.
+  await ui.press({ key: 'back' })
+  await ui.press({ key: 'tab:tasks' })
+  await ui.press({ key: 'task:auth/05' })
+  await seen.clock.settle()
+  const failedDetail = await texts(ui)
+  expect(failedDetail).toContain('✕ 读取 auth/05 失败')
+  expect(failedDetail).toContain('本地 Markdown 任务目录 .scratch 是失效的符号链接。修复后按 r 重试。')
+  await ui.unmount()
+
+  // Inline mode shows warning badge on top row without breaking 4-row layout.
+  const inlineUi = await $.ui.mount({ ...INLINE, surface: 'terminal' })
+  await inlineUi.press({ key: 'back' })
+  expect((await texts(inlineUi)).join('')).toContain('▲ 4 诊断')
+  await inlineUi.unmount()
 })

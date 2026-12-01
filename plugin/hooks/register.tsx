@@ -24,11 +24,25 @@ import type {
   SkillsView,
   SkillTextView,
   Tab,
+  TaskFailure,
+  TaskKey,
   TaskList,
   TasksView,
   View,
 } from '../types'
-import { drawPane, sessionName } from './pane.tsx'
+import {
+  compareTaskKeys,
+  displayTaskKey,
+  drawPane,
+  formatTaskFailure,
+  normalizeTaskKey,
+  numericTaskKey,
+  parentKeyOf,
+  sessionName,
+  taskArg,
+  taskDisplayOf,
+  taskKeyOf,
+} from './pane.tsx'
 
 const PANE = 'matt-deck'
 const TITLE = 'Matt Deck'
@@ -71,11 +85,11 @@ const view = atom(
     checkedAt: 0,
     isUnanswered: false,
   } as View,
-  { shape: 'view-6' },
+  { shape: 'view-7' },
 )
 
 const nav = atom({ plugin: 'matt-deck', key: 'nav' } as const, { tab: 'tasks', filter: 'all', page: 0 } as Nav, {
-  shape: 'nav-2',
+  shape: 'nav-3',
 })
 
 const ask = atom({ plugin: 'matt-deck', key: 'ask' } as const, { isBusy: false, status: 'none' } as Ask, {
@@ -164,7 +178,7 @@ const textOf = (answer: { content: { text?: string }[] }) => answer.content.map(
 // closures. Replacing the object also retires reads still in flight.
 const freshUnlocks = () => ({
   previous: undefined as TaskList | undefined,
-  announced: new Set<number>(),
+  announced: new Set<TaskKey>(),
   started: 0,
   applied: 0,
 })
@@ -198,25 +212,26 @@ const announceClosed = async ($: EngineInterface, list: TaskList, watching: type
   if (before === undefined || !isPlaced) {
     return
   }
-  const wasOpen = new Set(allTasks(before).filter(task => task.isOpen).map(task => task.number))
+  const wasOpen = new Set(allTasks(before).filter(task => task.isOpen).map(taskKeyOf))
   const closed = allTasks(list)
-    .filter(task => !task.isOpen && wasOpen.has(task.number) && !watching.announced.has(task.number))
-    .sort((a, b) => a.number - b.number)
+    .filter(task => !task.isOpen && wasOpen.has(taskKeyOf(task)) && !watching.announced.has(taskKeyOf(task)))
+    .sort((a, b) => compareTaskKeys(taskKeyOf(a), taskKeyOf(b)))
   if (closed.length === 0) {
     return
   }
   for (const task of closed) {
-    watching.announced.add(task.number)
+    watching.announced.add(taskKeyOf(task))
   }
   // A newer toast can replace this Mod's previous one: one read, one toast.
   if (closed.length > 1) {
-    $.ui.toast(`◆ 成就已解锁  ${closed.map(task => `#${task.number}`).join(' ')}`)
+    $.ui.toast(`◆ 成就已解锁  ${closed.map(taskDisplayOf).join(' ')}`)
     return
   }
   const task = closed[0]!
-  const parent = list.containers.find(container => container.number === task.parent)
+  const parentKey = parentKeyOf(task)
+  const parent = parentKey === null ? undefined : list.containers.find(container => taskKeyOf(container) === parentKey)
   const progress = parent === undefined ? '' : `  ·  ${parent.progress.closed} / ${parent.progress.total}`
-  $.ui.toast(`◆ 成就已解锁  #${task.number} ${task.title}${progress}`)
+  $.ui.toast(`◆ 成就已解锁  ${taskDisplayOf(task)} ${task.title}${progress}`)
 }
 
 const loadConfig = async (
@@ -301,10 +316,10 @@ const loadTasks = async ($: EngineInterface, refresh: boolean) => {
 
 // Reads one Task's detail from the Deck service. A detail read before stays
 // in sight until the new read answers.
-const loadTask = async ($: EngineInterface, number: number) => {
+const loadTask = async ($: EngineInterface, task: TaskKey) => {
   await update($, view, current =>
-    current.details[number] === undefined
-      ? { ...current, details: { ...current.details, [number]: { status: 'loading' } as DetailView } }
+    current.details[task] === undefined
+      ? { ...current, details: { ...current.details, [task]: { status: 'loading' } as DetailView } }
       : current,
   )
   const deck = await $.mcp.connect('deck')
@@ -312,7 +327,8 @@ const loadTask = async ($: EngineInterface, number: number) => {
   if (!deck.isConnected) {
     answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
   } else {
-    const result = await $.mcp.call(deck.server, 'deck_task', { number })
+    const num = numericTaskKey(task)
+    const result = await $.mcp.call(deck.server, 'deck_task', num !== null ? { number: num } : { task })
     answer = result.isError
       ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
       : JSON.parse(result.content[0]!.text!)
@@ -321,7 +337,7 @@ const loadTask = async ($: EngineInterface, number: number) => {
   const detail: DetailView = answer.ok
     ? { status: 'loaded', task: answer.task, reports: answer.reports }
     : { status: 'failed', failure: answer.failure }
-  await update($, view, current => ({ ...current, details: { ...current.details, [number]: detail } }))
+  await update($, view, current => ({ ...current, details: { ...current.details, [task]: detail } }))
 }
 
 // Reads the skills of the Skill Source from the Deck service.
@@ -388,63 +404,97 @@ const implementCall = async ($: EngineInterface) => {
   return skills.status === 'loaded' ? skills.skills.find(skill => skill.name === IMPLEMENT)?.call : undefined
 }
 
-// Puts the Execute Prompt of the Task `number` in the prompt box, as the Deck
+// Formats local Markdown directory errors in Chinese for toast notices while
+// keeping other failure messages verbatim.
+const localFailureMessage = (failure: { kind: string; message: string }, config: ConfigView) => {
+  if (failure.kind === 'broken-symlink' || failure.kind === 'unreadable' || failure.kind === 'not-directory') {
+    return formatTaskFailure(
+      failure as TaskFailure,
+      config.status === 'configured' ? config.config.taskSource : undefined,
+    )
+  }
+
+  return failure.message
+}
+
+// Whether the first token of a local Markdown `/implement` call looks like a
+// path or Task Key attempt (so `no-reference` should warn the person instead
+// of staying silent as it does for ordinary prose).
+const looksLikeLocalRefAttempt = (reference: string) => {
+  const first = reference.trimStart()
+  if (first === '') {
+    return false
+  }
+  const quote = first[0] === '"' || first[0] === "'" ? first[0] : undefined
+  const token =
+    quote !== undefined
+      ? first.slice(1, first.indexOf(quote, 1) === -1 ? first.length : first.indexOf(quote, 1))
+      : first.slice(0, first.search(/\s|$/))
+
+  return token !== '' && /[\\/]|^\.|^~|^#|\.md$/i.test(token)
+}
+
+// Puts the Execute Prompt of the Task `task` in the prompt box, as the Deck
 // service writes it: the Skill Source's /implement on the Task, and the ask
 // to report the result and its Acceptance Evidence through deck_report.
-const executeTask = async ($: EngineInterface, number: number, surface: RenderSurface) => {
+const executeTask = async ($: EngineInterface, task: TaskKey, surface: RenderSurface) => {
+  const display = displayTaskKey(task)
   const deck = await $.mcp.connect('deck')
   let answer: DeckExecuteAnswer
   if (!deck.isConnected) {
     answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
   } else {
-    const result = await $.mcp.call(deck.server, 'deck_execute', { task: number })
+    const result = await $.mcp.call(deck.server, 'deck_execute', { task: taskArg(task) })
     answer = result.isError ? { ok: false, failure: { kind: 'failed', message: textOf(result) } } : JSON.parse(result.content[0]!.text!)
   }
   if (!answer.ok) {
+    const { config } = await read($, view)
     $.ui.toast(
       answer.failure.kind === 'unknown-skill'
-        ? `Skill Source 里没有 ${IMPLEMENT} 技能，不能预填执行 #${number}。`
-        : `不能预填执行 #${number}：${answer.failure.message}`,
+        ? `Skill Source 里没有 ${IMPLEMENT} 技能，不能预填执行 ${display}。`
+        : `不能预填执行 ${display}：${localFailureMessage(answer.failure, config)}`,
     )
     return
   }
   await prefill($, answer.prompt, surface)
 }
 
-// Puts the closeout check of the Spec `number` in the prompt box, as the
+// Puts the closeout check of the Spec `task` in the prompt box, as the
 // Deck service gives it with the list: a check for the person to decide on,
 // never a request to close the Spec.
-const closeoutSpec = async ($: EngineInterface, number: number, surface: RenderSurface) => {
+const closeoutSpec = async ($: EngineInterface, task: TaskKey, surface: RenderSurface) => {
   const { tasks } = await read($, view)
-  const spec = tasks.status === 'loading' ? undefined : tasks.list?.containers.find(task => task.number === number)
+  const spec = tasks.status === 'loading' ? undefined : tasks.list?.containers.find(each => taskKeyOf(each) === task)
   if (spec?.closeoutPrompt == null) {
-    $.ui.toast(`#${number} 当前不处于待收尾核对状态。`)
+    $.ui.toast(`${displayTaskKey(task)} 当前不处于待收尾核对状态。`)
     return
   }
   await prefill($, spec.closeoutPrompt, surface, 'k')
 }
 
-// Takes the Task `number` over from the Session `from`, as the person
+// Takes the Task `task` over from the Session `from`, as the person
 // confirmed, and puts its Execute Prompt in the prompt box. Where the prompt
 // could not follow, no /implement to call or a draft in the box, the
 // Occupancy stays where it is; so does one a third Session holds by now.
-const takeOverTask = async ($: EngineInterface, number: number, from: string, surface: RenderSurface) => {
+const takeOverTask = async ($: EngineInterface, task: TaskKey, from: string, surface: RenderSurface) => {
+  const display = displayTaskKey(task)
   if ((await implementCall($)) === undefined) {
-    $.ui.toast(`Skill Source 里没有 ${IMPLEMENT} 技能，没有接管 #${number}。`)
+    $.ui.toast(`Skill Source 里没有 ${IMPLEMENT} 技能，没有接管 ${display}。`)
     return
   }
   if ((await $.prompt.read()).text.trim() !== '') {
-    $.ui.toast(`输入框里已有草稿，没有接管 #${number}。清空后再接管。`)
+    $.ui.toast(`输入框里已有草稿，没有接管 ${display}。清空后再接管。`)
     return
   }
+  const { sessionId, config } = await read($, view)
   const deck = await $.mcp.connect('deck')
   let answer: DeckOccupyAnswer
   if (!deck.isConnected) {
     answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
   } else {
     const result = await $.mcp.call(deck.server, 'deck_occupy', {
-      session: (await read($, view)).sessionId,
-      task: number,
+      session: sessionId,
+      task: taskArg(task),
       takeOver: from,
     })
     answer = result.isError
@@ -452,33 +502,35 @@ const takeOverTask = async ($: EngineInterface, number: number, from: string, su
       : JSON.parse(result.content[0]!.text!)
   }
   if (!answer.ok) {
-    $.ui.toast(`#${number} 没有接管：${answer.failure.message}`)
+    $.ui.toast(`${display} 没有接管：${localFailureMessage(answer.failure, config)}`)
   } else if (!answer.occupied) {
-    $.ui.toast(`#${number} 已改由 ${sessionName(answer.occupantHost, answer.occupantShort, true)} 执行，没有接管。`)
+    $.ui.toast(`${display} 已改由 ${sessionName(answer.occupantHost, answer.occupantShort, true)} 执行，没有接管。`)
   } else {
-    await executeTask($, number, surface)
+    await executeTask($, task, surface)
   }
   await loadTasks($, false)
 }
 
-// Releases the Occupancy `session` holds of the Task `number`, this
+// Releases the Occupancy `session` holds of the Task `task`, this
 // Session's or an Orphaned one's, so that another Session can take it. One
 // that passed to another Session since stays.
-const releaseTask = async ($: EngineInterface, number: number, session: string) => {
+const releaseTask = async ($: EngineInterface, task: TaskKey, session: string) => {
+  const display = displayTaskKey(task)
+  const { config } = await read($, view)
   const deck = await $.mcp.connect('deck')
   let answer: DeckReleaseAnswer
   if (!deck.isConnected) {
     answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
   } else {
-    const result = await $.mcp.call(deck.server, 'deck_release', { task: number, session })
+    const result = await $.mcp.call(deck.server, 'deck_release', { task: taskArg(task), session })
     answer = result.isError
       ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
       : JSON.parse(result.content[0]!.text!)
   }
   if (!answer.ok) {
-    $.ui.toast(`#${number} 的 Occupancy 没有释放：${answer.failure.message}`)
+    $.ui.toast(`${display} 的 Occupancy 没有释放：${localFailureMessage(answer.failure, config)}`)
   } else if (!answer.released) {
-    $.ui.toast(`#${number} 的 Occupancy 已转给别的 Session，没有释放。`)
+    $.ui.toast(`${display} 的 Occupancy 已转给别的 Session，没有释放。`)
   }
   await loadTasks($, false)
 }
@@ -486,32 +538,52 @@ const releaseTask = async ($: EngineInterface, number: number, session: string) 
 // Records this Session's Occupancy of the Task the arguments of a sent
 // /implement, `reference`, refer to, and shows it: the Deck service reads
 // the reference, and occupies nothing where it refers to no Task, or to one
-// in a repository that is not the Task Source's. A Task another Session
-// holds stays with it, an Orphaned one too: the person is told.
+// in a repository that is not the Task Source's. On local Markdown, bare
+// numbers, stale paths and malformed path/key attempts warn clearly without
+// occupying. A Task another Session holds stays with it, an Orphaned one too:
+// the person is told.
 const occupyTask = async ($: EngineInterface, reference: string) => {
+  const { sessionId, config } = await read($, view)
+  const isLocal = config.status === 'configured' && config.config.taskSource.type === 'local-markdown'
   const deck = await $.mcp.connect('deck')
   let answer: DeckOccupyAnswer
   if (!deck.isConnected) {
     answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
   } else {
     const result = await $.mcp.call(deck.server, 'deck_occupy', {
-      session: (await read($, view)).sessionId,
+      session: sessionId,
       reference,
     })
     answer = result.isError
       ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
       : JSON.parse(result.content[0]!.text!)
   }
-  const number = answer.task
+  const taskKey = normalizeTaskKey(answer.task)
+  const display = taskKey === undefined ? undefined : displayTaskKey(taskKey)
+  const prefix = display === undefined ? '' : `${display} `
   if (!answer.ok && answer.failure.kind === 'no-reference') {
-    // A /implement on no Task: nothing to say.
+    if (/^Bare task number\b/i.test(answer.failure.message)) {
+      $.ui.toast('本地 Markdown 任务不支持裸编号，请使用 Workspace 相对路径或完整 Task Key（如 auth/01），没有登记 Occupancy。')
+    } else if (isLocal && looksLikeLocalRefAttempt(reference)) {
+      $.ui.toast('无法识别本地任务引用，请使用 Workspace 相对路径或完整 Task Key（如 auth/01），没有登记 Occupancy。')
+    }
+    // Otherwise a /implement on no Task: nothing to say.
   } else if (!answer.ok) {
-    $.ui.toast(`${number === undefined ? '' : `#${number} `}没有登记 Occupancy：${answer.failure.message}`)
+    const stalePath =
+      answer.failure.kind === 'not-open'
+        ? /^Path ("[^"]+") does not match any indexed Task\b/i.exec(answer.failure.message)
+        : null
+    if (stalePath !== null) {
+      $.ui.toast(`路径 ${stalePath[1]} 未匹配到当前索引的 Task（可能已过期或改名），按 r 刷新任务列表后重试，没有登记 Occupancy。`)
+    } else {
+      $.ui.toast(`${prefix}没有登记 Occupancy：${localFailureMessage(answer.failure, config)}`)
+    }
   } else if (!answer.occupied) {
+    const target = display ?? '该 Task'
     $.ui.toast(
       answer.isOrphaned
-        ? `#${number} 的 Session 已结束，本 Session 没有登记 Occupancy。在 Pane 里按 t 接管或 x 释放。`
-        : `#${number} 正由 ${sessionName(answer.occupantHost, answer.occupantShort, true)} 执行，本 Session 没有登记 Occupancy。`,
+        ? `${target} 的 Session 已结束，本 Session 没有登记 Occupancy。在 Pane 里按 t 接管或 x 释放。`
+        : `${target} 正由 ${sessionName(answer.occupantHost, answer.occupantShort, true)} 执行，本 Session 没有登记 Occupancy。`,
     )
   }
   await loadTasks($, false)
@@ -521,6 +593,7 @@ const occupyTask = async ($: EngineInterface, reference: string) => {
 // makes it now, with the Task Snapshot as it is now, and the Session runs it.
 // A turn begun while it was being made holds it again, to be made anew.
 const sendRequest = async ($: EngineInterface) => {
+  const { config } = await read($, view)
   const deck = await $.mcp.connect('deck')
   let answer: DeckAskAnswer
   if (!deck.isConnected) {
@@ -536,7 +609,7 @@ const sendRequest = async ($: EngineInterface) => {
     $.ui.toast(`“我现在该做什么”没有发出：${message}`)
   }
   if (!answer.ok) {
-    await notSent(answer.failure.message)
+    await notSent(localFailureMessage(answer.failure, config))
     return
   }
   const { requestId, command, args } = answer
@@ -909,8 +982,9 @@ export const register: Register = on => {
   // once: its detail is read again, off the event.
   on('tool.call', { tool: REPORT_TOOL }, async ($, e, next) => {
     const called = await next({ ...e, session: await $.session.id() })
-    if ((await read($, view)).details[e.task as number] !== undefined) {
-      $.clock.after(0, () => void loadTask($, e.task as number))
+    const task = normalizeTaskKey(e.task)
+    if (task !== undefined && (await read($, view)).details[task] !== undefined) {
+      $.clock.after(0, () => void loadTask($, task))
     }
 
     return called
@@ -1045,17 +1119,17 @@ export const register: Register = on => {
       showTab: tab => void showTab(tab),
       // Drills into a Task: from the list's row, which the focus goes back
       // to, or on from the detail shown.
-      openTask: number =>
+      openTask: task =>
         void (async () => {
           await update($, nav, current => ({
             ...current,
-            ...(current.detail === undefined ? { focus: `task:${number}` } : {}),
-            detail: { from: current.detail?.from ?? current.tab, path: [...(current.detail?.path ?? []), number] },
+            ...(current.detail === undefined ? { focus: `task:${task}` } : {}),
+            detail: { from: current.detail?.from ?? current.tab, path: [...(current.detail?.path ?? []), task] },
           }))
           if (isInline) {
             await $.ui.open(DETAIL_OPEN)
           }
-          await loadTask($, number)
+          await loadTask($, task)
         })(),
       // One step back: to the Task drilled through before, or to the list.
       back: () =>
@@ -1084,26 +1158,26 @@ export const register: Register = on => {
           await toList('skills', after.focus)
         })(),
       prefill: text => void prefill($, text, e.surface),
-      execute: number => void executeTask($, number, e.surface),
-      closeout: number => void closeoutSpec($, number, e.surface),
+      execute: task => void executeTask($, task, e.surface),
+      closeout: task => void closeoutSpec($, task, e.surface),
       // Asking to take over, the focus goes onto cancelling, so that enter
       // does not take it over; once it is answered, back onto the list's row.
-      askTakeOver: number =>
+      askTakeOver: task =>
         void (async () => {
-          await update($, nav, current => ({ ...current, takeover: number }))
+          await update($, nav, current => ({ ...current, takeover: task }))
           await moveFocus('takeover:cancel')
         })(),
-      takeOver: (number, from) =>
+      takeOver: (task, from) =>
         void (async () => {
           const after = await update($, nav, current => ({ ...current, takeover: undefined }))
-          await takeOverTask($, number, from, e.surface)
+          await takeOverTask($, task, from, e.surface)
           await backToRow(after)
         })(),
       cancelTakeOver: () =>
         void (async () => {
           await backToRow(await update($, nav, current => ({ ...current, takeover: undefined })))
         })(),
-      release: (number, session) => void releaseTask($, number, session),
+      release: (task, session) => void releaseTask($, task, session),
       cycleFilter: () =>
         void update($, nav, current => ({
           ...current,
@@ -1124,13 +1198,13 @@ export const register: Register = on => {
           }))
           await moveFocus(key)
         })(),
-      showMap: number =>
+      showMap: task =>
         void (async () => {
           const before = await read($, nav)
           await update($, nav, current => ({
             ...current,
             tab: 'map' as const,
-            map: number,
+            map: task,
             switching: false,
             mapPage: 0,
             detail: undefined,
