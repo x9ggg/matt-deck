@@ -7,6 +7,7 @@ import { readProjectConfig } from './config.ts'
 import type { ProjectConfig } from './config.ts'
 import { compareTaskKeys, displayTaskKey, numericKeysOf, numericTaskKey } from './keys.ts'
 import type { TaskKey } from './keys.ts'
+import { localMarkdown, localMarkdownBinding } from './local-markdown.ts'
 import type { NameSession, Occupant } from './occupancy.ts'
 
 export type { TaskKey } from './keys.ts'
@@ -46,6 +47,13 @@ export type SourceTask = {
   labels: string[]
   parent: TaskKey | null
   blockedBy: TaskKey[]
+  // True when the source parsed an unresolved, ambiguous, self-referencing, or
+  // colliding blocker so the open Task must stay blocked even with no valid
+  // blocker Task Key.
+  hasInvalidBlocker?: boolean
+  // True when a scope diagnostic (ambiguous dual-container attribution or
+  // duplicate-number collision) must suppress Pending Closeout on a Spec.
+  suppressPendingCloseout?: boolean
   diagnostics?: TaskDiagnostic[]
 }
 
@@ -66,16 +74,21 @@ export type SourceTaskDetail = {
   assignees: string[]
   url: string | null
   body: string
+  // Optional pre-sectioned description and acceptance criteria provided by a
+  // source whose single-pass parser already isolated metadata and comments.
+  parsed?: Pick<TaskDetail, 'description' | 'acceptance'>
   diagnostics?: TaskDiagnostic[]
 }
 
 // What a Task Source holds: its identity, which names it the same from every
 // Workspace sharing the same Task Source entity (or null when a configured
 // local Task Source root directory does not exist yet), all its Tasks, open
-// and closed, and any non-fatal source diagnostics.
+// and closed, optional project-configured triage waiting labels, and any
+// non-fatal source diagnostics.
 export type SourceRead = {
   identity: string | null
   tasks: SourceTask[]
+  waitingLabels?: string[]
   diagnostics?: TaskDiagnostic[]
 }
 
@@ -86,7 +99,15 @@ export type TaskSource = {
   readOne: (key: TaskKey) => Promise<SourceTaskDetail>
 }
 
-export type TaskSourceFailure = 'gh-missing' | 'unauthenticated' | 'offline' | 'no-repository' | 'failed'
+export type TaskSourceFailure =
+  | 'gh-missing'
+  | 'unauthenticated'
+  | 'offline'
+  | 'no-repository'
+  | 'broken-symlink'
+  | 'unreadable'
+  | 'not-directory'
+  | 'failed'
 
 export class TaskSourceError extends Error {
   kind: TaskSourceFailure
@@ -163,20 +184,24 @@ export type TaskList = {
 
 export type TaskListFailure = { ok: false; failure: { kind: TaskSourceFailure; message: string } }
 
-// Labels that keep an open Task out of "ready": it waits on a person.
+// Default labels that keep an open Task out of "ready": it waits on a person.
 const WAITING_LABELS = ['needs-triage', 'needs-info']
 
-const groupOf = (task: Task): Group => {
+const groupOf = (task: Task, waitingLabels: ReadonlySet<string>, hasInvalidBlocker: boolean): Group => {
   if (!task.isOpen) {
     return 'done'
   }
   // Execution Status comes from Occupancy alone: an occupied Task is in
-  // progress, blocked or not. A Task waiting on triage is no more startable
-  // than a blocked one, so it stands with them.
+  // progress, blocked or not. A Task waiting on triage or holding an invalid
+  // blocker diagnostic is no more startable than a blocked one.
   if (task.occupant !== null) {
     return 'inProgress'
   }
-  if (task.blockerKeys.length > 0 || task.labels.some(label => WAITING_LABELS.includes(label))) {
+  if (
+    task.blockerKeys.length > 0 ||
+    hasInvalidBlocker ||
+    task.labels.some(label => waitingLabels.has(label.toLowerCase()))
+  ) {
     return 'blocked'
   }
 
@@ -194,9 +219,14 @@ export const listTasks = (
   evidenced: ReadonlySet<TaskKey>,
   nameSession: NameSession,
 ): TaskList => {
+  const waitingLabels = new Set((source.waitingLabels ?? WAITING_LABELS).map(label => label.toLowerCase()))
   const read = [...source.tasks].sort((a, b) => compareTaskKeys(a.key, b.key))
   const isOpen = new Map(read.map(task => [task.key, task.isOpen]))
-  const tasks = read.map(({ blockedBy, updatedAt, body, diagnostics, ...task }) => {
+  const invalidBlockerKeys = new Set<TaskKey>()
+  const suppressedCloseoutKeys = new Set<TaskKey>()
+  const tasks = read.map(({ blockedBy, updatedAt, body, hasInvalidBlocker, suppressPendingCloseout, diagnostics, ...task }) => {
+    if (hasInvalidBlocker === true) invalidBlockerKeys.add(task.key)
+    if (suppressPendingCloseout === true) suppressedCloseoutKeys.add(task.key)
     const occupancy = task.isOpen ? occupants.get(task.key) : undefined
     const named = occupancy === undefined ? undefined : nameSession(occupancy.session, occupancy.host)
     // A parent the source does not hold makes no Spec.
@@ -235,6 +265,7 @@ export const listTasks = (
     return built
   })
 
+  const groupFor = (task: Task) => groupOf(task, waitingLabels, invalidBlockerKeys.has(task.key))
   const containers: Container[] = []
   const groups: Record<Group, Task[]> = { ready: [], inProgress: [], blocked: [], done: [] }
   for (const task of tasks) {
@@ -243,11 +274,16 @@ export const listTasks = (
     if (isContainer) {
       const progress = {
         closed: children.filter(child => !child.isOpen).length,
-        inProgress: children.filter(child => groupOf(child) === 'inProgress').length,
+        inProgress: children.filter(child => groupFor(child) === 'inProgress').length,
         total: children.length,
       }
       const kind: 'spec' | 'map' = task.kind === 'map' ? 'map' : 'spec'
-      const isPendingCloseout = kind === 'spec' && task.isOpen && progress.total > 0 && progress.closed === progress.total
+      const isPendingCloseout =
+        kind === 'spec' &&
+        task.isOpen &&
+        !suppressedCloseoutKeys.has(task.key) &&
+        progress.total > 0 &&
+        progress.closed === progress.total
       const childKeys = children.map(child => child.key)
       containers.push({
         ...task,
@@ -255,14 +291,14 @@ export const listTasks = (
         isExecutable: false,
         kind,
         isPendingCloseout,
-        group: groupOf(task),
+        group: groupFor(task),
         children: numericKeysOf(childKeys),
         childKeys,
         progress,
         closeoutPrompt: isPendingCloseout ? closeoutPrompt({ display: task.display, progress }) : null,
       })
     } else {
-      const group = groupOf(task)
+      const group = groupFor(task)
       groups[group].push({ ...task, kind: 'task', isExecutable: group === 'ready' || group === 'inProgress' })
     }
   }
@@ -293,7 +329,7 @@ const closeoutPrompt = ({ display, progress }: { display: string; progress: Cont
 
 // A Task as its detail shows it: the body split into the description and the
 // acceptance criteria, which are the body's checklist items.
-export type TaskDetail = Omit<SourceTaskDetail, 'identity' | 'body'> & {
+export type TaskDetail = Omit<SourceTaskDetail, 'identity' | 'body' | 'parsed'> & {
   description: string
   acceptance: { text: string; isChecked: boolean }[]
 }
@@ -311,9 +347,16 @@ const DRAWN_ELSEWHERE = /^(?:parent|blocked by|acceptance criteria)\b/i
 
 // The Task `key`, with the identity of the Task Source holding it.
 export const readTask = async (source: TaskSource, key: TaskKey): Promise<{ identity: string; task: TaskDetail }> => {
-  const { identity, body, ...task } = await source.readOne(key)
+  const { identity, body, parsed, diagnostics, ...task } = await source.readOne(key)
 
-  return { identity, task: { ...task, ...describe(body) } }
+  return {
+    identity,
+    task: {
+      ...task,
+      ...(parsed ?? describe(body)),
+      ...(diagnostics !== undefined && diagnostics.length > 0 ? { diagnostics } : {}),
+    },
+  }
 }
 
 // A body split into its description and its acceptance criteria.
@@ -954,6 +997,12 @@ export const selectTaskSource = async (
         binding: 'github-issues',
         source: githubIssues(workspace),
         settleMode: 'missing-or-closed',
+      }
+    case 'local-markdown':
+      return {
+        binding: await localMarkdownBinding(workspace, taskSource.path),
+        source: localMarkdown(workspace, taskSource.path),
+        settleMode: 'closed-only',
       }
   }
 }

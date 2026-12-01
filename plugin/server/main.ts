@@ -285,7 +285,13 @@ const tools = {
           const message = `${label} of ${repository} is not a Task of the Task Source, ${source.identity}`
           answer = { ok: false, ...named, failure: { kind: 'not-open', message } }
         } else if (source.identity === null || found === undefined || !found.isOpen) {
-          const message = found === undefined ? `the Task Source has no Task ${label}` : `${label} is closed`
+          const collision = source.diagnostics?.find(diag => diag.code === 'duplicate-task-number' && diag.task === task)
+          const message =
+            collision !== undefined
+              ? collision.message
+              : found === undefined
+                ? `the Task Source has no Task ${label}`
+                : `${label} is closed`
           answer = { ok: false, ...named, failure: { kind: 'not-open', message } }
         } else {
           const held = occupy(homedir(), source.identity, task, session, Date.now(), takeOver)
@@ -736,7 +742,7 @@ const tools = {
         config: {
           type: 'object',
           description:
-            '{ "taskSource": { "type": "github-issues" }, "skillSource": { "type": "directory", "path": "..." } | { "type": "plugin", "name": "..." } }',
+            '{ "taskSource": { "type": "github-issues" } | { "type": "local-markdown", "path": "<relative path>" }, "skillSource": { "type": "directory", "path": "..." } | { "type": "plugin", "name": "..." } }',
         },
         replace: { type: 'boolean', description: 'Overwrite an existing config; only after the user agreed.' },
       },

@@ -25,8 +25,9 @@ const inspectTasks = async (
   }
   const occupants = readOccupancies(home, source.identity, Date.now())
   const open = new Set(source.tasks.filter(task => task.isOpen).map(task => task.key))
+  const closed = new Set(source.tasks.filter(task => !task.isOpen).map(task => task.key))
   const occupancies = [...occupants]
-    .filter(([task]) => open.has(task))
+    .filter(([task]) => (selected.settleMode === 'closed-only' ? !closed.has(task) : open.has(task)))
     .map(([task, { session, host, isOrphaned }]) => {
       const named = nameSession(session, host)
       return { task: numericTaskKey(task) ?? task, session, sessionHost: named.host, sessionShort: named.short, isOrphaned }

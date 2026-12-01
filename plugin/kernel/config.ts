@@ -1,10 +1,12 @@
 // Task kernel: reading and writing the project config. Host-agnostic: it knows a
 // workspace directory and nothing about who asks.
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
+
+export type TaskSourceConfig = { type: 'github-issues' } | { type: 'local-markdown'; path: string }
 
 export type ProjectConfig = {
-  taskSource: { type: 'github-issues' }
+  taskSource: TaskSourceConfig
   skillSource: { type: 'directory'; path: string } | { type: 'plugin'; name: string }
 }
 
@@ -14,11 +16,40 @@ export type ProjectConfigResult =
 
 const CONFIG_PATH = '.matt-deck/config.json'
 
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/
+const WINDOWS_DRIVE = /^[A-Za-z]:/
+
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === 'string' && value !== ''
+
+// Validates and normalizes a local-markdown Task Source path (ADR-0007): a
+// relative POSIX path inside the Workspace, rejecting empty/whitespace strings,
+// control characters, backslashes, Windows drive prefixes, absolute paths,
+// home shorthands (`~`), and `.` or `..` segments.
+export const normalizeLocalMarkdownPath = (value: unknown): string | undefined => {
+  if (typeof value !== 'string' || value === '' || value.trim() !== value) {
+    return undefined
+  }
+  if (CONTROL_CHARS.test(value) || value.includes('\\') || WINDOWS_DRIVE.test(value)) {
+    return undefined
+  }
+  if (isAbsolute(value) || value.startsWith('/') || value.startsWith('~')) {
+    return undefined
+  }
+  const stripped = value.replace(/\/+$/, '')
+  if (stripped === '') {
+    return undefined
+  }
+  const segments = stripped.split('/')
+  if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) {
+    return undefined
+  }
+
+  return segments.join('/')
+}
 
 // Why the config is malformed, or undefined when it is well formed.
 const problemOf = (value: unknown): string | undefined => {
@@ -26,8 +57,15 @@ const problemOf = (value: unknown): string | undefined => {
     return 'it must be a JSON object'
   }
   const { taskSource, skillSource } = value
-  if (!isObject(taskSource) || taskSource.type !== 'github-issues') {
-    return 'taskSource.type must be "github-issues"'
+  if (!isObject(taskSource)) {
+    return 'taskSource must be { "type": "github-issues" } or { "type": "local-markdown", "path": "<relative path>" }'
+  }
+  if (taskSource.type === 'local-markdown') {
+    if (normalizeLocalMarkdownPath(taskSource.path) === undefined) {
+      return 'taskSource.path must be a relative path under the workspace (not empty, absolute, "~", ".", or "..")'
+    }
+  } else if (taskSource.type !== 'github-issues') {
+    return 'taskSource.type must be "github-issues" or "local-markdown"'
   }
   if (isObject(skillSource) && skillSource.type === 'directory' && isNonEmptyString(skillSource.path)) {
     return undefined
@@ -38,6 +76,17 @@ const problemOf = (value: unknown): string | undefined => {
 
   return 'skillSource must be { "type": "directory", "path": "..." } or { "type": "plugin", "name": "..." }'
 }
+
+const canonicalConfigOf = (value: ProjectConfig): ProjectConfig => ({
+  taskSource:
+    value.taskSource.type === 'local-markdown'
+      ? { type: 'local-markdown', path: normalizeLocalMarkdownPath(value.taskSource.path)! }
+      : { type: 'github-issues' },
+  skillSource:
+    value.skillSource.type === 'directory'
+      ? { type: 'directory', path: value.skillSource.path }
+      : { type: 'plugin', name: value.skillSource.name },
+})
 
 // Throws when the config exists but is malformed.
 export const readProjectConfig = async (workspace: string): Promise<ProjectConfigResult> => {
@@ -62,7 +111,7 @@ export const readProjectConfig = async (workspace: string): Promise<ProjectConfi
     throw new Error(`${CONFIG_PATH} is malformed: ${problem}`)
   }
 
-  return { configured: true, workspace, config: value as ProjectConfig }
+  return { configured: true, workspace, config: canonicalConfigOf(value as ProjectConfig) }
 }
 
 // Writes the project config, making the workspace a Configured Project: of
@@ -75,12 +124,7 @@ export const writeProjectConfig = async (workspace: string, value: unknown, repl
   if (problem !== undefined) {
     throw new Error(`Not written, the config is malformed: ${problem}`)
   }
-  const { skillSource } = value as ProjectConfig
-  const config: ProjectConfig = {
-    taskSource: { type: 'github-issues' },
-    skillSource:
-      skillSource.type === 'directory' ? { type: 'directory', path: skillSource.path } : { type: 'plugin', name: skillSource.name },
-  }
+  const config = canonicalConfigOf(value as ProjectConfig)
   const path = join(workspace, CONFIG_PATH)
   await mkdir(dirname(path), { recursive: true })
   try {

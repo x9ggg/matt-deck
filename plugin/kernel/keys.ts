@@ -87,28 +87,38 @@ const scopedParts = (key: TaskKey): [string, string] | null => {
 }
 
 // Stable total order for Task Keys: numeric keys by value (2 before 10),
-// scoped keys by scope then container (spec, map) then natural number (02
-// before 10 before 100), and code-point order as fallback.
+// then scoped keys by scope, container (spec, map), natural number (02 before
+// 10 before 100) and other item names, then fallback strings by code point.
 export const compareTaskKeys = (a: TaskKey, b: TaskKey): number => {
   if (a === b) return 0
   const numA = numericTaskKey(a)
   const numB = numericTaskKey(b)
-  if (numA !== null && numB !== null) return numA - numB
+  if (numA !== null || numB !== null) {
+    if (numA !== null && numB !== null) return numA - numB
+    return numA !== null ? -1 : 1
+  }
   const scopeA = scopedParts(a)
   const scopeB = scopedParts(b)
-  if (scopeA !== null && scopeB !== null) {
-    if (scopeA[0] !== scopeB[0]) return scopeA[0] < scopeB[0] ? -1 : 1
-    const itemA = scopeA[1]
-    const itemB = scopeB[1]
-    const rankA = SCOPED_ITEM_RANK[itemA]
-    const rankB = SCOPED_ITEM_RANK[itemB]
-    if (rankA !== undefined && rankB !== undefined) return rankA - rankB
-    if (rankA !== undefined) return -1
-    if (rankB !== undefined) return 1
-    const nA = /^\d+$/.test(itemA) ? Number(itemA) : null
-    const nB = /^\d+$/.test(itemB) ? Number(itemB) : null
-    if (nA !== null && nB !== null && nA !== nB) return nA - nB
-    return itemA < itemB ? -1 : 1
+  if (scopeA !== null || scopeB !== null) {
+    if (scopeA !== null && scopeB !== null) {
+      if (scopeA[0] !== scopeB[0]) return scopeA[0] < scopeB[0] ? -1 : 1
+      const itemA = scopeA[1]
+      const itemB = scopeB[1]
+      const rankA = SCOPED_ITEM_RANK[itemA]
+      const rankB = SCOPED_ITEM_RANK[itemB]
+      if (rankA !== undefined && rankB !== undefined) return rankA - rankB
+      if (rankA !== undefined) return -1
+      if (rankB !== undefined) return 1
+      const nA = /^\d+$/.test(itemA) ? Number(itemA) : null
+      const nB = /^\d+$/.test(itemB) ? Number(itemB) : null
+      if (nA !== null || nB !== null) {
+        if (nA !== null && nB !== null && nA !== nB) return nA - nB
+        if (nA !== null && nB !== null) return itemA < itemB ? -1 : 1
+        return nA !== null ? -1 : 1
+      }
+      return itemA < itemB ? -1 : 1
+    }
+    return scopeA !== null ? -1 : 1
   }
   return a < b ? -1 : 1
 }
