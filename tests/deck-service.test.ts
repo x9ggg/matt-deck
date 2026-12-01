@@ -2007,13 +2007,20 @@ test('deck_tasks groups the Tasks of the Task Source', async t => {
   // The latest closed first.
   assert.deepEqual(numbers(groups.done), [15, 2])
   assert.deepEqual(groups.blocked[0], {
+    key: '5',
+    display: '#5',
     number: 5,
+    kind: 'task',
+    location: { kind: 'url', url: 'https://github.com/acme/shop/issues/5' },
     title: 'Task 5',
     isOpen: true,
     labels: ['ready-for-agent'],
     parent: null,
+    parentKey: null,
     blockers: [3],
+    blockerKeys: ['3'],
     blockedBy: [3],
+    blockedByKeys: ['3'],
     closedAt: null,
     occupant: null,
     occupantHost: null,
@@ -3508,7 +3515,11 @@ test('deck_task reads one Task with its description and its acceptance criteria 
   assert.deepEqual(result.structuredContent, {
     ok: true,
     task: {
+      key: '9',
+      display: '#9',
       number: 9,
+      kind: 'task',
+      location: { kind: 'url', url: 'https://github.com/acme/shop/issues/9' },
       title: '推荐：我现在该做什么',
       isOpen: true,
       closedAt: null,
@@ -8662,4 +8673,355 @@ process.stdout.write(readFileSync(join(process.env.FAKE_GH_DIR, 'raw.txt'), 'utf
     assert.equal(result.structuredContent.failure.kind, 'failed', item.name)
     assert.match(result.structuredContent.failure.message, item.match, item.name)
   }
+})
+
+
+test('deck_tasks, deck_map and deck_task emit canonical Task Keys, explicit kinds and typed URL locations while preserving GitHub integer fields', async t => {
+  const gh = await fakeGh()
+  await gh.issues([
+    { ...issue({ number: 1, title: '规格' }), url: 'https://github.example.com/acme/shop/issues/1' },
+    { ...issue({ number: 2, parent: 1 }), url: 'https://github.example.com/acme/shop/issues/2' },
+    { ...issue({ number: 3, parent: 1, blockedBy: [2] }) },
+    { ...issue({ number: 10, labels: ['wayfinder:map'] }) },
+  ])
+  const deck = startDeck(await configured(), gh.env)
+  t.after(deck.stop)
+
+  const mapped = (await deck.callTool('deck_map', { session: 'session-a' })).structuredContent
+  const spec = mapped.containers.find((each: any) => each.key === '1')
+  const map = mapped.containers.find((each: any) => each.key === '10')
+  const ready = mapped.groups.ready[0]
+  const blocked = mapped.groups.blocked[0]
+  const specView = mapped.maps.find((each: any) => each.key === '1')
+
+  assert.deepEqual(
+    {
+      key: spec.key,
+      display: spec.display,
+      number: spec.number,
+      kind: spec.kind,
+      location: spec.location,
+      children: spec.children,
+      childKeys: spec.childKeys,
+    },
+    {
+      key: '1',
+      display: '#1',
+      number: 1,
+      kind: 'spec',
+      location: { kind: 'url', url: 'https://github.example.com/acme/shop/issues/1' },
+      children: [2, 3],
+      childKeys: ['2', '3'],
+    },
+  )
+  assert.deepEqual(
+    { key: map.key, display: map.display, kind: map.kind, location: map.location, childKeys: map.childKeys },
+    {
+      key: '10',
+      display: '#10',
+      kind: 'map',
+      location: { kind: 'url', url: 'https://github.com/acme/shop/issues/10' },
+      childKeys: [],
+    },
+  )
+  assert.deepEqual(
+    {
+      key: ready.key,
+      display: ready.display,
+      kind: ready.kind,
+      location: ready.location,
+      parent: ready.parent,
+      parentKey: ready.parentKey,
+    },
+    {
+      key: '2',
+      display: '#2',
+      kind: 'task',
+      location: { kind: 'url', url: 'https://github.example.com/acme/shop/issues/2' },
+      parent: 1,
+      parentKey: '1',
+    },
+  )
+  assert.deepEqual(
+    { blockers: blocked.blockers, blockerKeys: blocked.blockerKeys, blockedBy: blocked.blockedBy, blockedByKeys: blocked.blockedByKeys },
+    { blockers: [2], blockerKeys: ['2'], blockedBy: [2], blockedByKeys: ['2'] },
+  )
+  assert.deepEqual(
+    specView.wall.map((card: any) => ({
+      key: card.key,
+      kind: card.kind,
+      location: card.location,
+      blocking: card.blocking,
+      blockingKeys: card.blockingKeys,
+    })),
+    [
+      {
+        key: '2',
+        kind: 'task',
+        location: { kind: 'url', url: 'https://github.example.com/acme/shop/issues/2' },
+        blocking: [3],
+        blockingKeys: ['3'],
+      },
+      {
+        key: '3',
+        kind: 'task',
+        location: { kind: 'url', url: 'https://github.com/acme/shop/issues/3' },
+        blocking: [],
+        blockingKeys: [],
+      },
+    ],
+  )
+
+  // Malformed GraphQL issue URLs wrap as TaskSourceError.
+  await gh.issues([{ ...issue({ number: 1 }), url: 'file:///acme/shop/issues/1' }])
+  const badUrl = await deck.callTool('deck_tasks', { refresh: true })
+  assert.equal(badUrl.isError, false)
+  assert.equal(badUrl.structuredContent.ok, false)
+  assert.equal(badUrl.structuredContent.failure.kind, 'failed')
+  assert.match(badUrl.structuredContent.failure.message, /unsupported scheme/i)
+})
+
+test('MCP tools accept canonical string Task Keys alongside GitHub integers and route GitHub persistence strictly to integer SQLite tables', async t => {
+  const { dir, user } = await withSkillSource({ type: 'directory', path: '~/.claude/skills' })
+  await skillFile(join(user, '.claude', 'skills'), 'implement', '开始做一个 Task。')
+  const gh = await fakeGh()
+  await gh.issues([issue({ number: 3 })])
+  const deck = startDeck(dir, { ...gh.env, HOME: user })
+  t.after(deck.stop)
+
+  const occupied = await deck.callTool('deck_occupy', { session: 'session-a', task: '3' })
+  const executed = await deck.callTool('deck_execute', { task: '3' })
+  const reported = await deck.callTool('deck_report', {
+    session: 'session-a',
+    task: '3',
+    result: '通过字符串 Task Key 汇报。',
+    evidence: [{ text: '测试通过', source: 'npm test' }],
+  })
+  const recommendedStr = await deck.callTool('deck_recommend', {
+    requestId: 'req-num-str',
+    task: '3',
+    nextStep: '继续。',
+    skill: '/tdd',
+    reason: '可执行。',
+    blockers: '',
+  })
+  const recommendedLocal = await deck.callTool('deck_recommend', {
+    requestId: 'req-scoped',
+    task: 'auth/01',
+    nextStep: '开始认证任务。',
+    skill: '/tdd',
+    reason: '首个可执行任务。',
+    blockers: '',
+  })
+
+  assert.equal(occupied.structuredContent.ok, true)
+  assert.equal(occupied.structuredContent.occupied, true)
+  assert.equal(executed.structuredContent.ok, true)
+  assert.match(executed.structuredContent.prompt, /^\/implement #3\n/)
+  assert.deepEqual(reported.structuredContent, { ok: true })
+  assert.equal(recommendedStr.isError, false)
+  assert.equal(recommendedLocal.isError, false)
+
+  // Recommendations normalize numeric string keys for GitHub compatibility and
+  // preserve scoped Task Keys verbatim.
+  assert.equal((await deck.callTool('deck_recommendation', { requestId: 'req-num-str' })).structuredContent.recommendation.task, 3)
+  assert.equal((await deck.callTool('deck_recommendation', { requestId: 'req-scoped' })).structuredContent.recommendation.task, 'auth/01')
+
+  // GitHub numeric string keys persist into legacy integer SQLite tables,
+  // leaving text-key tables untouched so older processes see the exact rows.
+  const db = new DatabaseSync(join(user, '.matt-deck', 'deck.sqlite'), { readOnly: true })
+  t.after(() => db.close())
+  const rowsOf = (sql: string) => db.prepare(sql).all().map(row => ({ ...row }))
+  assert.deepEqual(rowsOf('SELECT source, task, typeof(task) AS kind FROM occupancies'), [
+    { source: thisRepository, task: 3, kind: 'integer' },
+  ])
+  assert.deepEqual(rowsOf('SELECT * FROM task_occupancies'), [])
+  assert.deepEqual(rowsOf('SELECT source, task, typeof(task) AS kind FROM reports'), [
+    { source: thisRepository, task: 3, kind: 'integer' },
+  ])
+  assert.deepEqual(rowsOf('SELECT * FROM task_reports'), [])
+
+  // deck_task accepts task as string or integer as well as legacy number, and
+  // rejects non-canonical keys or passing both.
+  await gh.answer({ stdout: viewed({ number: 3, labels: ['wayfinder:map'] }) })
+  const byTaskStr = await deck.callTool('deck_task', { task: '3' })
+  const byTaskInt = await deck.callTool('deck_task', { task: 3 })
+  const byNumber = await deck.callTool('deck_task', { number: 3 })
+  assert.deepEqual(byTaskStr.structuredContent, byNumber.structuredContent)
+  assert.deepEqual(byTaskInt.structuredContent, byNumber.structuredContent)
+  assert.equal(byTaskStr.structuredContent.task.kind, 'map')
+  assert.equal(byTaskStr.structuredContent.reports.length, 1)
+
+  const callsBeforeNonNumeric = (await gh.calls()).length
+  const localOnGh = await deck.callTool('deck_task', { task: 'auth/01' })
+  assert.equal(localOnGh.isError, false)
+  assert.equal(localOnGh.structuredContent.ok, false)
+  assert.equal(localOnGh.structuredContent.failure.kind, 'failed')
+  assert.equal((await gh.calls()).length, callsBeforeNonNumeric)
+
+  const malformed = await Promise.all([
+    deck.callTool('deck_task', { number: 3, task: '3' }),
+    deck.callTool('deck_task', { task: '#3' }),
+    deck.callTool('deck_task', { task: '03' }),
+    deck.callTool('deck_task', { task: 'auth/1' }),
+    deck.callTool('deck_occupy', { session: 'session-a', task: '03' }),
+    deck.callTool('deck_release', { session: 'session-a', task: 'auth/1' }),
+    deck.callTool('deck_execute', { task: '.scratch/auth/issues/01-login.md' }),
+    deck.callTool('deck_report', { session: 'session-a', task: '../01', result: 'x', evidence: [] }),
+    deck.callTool('deck_recommend', { requestId: 'bad', task: '01', nextStep: '', skill: '', reason: '', blockers: '' }),
+  ])
+  assert.deepEqual(
+    malformed.map(result => result.isError),
+    malformed.map(() => true),
+  )
+
+  const released = await deck.callTool('deck_release', { session: 'session-a', task: '3' })
+  assert.deepEqual(released.structuredContent, { ok: true, released: true })
+  assert.deepEqual(db.prepare('SELECT * FROM occupancies').all(), [])
+})
+
+test('Deck service tools select the Task Source from project config and refuse unconfigured workspaces without invoking gh', async t => {
+  const dir = await workspace()
+  const gh = await fakeGh()
+  await gh.issues([issue({ number: 3 })])
+  const deck = startDeck(dir, { ...gh.env, HOME: await home() })
+  t.after(deck.stop)
+
+  const calls = await Promise.all([
+    deck.callTool('deck_tasks'),
+    deck.callTool('deck_map', { session: 'session-a' }),
+    deck.callTool('deck_task', { number: 3 }),
+    deck.callTool('deck_occupy', { session: 'session-a', task: 3 }),
+    deck.callTool('deck_release', { session: 'session-a', task: 3 }),
+    deck.callTool('deck_report', { session: 'session-a', task: 3, result: 'done', evidence: [] }),
+  ])
+
+  for (const result of calls) {
+    assert.equal(result.isError, true)
+    assert.match(result.content[0].text, /not a Configured Project/)
+  }
+  assert.deepEqual(await gh.calls(), [])
+})
+
+test('switching project config or source identity mid-flight prevents late reads from poisoning cache or writing reports to the wrong source', { timeout: 10_000 }, async t => {
+  const dir = await configured()
+  const user = await home()
+  const ghDir = await realpath(await mkdtemp(join(tmpdir(), 'deck-gh-switch-')))
+  const pageOf = (repo: string, nodes: object[]) => [
+    {
+      data: {
+        repository: { nameWithOwner: repo, issues: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } },
+      },
+    },
+  ]
+  const scriptPath = join(ghDir, 'gh-switch.mjs')
+  await writeFile(
+    scriptPath,
+    `import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const dir = process.env.FAKE_GH_DIR
+const countFile = join(dir, 'count')
+const index = existsSync(countFile) ? Number(readFileSync(countFile, 'utf8')) + 1 : 1
+writeFileSync(countFile, String(index))
+writeFileSync(join(dir, 'started-' + index), '')
+
+const waitFile = join(dir, 'wait-' + index)
+const releaseFile = join(dir, 'release-' + index)
+if (existsSync(waitFile)) {
+  const deadline = Date.now() + 5000
+  while (!existsSync(releaseFile) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
+const answer = JSON.parse(readFileSync(join(dir, 'answer-' + index + '.json'), 'utf8'))
+if (answer.stdout !== undefined) process.stdout.write(JSON.stringify(answer.stdout))
+if (answer.stderr !== undefined) process.stderr.write(answer.stderr)
+process.exitCode = answer.exitCode ?? 0
+`,
+  )
+  await writeFile(join(ghDir, 'gh'), `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, { mode: 0o755 })
+  const waitFor = async (file: string) => {
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline) {
+      try {
+        await readFile(file)
+        return
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    throw new Error(`Timed out waiting for ${file}`)
+  }
+
+  // Scenario 1: Call 1 starts slow on acme/shop; while in flight, config is
+  // rewritten via deck_write_config (invalidating cache/identity) and Call 2
+  // fails offline. Late Call 1 must NOT poison knownIdentity with acme/shop.
+  await writeFile(join(ghDir, 'wait-1'), '')
+  await writeFile(join(ghDir, 'answer-1.json'), JSON.stringify({ stdout: pageOf('acme/shop', [issue({ number: 3 })]) }))
+  await writeFile(join(ghDir, 'answer-2.json'), JSON.stringify({ exitCode: 1, stderr: 'error connecting to api.github.com\n' }))
+  await writeFile(join(ghDir, 'answer-3.json'), JSON.stringify({ exitCode: 1, stderr: 'error connecting to api.github.com\n' }))
+
+  const deck = startDeck(dir, { HOME: user, PATH: ghDir, FAKE_GH_DIR: ghDir })
+  t.after(deck.stop)
+
+  const slowOld = deck.callTool('deck_tasks')
+  await waitFor(join(ghDir, 'started-1'))
+  const rewritten = await deck.callTool('deck_write_config', {
+    config: { taskSource: { type: 'github-issues' }, skillSource: { type: 'directory', path: '~/.agents/skills' } },
+    replace: true,
+  })
+  assert.equal(rewritten.isError, false)
+  const offlineRefresh = await deck.callTool('deck_tasks')
+  assert.equal(offlineRefresh.structuredContent.ok, false)
+  assert.equal(offlineRefresh.structuredContent.failure.kind, 'offline')
+
+  await writeFile(join(ghDir, 'release-1'), '')
+  await slowOld
+
+  // Because knownIdentity was NOT poisoned by late Call 1, deck_report tries to
+  // resolve the current source and fails offline instead of writing to acme/shop.
+  const reportWhileOffline = await deck.callTool('deck_report', {
+    session: 'session-a',
+    task: 3,
+    result: '不应写入旧源',
+    evidence: [],
+  })
+  assert.equal(reportWhileOffline.structuredContent.ok, false)
+  assert.equal(reportWhileOffline.structuredContent.failure.kind, 'offline')
+
+  // Scenario 2: Call 4 starts slow on acme/shop; Call 5 refreshes and settles
+  // acme/other. Late Call 4 neither overwrites cache nor diverts deck_report.
+  await writeFile(join(ghDir, 'wait-4'), '')
+  await writeFile(join(ghDir, 'answer-4.json'), JSON.stringify({ stdout: pageOf('acme/shop', [issue({ number: 3 })]) }))
+  await writeFile(join(ghDir, 'answer-5.json'), JSON.stringify({ stdout: pageOf('acme/other', [issue({ number: 7 })]) }))
+
+  const slowShop = deck.callTool('deck_tasks', { refresh: true })
+  await waitFor(join(ghDir, 'started-4'))
+  const freshOther = await deck.callTool('deck_tasks', { refresh: true })
+  assert.deepEqual(numbers(freshOther.structuredContent.groups.ready), [7])
+
+  await writeFile(join(ghDir, 'release-4'), '')
+  await slowShop
+
+  // Cache still serves acme/other (#7), and deck_report attributes to acme/other.
+  const cached = await deck.callTool('deck_tasks')
+  assert.deepEqual(numbers(cached.structuredContent.groups.ready), [7])
+
+  const reported = await deck.callTool('deck_report', {
+    session: 'session-a',
+    task: 7,
+    result: '写入新源',
+    evidence: [],
+  })
+  assert.deepEqual(reported.structuredContent, { ok: true })
+
+  const db = new DatabaseSync(join(user, '.matt-deck', 'deck.sqlite'), { readOnly: true })
+  t.after(() => db.close())
+  assert.deepEqual(
+    db
+      .prepare('SELECT source, task, result FROM reports')
+      .all()
+      .map(row => ({ ...row })),
+    [{ source: 'acme/other', task: 7, result: '写入新源' }],
+  )
 })

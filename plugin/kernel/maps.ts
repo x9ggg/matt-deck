@@ -1,13 +1,15 @@
 // Map View kernel: each Spec and Map of a list of Tasks, with what its Map
 // View shows, in the order it shows it. Host-agnostic, like the Task kernel:
 // the Session asking is an id, nothing more.
+import { compareTaskKeys, numericKeysOf } from './keys.ts'
+import type { TaskKey } from './keys.ts'
 import { describedLines } from './tasks.ts'
 import type { Container, Group, SourceRead, Task, TaskList } from './tasks.ts'
 
 // A Child Task on a Map View's wall, as the list has it, in the group it
 // stands in, with when it was last updated and the open Tasks it blocks,
-// in the Spec or Map or not, by number.
-export type WallCard = Task & { group: Group; updatedAt: string; blocking: number[] }
+// in the Spec or Map or not, by Task Key (and by number for GitHub Issues).
+export type WallCard = Task & { group: Group; updatedAt: string; blocking: number[]; blockingKeys: TaskKey[] }
 
 // A Spec or Map with its goal, the first sentence of the first paragraph of
 // text in its body or null, and its Child Tasks in the order its wall shows
@@ -209,7 +211,7 @@ const asText = (paragraph: string) => {
 // Every Spec and Map of `list`, a read of `source`, open ones first, as the
 // Session `session` sees them.
 export const mapViews = (list: TaskList, source: SourceRead, session: string): MapView[] => {
-  const read = new Map(source.tasks.map(task => [task.number, task]))
+  const read = new Map(source.tasks.map(task => [task.key, task]))
   // Every Task where it stands, a Spec or Map too.
   const placed: { task: Task; group: Group }[] = [
     ...list.containers.map(container => ({ task: container, group: container.group })),
@@ -221,41 +223,46 @@ export const mapViews = (list: TaskList, source: SourceRead, session: string): M
 
   const viewOf = (container: Container): MapView => {
     const cards = placed
-      .filter(({ task }) => task.parent === container.number)
-      .map(({ task, group }): WallCard => ({
-        ...task,
-        group,
-        updatedAt: read.get(task.number)!.updatedAt,
+      .filter(({ task }) => task.parentKey === container.key)
+      .map(({ task, group }): WallCard => {
         // A closed Task blocks nothing, so only open Tasks name it a blocker.
-        blocking: placed
-          .filter(other => other.task.blockers.includes(task.number))
-          .map(other => other.task.number)
-          .sort((a, b) => a - b),
-      }))
+        const blockingKeys = placed
+          .filter(other => other.task.blockerKeys.includes(task.key))
+          .map(other => other.task.key)
+          .sort(compareTaskKeys)
+
+        return {
+          ...task,
+          group,
+          updatedAt: read.get(task.key)!.updatedAt,
+          blocking: numericKeysOf(blockingKeys),
+          blockingKeys,
+        }
+      })
       // In a group as the list has them, closed ones by when, the last first.
       .sort(
         (a, b) =>
           rank(a) - rank(b) ||
           (b.closedAt ?? '').localeCompare(a.closedAt ?? '') ||
-          a.number - b.number,
+          compareTaskKeys(a.key, b.key),
       )
     // Blocked, each blocker on the wall before the Tasks it blocks. A loop
     // of Blocking Edges, which the Task Source does not forbid, is cut where
     // it is first reached.
     const blocked = cards.filter(card => card.group === 'blocked')
     const ordered: WallCard[] = []
-    const reached = new Set<number>()
+    const reached = new Set<TaskKey>()
     const place = (card: WallCard) => {
-      if (reached.has(card.number)) return
-      reached.add(card.number)
-      blocked.filter(other => card.blockers.includes(other.number)).forEach(place)
+      if (reached.has(card.key)) return
+      reached.add(card.key)
+      blocked.filter(other => card.blockerKeys.includes(other.key)).forEach(place)
       ordered.push(card)
     }
     blocked.forEach(place)
 
     return {
       ...container,
-      goal: goalOf(read.get(container.number)!.body),
+      goal: goalOf(read.get(container.key)!.body),
       wall: GROUPS.flatMap(group => (group === 'blocked' ? ordered : cards.filter(card => card.group === group))),
     }
   }

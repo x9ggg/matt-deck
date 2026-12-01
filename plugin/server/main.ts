@@ -11,16 +11,17 @@ import { dirname, join } from 'node:path'
 import { readProjectConfig, writeProjectConfig } from '../kernel/config.ts'
 import { hookReceivedAt, receiveHookCall } from '../kernel/hook.ts'
 import { inspectProject } from '../kernel/inspect.ts'
+import { displayTaskKey, isPositiveInt, numericTaskKey, parseTaskKeyInput } from '../kernel/keys.ts'
 import { mapViews } from '../kernel/maps.ts'
 import { beat, endSession, implementedTasks, occupy, release, settleOccupancies, taskReference } from '../kernel/occupancy.ts'
 import { askArgs, readRecommendation, saveRecommendation, snapshotOf } from '../kernel/recommend.ts'
 import { evidencedTasks, readReports, saveReport } from '../kernel/reports.ts'
 import { surveySetup } from '../kernel/setup.ts'
 import { listSkills, readSkill, SkillSourceError } from '../kernel/skills.ts'
-import { githubIssues, listTasks, readTask, TaskSourceError } from '../kernel/tasks.ts'
+import { createSourceCache, listTasks, readTask, resolveTaskSource, TaskSourceError } from '../kernel/tasks.ts'
 import { workspaceAt } from '../kernel/workspace.ts'
 import type { ProjectConfig } from '../kernel/config.ts'
-import type { SourceRead, TaskListFailure } from '../kernel/tasks.ts'
+import type { CachedRead, TaskListFailure } from '../kernel/tasks.ts'
 import { callOf, CODEX_CONFIGURE_SKILL, CODEX_HOOK_TOOL, hostNamed, nameSession, skillDirectories } from './hosts.ts'
 
 const USAGE = `Usage: node <matt-deck>/server/main.ts --host <claude-code|codex>
@@ -42,85 +43,37 @@ const workspace = workspaceAt(process.cwd())
 
 // The last read of the Task Source, answered again to a read that does not
 // ask for a fresh one for this long from the time it ended; it is fetched
-// as of the time it began. A read that fails empties it unless a newer read
-// has already settled: the read after it reaches the Task Source again
-// instead of answering with what was read before the failure. Occupancy is
-// not cached: every answer has it as the local state holds it then,
-// whichever Session recorded it.
+// as of the time it began. Cache, in-flight reads and report identity are
+// bound to the configured Task Source so switching project config or source
+// identity never reuses or pollutes state from another source (ADR-0007).
+// Occupancy is not cached: every answer has it as the local state holds it
+// then, whichever Session recorded it.
 const TASKS_CACHE_MS = 15_000
-type CachedRead = { source: SourceRead; fetchedAt: number; endedAt: number }
-let cachedRead: CachedRead | undefined
-let readGeneration = 0
-let settledGeneration = 0
-let inFlight: { generation: number; read: Promise<CachedRead> } | undefined
-
-// The Task Source's identity as the last read named it. It outlives the
-// cache: a report is kept by it while the Task Source cannot be read.
-let knownIdentity: string | undefined
-
-// The Task Source as read last, or read now when `refresh` asks for it or
-// the cache is too old. Concurrent non-refresh reads share the read already
-// under way; an older read finishing after a newer one never overwrites or
-// empties the cache it settled. Throws a TaskSourceError.
-const readSource = (refresh: boolean): Promise<CachedRead> => {
-  const now = Date.now()
-  if (!refresh) {
-    if (inFlight !== undefined) {
-      return inFlight.read
-    }
-    if (cachedRead !== undefined && now - cachedRead.endedAt < TASKS_CACHE_MS) {
-      return Promise.resolve(cachedRead)
-    }
-  }
-  const generation = ++readGeneration
-  const read: Promise<CachedRead> = (async () => {
-    try {
-      const source = await githubIssues(workspace).read()
-      const result: CachedRead = { source, fetchedAt: now, endedAt: Date.now() }
-      if (generation > settledGeneration) {
-        cachedRead = result
-        settledGeneration = generation
-        knownIdentity = source.identity
-      } else {
-        knownIdentity ??= source.identity
-      }
-
-      return result
-    } catch (error) {
-      if (generation > settledGeneration) {
-        cachedRead = undefined
-        settledGeneration = generation
-      }
-      throw error
-    } finally {
-      if (inFlight?.generation === generation) {
-        inFlight = undefined
-      }
-    }
-  })()
-  inFlight = { generation, read }
-
-  return read
-}
+const sourceCache = createSourceCache(() => resolveTaskSource(workspace), TASKS_CACHE_MS)
+const readSource = (refresh: boolean): Promise<CachedRead> => sourceCache.read(refresh)
 
 // The Tasks of a read, with the Occupancies of its open Tasks, Orphaned or
-// not as of now; those of the others are released, unless they were recorded
-// after the read began. Each says whether a report gave Acceptance Evidence
-// for it.
-const tasksOf = ({ source, fetchedAt }: { source: SourceRead; fetchedAt: number }) =>
-  listTasks(
+// not as of now; those of the others are released according to the source's
+// settlement policy, unless they were recorded after the read began. Each says
+// whether a report gave Acceptance Evidence for it.
+const tasksOf = ({ source, settleMode, fetchedAt }: CachedRead) => {
+  if (source.identity === null) {
+    return listTasks(source, fetchedAt, new Map(), new Set(), nameSession)
+  }
+  const open = source.tasks.filter(task => task.isOpen).map(task => task.key)
+  const releaseOnly =
+    settleMode === 'closed-only'
+      ? new Set(source.tasks.filter(task => !task.isOpen).map(task => task.key))
+      : undefined
+
+  return listTasks(
     source,
     fetchedAt,
-    settleOccupancies(
-      homedir(),
-      source.identity,
-      source.tasks.filter(task => task.isOpen).map(task => task.number),
-      fetchedAt,
-      Date.now(),
-    ),
+    settleOccupancies(homedir(), source.identity, open, fetchedAt, Date.now(), releaseOnly),
     evidencedTasks(homedir(), source.identity),
     nameSession,
   )
+}
 
 type ToolResult = {
   content: { type: 'text'; text: string }[]
@@ -268,12 +221,17 @@ const tools = {
   },
   deck_occupy: {
     description:
-      'For the Pane: record that a Session executes a Task, as the prompt starting it is sent. The Task is given by its number, or by reference: the arguments of implement as sent, whose first word refers to it (#12, 12, or a link to an issue of github.com), the answer then naming it as task; a reference to none answers so, kind no-reference. A Task held by another Session stays with it unless takeOver names that Session; the answer names the Session holding it and, when it is another, whether that Occupancy is Orphaned.',
+      'For the Pane: record that a Session executes a Task, as the prompt starting it is sent. The Task is given by its Task Key (or GitHub issue number), or by reference: the arguments of implement as sent, whose first word refers to it (#12, 12, or a link to an issue of github.com), the answer then naming it as task; a reference to none answers so, kind no-reference. A Task held by another Session stays with it unless takeOver names that Session; the answer names the Session holding it and, when it is another, whether that Occupancy is Orphaned.',
     inputSchema: {
       type: 'object',
       properties: {
         session: { type: 'string', minLength: 1, description: 'The id of the Session executing the Task.' },
-        task: { type: 'integer', minimum: 1, description: 'The Task\'s number; or reference instead.' },
+        task: {
+          type: ['integer', 'string'],
+          minimum: 1,
+          minLength: 1,
+          description: 'The Task Key (or GitHub issue number); or reference instead.',
+        },
         reference: { type: 'string', description: 'The arguments of implement as sent, whose first word refers to the Task; or task instead.' },
         takeOver: {
           type: 'string',
@@ -285,42 +243,49 @@ const tools = {
       required: ['session'],
       additionalProperties: false,
     },
-    run: async ({ session, task: number, reference, takeOver }: any): Promise<ToolResult> => {
+    run: async ({ session, task: rawTask, reference, takeOver }: any): Promise<ToolResult> => {
+      const parsedTask = reference === undefined ? parseTaskKeyInput(rawTask) : undefined
       if (
         typeof session !== 'string' ||
         session === '' ||
-        (reference === undefined ? !Number.isInteger(number) || number < 1 : typeof reference !== 'string' || number !== undefined) ||
+        (reference === undefined ? parsedTask === undefined : typeof reference !== 'string' || rawTask !== undefined) ||
         (takeOver !== undefined && (typeof takeOver !== 'string' || takeOver === ''))
       ) {
         return {
           content: [
             {
               type: 'text',
-              text: 'deck_occupy takes the id of a Session, the number of a Task or a reference to it, and the id of the Session to take it over from, if any',
+              text: 'deck_occupy takes the id of a Session, a Task Key (or GitHub issue number) or a reference to it, and the id of the Session to take it over from, if any',
             },
           ],
           isError: true,
         }
       }
-      const referred = reference === undefined ? { task: number as number } : taskReference(reference)
+      const referred = reference === undefined ? { task: parsedTask! } : taskReference(reference)
       if (referred === undefined) {
         const answer = { ok: false, failure: { kind: 'no-reference', message: `${JSON.stringify(reference)} refers to no Task` } }
         return { content: [{ type: 'text', text: JSON.stringify(answer) }], structuredContent: answer, isError: false }
       }
       const { task, repository } = referred
-      // Given by reference, the answer names the Task it read.
-      const named = reference === undefined ? {} : { task }
+      // Given by reference, the answer names the Task it read (keeping an
+      // integer for GitHub Issues compatibility).
+      const named = reference === undefined ? {} : { task: numericTaskKey(task) ?? task }
+      const label = displayTaskKey(task)
       let answer: object
       try {
         // Read now, past the cache: a Task closed a moment ago is not occupied.
         const { source } = await readSource(true)
-        const found = source.tasks.find(each => each.number === task)
+        const found = source.tasks.find(each => each.key === task)
         // GitHub takes a repository's owner and name in any case.
-        if (repository !== undefined && repository.toLowerCase() !== source.identity.toLowerCase()) {
-          const message = `#${task} of ${repository} is not a Task of the Task Source, ${source.identity}`
+        if (
+          source.identity !== null &&
+          repository !== undefined &&
+          repository.toLowerCase() !== source.identity.toLowerCase()
+        ) {
+          const message = `${label} of ${repository} is not a Task of the Task Source, ${source.identity}`
           answer = { ok: false, ...named, failure: { kind: 'not-open', message } }
-        } else if (found === undefined || !found.isOpen) {
-          const message = found === undefined ? `the Task Source has no Task #${task}` : `#${task} is closed`
+        } else if (source.identity === null || found === undefined || !found.isOpen) {
+          const message = found === undefined ? `the Task Source has no Task ${label}` : `${label} is closed`
           answer = { ok: false, ...named, failure: { kind: 'not-open', message } }
         } else {
           const held = occupy(homedir(), source.identity, task, session, Date.now(), takeOver)
@@ -347,17 +312,26 @@ const tools = {
     inputSchema: {
       type: 'object',
       properties: {
-        task: { type: 'integer', minimum: 1, description: 'The Task\'s number.' },
+        task: {
+          type: ['integer', 'string'],
+          minimum: 1,
+          minLength: 1,
+          description: 'The Task Key (or GitHub issue number).',
+        },
         session: { type: 'string', minLength: 1, description: 'The id of the Session holding the Task.' },
       },
       required: ['task', 'session'],
       additionalProperties: false,
     },
-    run: async ({ task, session }: any): Promise<ToolResult> => {
-      if (!Number.isInteger(task) || task < 1 || typeof session !== 'string' || session === '') {
+    run: async ({ task: rawTask, session }: any): Promise<ToolResult> => {
+      const task = parseTaskKeyInput(rawTask)
+      if (task === undefined || typeof session !== 'string' || session === '') {
         return {
           content: [
-            { type: 'text', text: 'deck_release takes the number of a Task, a whole number from 1, and the id of the Session holding it' },
+            {
+              type: 'text',
+              text: 'deck_release takes a Task Key (or GitHub issue number from 1) and the id of the Session holding it',
+            },
           ],
           isError: true,
         }
@@ -366,7 +340,10 @@ const tools = {
       try {
         // The Task Source's identity only: a read from the cache names it.
         const { source } = await readSource(false)
-        answer = { ok: true, released: release(homedir(), source.identity, task, session) }
+        answer = {
+          ok: true,
+          released: source.identity === null ? false : release(homedir(), source.identity, task, session),
+        }
       } catch (error: any) {
         if (!(error instanceof TaskSourceError)) {
           throw error
@@ -415,21 +392,47 @@ const tools = {
   },
   deck_task: {
     description:
-      'Read one Task of this project from its Task Source: its description, acceptance criteria (checked or not), assignees, labels and link; and every report of it deck_report kept.',
+      'Read one Task of this project from its Task Source: its description, acceptance criteria (checked or not), assignees, labels and location; and every report of it deck_report kept.',
     inputSchema: {
       type: 'object',
-      properties: { number: { type: 'integer', minimum: 1, description: 'The Task\'s number.' } },
-      required: ['number'],
+      properties: {
+        number: { type: 'integer', minimum: 1, description: 'The Task\'s GitHub issue number; or task instead.' },
+        task: {
+          type: ['integer', 'string'],
+          minimum: 1,
+          minLength: 1,
+          description: 'The Task Key (or GitHub issue number); or number instead.',
+        },
+      },
       additionalProperties: false,
     },
-    run: async ({ number }: any): Promise<ToolResult> => {
-      if (!Number.isInteger(number) || number < 1) {
-        return { content: [{ type: 'text', text: 'deck_task takes the number of a Task, a whole number from 1' }], isError: true }
+    run: async ({ number, task: rawTask }: any): Promise<ToolResult> => {
+      const hasNumber = number !== undefined
+      const hasTask = rawTask !== undefined
+      const key =
+        hasNumber && !hasTask
+          ? isPositiveInt(number)
+            ? String(number)
+            : undefined
+          : !hasNumber && hasTask
+            ? parseTaskKeyInput(rawTask)
+            : undefined
+      if (key === undefined) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: 'deck_task takes either number (a whole number from 1) or task (a canonical Task Key or whole number from 1)',
+            },
+          ],
+          isError: true,
+        }
       }
       let answer
       try {
-        const { identity, task } = await readTask(githubIssues(workspace), number)
-        answer = { ok: true, task, reports: readReports(homedir(), identity, number, nameSession) }
+        const selected = await resolveTaskSource(workspace)
+        const { identity, task } = await readTask(selected.source, key)
+        answer = { ok: true, task, reports: readReports(homedir(), identity, key, nameSession) }
       } catch (error: any) {
         if (!(error instanceof TaskSourceError)) {
           throw error
@@ -446,7 +449,12 @@ const tools = {
     inputSchema: {
       type: 'object',
       properties: {
-        task: { type: 'integer', minimum: 1, description: 'The Task\'s number.' },
+        task: {
+          type: ['integer', 'string'],
+          minimum: 1,
+          minLength: 1,
+          description: 'The Task Key (or GitHub issue number).',
+        },
         result: { type: 'string', description: 'What you did, and how it ended.' },
         evidence: {
           type: 'array',
@@ -474,12 +482,12 @@ const tools = {
       required: ['task', 'result', 'evidence'],
       additionalProperties: false,
     },
-    run: async ({ task, result, evidence, session: given }: any, meta: any): Promise<ToolResult> => {
+    run: async ({ task: rawTask, result, evidence, session: given }: any, meta: any): Promise<ToolResult> => {
       // Codex names the Session in the call; on Claude Code the Mod passes it.
       const session = given ?? (host === 'codex' ? meta?.threadId : undefined)
+      const task = parseTaskKeyInput(rawTask)
       if (
-        !Number.isInteger(task) ||
-        task < 1 ||
+        task === undefined ||
         typeof result !== 'string' ||
         !Array.isArray(evidence) ||
         evidence.some(
@@ -499,7 +507,7 @@ const tools = {
           content: [
             {
               type: 'text',
-              text: 'deck_report takes the number of a Task, its result as text, and its Acceptance Evidence as a list of { text, source }, each saying where it comes from; and the id of the Session reporting, which Matt Deck fills in',
+              text: 'deck_report takes a Task Key (or GitHub issue number), its result as text, and its Acceptance Evidence as a list of { text, source }, each saying where it comes from; and the id of the Session reporting, which Matt Deck fills in',
             },
           ],
           isError: true,
@@ -507,11 +515,13 @@ const tools = {
       }
       let answer: object
       try {
-        // The Task Source's identity only: the last read named it, and no
-        // read is needed again; a first read names it otherwise.
-        const identity = knownIdentity ?? (await readSource(false)).source.identity
-        saveReport(homedir(), identity, task, { session, reportedAt: Date.now(), result, evidence })
-        answer = { ok: true }
+        const identity = await sourceCache.identityForReport()
+        if (identity === null) {
+          answer = { ok: false, failure: { kind: 'failed', message: 'Task Source has no identity yet' } }
+        } else {
+          saveReport(homedir(), identity, task, { session, reportedAt: Date.now(), result, evidence })
+          answer = { ok: true }
+        }
       } catch (error: any) {
         if (!(error instanceof TaskSourceError)) {
           throw error
@@ -562,26 +572,38 @@ const tools = {
       'For the Pane: the Execute Prompt of a Task, which the Pane prefills: the project\'s implement called on the Task, as its Skill Source calls it on this host, and the ask to report through deck_report. The Occupancy is recorded as it is sent. With no implement in the Skill Source, it answers why.',
     inputSchema: {
       type: 'object',
-      properties: { task: { type: 'integer', minimum: 1, description: 'The Task\'s number.' } },
+      properties: {
+        task: {
+          type: ['integer', 'string'],
+          minimum: 1,
+          minLength: 1,
+          description: 'The Task Key (or GitHub issue number).',
+        },
+      },
       required: ['task'],
       additionalProperties: false,
     },
-    run: async ({ task }: any): Promise<ToolResult> => {
-      if (!Number.isInteger(task) || task < 1) {
-        return { content: [{ type: 'text', text: 'deck_execute takes the number of a Task, a whole number from 1' }], isError: true }
+    run: async ({ task: rawTask }: any): Promise<ToolResult> => {
+      const task = parseTaskKeyInput(rawTask)
+      if (task === undefined) {
+        return {
+          content: [{ type: 'text', text: 'deck_execute takes a Task Key (or GitHub issue number from 1)' }],
+          isError: true,
+        }
       }
       const project = await readProjectConfig(workspace)
       if (!project.configured) {
         throw new Error('This workspace is not a Configured Project: .matt-deck/config.json does not exist')
       }
+      const label = displayTaskKey(task)
       let answer: object
       try {
         const { call } = await readSkill(project.config.skillSource, workspace, homedir(), callOf(host), IMPLEMENT)
         answer = {
           ok: true,
           prompt:
-            `${call} #${task}\n\n` +
-            `When you finish, call the tool deck_report for Task #${task}: what you did, ` +
+            `${call} ${label}\n\n` +
+            `When you finish, call the tool deck_report for Task ${label}: what you did, ` +
             'and the Acceptance Evidence for each acceptance criterion with where it comes from.',
         }
       } catch (error: any) {
@@ -628,9 +650,10 @@ const tools = {
       properties: {
         requestId: { type: 'string', minLength: 1, description: 'The id of the Recommendation Request answered.' },
         task: {
-          type: ['integer', 'null'],
+          type: ['integer', 'string', 'null'],
           minimum: 1,
-          description: 'The number of the Task to do next, or null when there is none.',
+          minLength: 1,
+          description: 'The Task Key (or GitHub issue number) of the Task to do next, or null when there is none.',
         },
         nextStep: { type: 'string', description: 'The next step on it.' },
         skill: { type: 'string', description: `The skill to use, as it is called (e.g. ${callOf(host)('tdd', undefined)}); "" for none.` },
@@ -640,24 +663,26 @@ const tools = {
       required: ['requestId', 'task', 'nextStep', 'skill', 'reason', 'blockers'],
       additionalProperties: false,
     },
-    run: async ({ requestId, task, nextStep, skill, reason, blockers }: any): Promise<ToolResult> => {
+    run: async ({ requestId, task: rawTask, nextStep, skill, reason, blockers }: any): Promise<ToolResult> => {
       const texts = [nextStep, skill, reason, blockers]
+      const parsedTask = rawTask === null ? null : parseTaskKeyInput(rawTask)
       if (
         typeof requestId !== 'string' ||
         requestId === '' ||
-        !(task === null || (Number.isInteger(task) && task >= 1)) ||
+        parsedTask === undefined ||
         texts.some(text => typeof text !== 'string')
       ) {
         return {
           content: [
             {
               type: 'text',
-              text: 'deck_recommend takes requestId, task (a Task number or null), and nextStep, skill, reason and blockers as text',
+              text: 'deck_recommend takes requestId, task (a Task Key, GitHub issue number, or null), and nextStep, skill, reason and blockers as text',
             },
           ],
           isError: true,
         }
       }
+      const task = parsedTask === null ? null : (numericTaskKey(parsedTask) ?? parsedTask)
       saveRecommendation(homedir(), requestId, { task, nextStep, skill, reason, blockers }, Date.now())
 
       return { content: [{ type: 'text', text: 'Recorded; the Matt Deck Pane shows it.' }], isError: false }
@@ -720,6 +745,7 @@ const tools = {
     },
     run: async ({ config, replace }: any): Promise<ToolResult> => {
       const written = await writeProjectConfig(workspace, config, replace === true)
+      sourceCache.invalidate()
 
       return {
         content: [{ type: 'text', text: JSON.stringify(written) }],
@@ -848,10 +874,13 @@ const codexTools = {
         // is under 15 seconds old; an older one is read again. A Task closed
         // since is released by the next read past it.
         const { source } = await readSource(false)
+        if (source.identity === null) {
+          return SILENT
+        }
         for (const { task, repository } of called) {
           // GitHub takes a repository's owner and name in any case.
           const isOurs = repository === undefined || repository.toLowerCase() === source.identity.toLowerCase()
-          if (isOurs && source.tasks.some(each => each.number === task && each.isOpen)) {
+          if (isOurs && source.tasks.some(each => each.key === task && each.isOpen)) {
             // One that fails to be written stops none after it.
             try {
               occupy(homedir(), source.identity, task, session, Date.now(), undefined)

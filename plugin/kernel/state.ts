@@ -53,9 +53,14 @@ export const openState = (home: string) => {
       'CREATE TABLE IF NOT EXISTS recommendations (request_id TEXT PRIMARY KEY, recommendation TEXT NOT NULL, reported_at INTEGER NOT NULL)',
     )
     // A Task is held by one Occupancy at most: its Task Source's identity and
-    // its number are the key.
+    // its number are the key. Kept as INTEGER for GitHub Issues so older and
+    // newer Deck services share Occupancies seamlessly (ADR-0007).
     db.exec(
       'CREATE TABLE IF NOT EXISTS occupancies (source TEXT NOT NULL, task INTEGER NOT NULL, session TEXT NOT NULL, occupied_at INTEGER NOT NULL, PRIMARY KEY (source, task))',
+    )
+    // Additive text-key Occupancy table for non-numeric Task Keys (ADR-0007).
+    db.exec(
+      'CREATE TABLE IF NOT EXISTS task_occupancies (source TEXT NOT NULL, task TEXT NOT NULL, session TEXT NOT NULL, occupied_at INTEGER NOT NULL, PRIMARY KEY (source, task))',
     )
     // Each Session's last heartbeat, and whether it has ended since: what
     // tells an Occupancy held from one that is Orphaned. A Deck service from
@@ -67,9 +72,14 @@ export const openState = (home: string) => {
     // The host each Session runs in, as its heartbeat recorded it. A Session
     // with no row here was recorded before hosts were, or never beat.
     db.exec('CREATE TABLE IF NOT EXISTS session_hosts (session TEXT PRIMARY KEY, host TEXT NOT NULL)')
-    // Every report of a Task, one row each, its Acceptance Evidence as JSON.
+    // Every report of a GitHub Issues Task, one row each, its Acceptance
+    // Evidence as JSON. Kept as INTEGER for backward compatibility (ADR-0007).
     db.exec(
       'CREATE TABLE IF NOT EXISTS reports (source TEXT NOT NULL, task INTEGER NOT NULL, session TEXT NOT NULL, reported_at INTEGER NOT NULL, result TEXT NOT NULL, evidence TEXT NOT NULL)',
+    )
+    // Additive text-key report table for non-numeric Task Keys (ADR-0007).
+    db.exec(
+      'CREATE TABLE IF NOT EXISTS task_reports (source TEXT NOT NULL, task TEXT NOT NULL, session TEXT NOT NULL, reported_at INTEGER NOT NULL, result TEXT NOT NULL, evidence TEXT NOT NULL)',
     )
     // When a Deck service last received a call from Deck's hook, in one row:
     // the hook runs only once the person trusted it.

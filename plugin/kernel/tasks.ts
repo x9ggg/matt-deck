@@ -3,49 +3,87 @@
 // about who asks.
 import { execFile } from 'node:child_process'
 
+import { readProjectConfig } from './config.ts'
+import type { ProjectConfig } from './config.ts'
+import { compareTaskKeys, displayTaskKey, numericKeysOf, numericTaskKey } from './keys.ts'
+import type { TaskKey } from './keys.ts'
 import type { NameSession, Occupant } from './occupancy.ts'
 
-// A Task as the Task Source holds it, before it is grouped: whether it is a
-// Map, its `parent` and `blockedBy` already read from whichever way the
-// source writes them. Only a Map View reads its `updatedAt` and `body`.
+export type { TaskKey } from './keys.ts'
+
+// Explicit Task kind: a regular Task, a Spec container, or a Map container.
+export type TaskKind = 'task' | 'spec' | 'map'
+
+// Where a Task lives in its Task Source: a web URL for GitHub Issues, or a
+// Workspace-relative path for local Markdown.
+export type TaskLocation =
+  | { kind: 'url'; url: string }
+  | { kind: 'workspace-path'; path: string }
+
+// A non-fatal diagnostic emitted by a Task Source while reading Tasks.
+export type TaskDiagnostic = {
+  code: string
+  message: string
+  task?: TaskKey
+  paths?: string[]
+}
+
+// A Task as the Task Source holds it, before it is grouped: its stable Task
+// Key, display text, explicit kind, typed location, and its `parent` and
+// `blockedBy` already read from whichever way the source writes them. Only a
+// Map View reads its `updatedAt` and `body`.
 export type SourceTask = {
-  number: number
+  key: TaskKey
+  display: string
+  number: number | null
+  kind: TaskKind
+  location: TaskLocation
   title: string
   isOpen: boolean
   closedAt: string | null
   updatedAt: string
   body: string
   labels: string[]
-  isMap: boolean
-  parent: number | null
-  blockedBy: number[]
+  parent: TaskKey | null
+  blockedBy: TaskKey[]
+  diagnostics?: TaskDiagnostic[]
 }
 
 // One Task as the Task Source holds it, with what only its detail shows, and
 // the identity of the Task Source holding it.
 export type SourceTaskDetail = {
   identity: string
-  number: number
+  key: TaskKey
+  display: string
+  number: number | null
+  kind: TaskKind
+  location: TaskLocation
   title: string
   isOpen: boolean
   closedAt: string | null
   updatedAt: string
   labels: string[]
   assignees: string[]
-  url: string
+  url: string | null
   body: string
+  diagnostics?: TaskDiagnostic[]
 }
 
 // What a Task Source holds: its identity, which names it the same from every
-// Workspace of the project (a GitHub repository's owner and name), and all
-// its Tasks, open and closed.
-export type SourceRead = { identity: string; tasks: SourceTask[] }
+// Workspace sharing the same Task Source entity (or null when a configured
+// local Task Source root directory does not exist yet), all its Tasks, open
+// and closed, and any non-fatal source diagnostics.
+export type SourceRead = {
+  identity: string | null
+  tasks: SourceTask[]
+  diagnostics?: TaskDiagnostic[]
+}
 
 // Every Task Source answers with all its Tasks, or with one of them; or
 // throws a TaskSourceError.
 export type TaskSource = {
   read: () => Promise<SourceRead>
-  readOne: (number: number) => Promise<SourceTaskDetail>
+  readOne: (key: TaskKey) => Promise<SourceTaskDetail>
 }
 
 export type TaskSourceFailure = 'gh-missing' | 'unauthenticated' | 'offline' | 'no-repository' | 'failed'
@@ -60,21 +98,30 @@ export class TaskSourceError extends Error {
 
 export type Group = 'ready' | 'inProgress' | 'blocked' | 'done'
 
-// A Task as the kernel lists it. `parent` is its Spec or Map, `blockers` the
-// open Tasks blocking an open one, `blockedBy` every Task it declares a
-// Blocking Edge to, closed ones too, by number. `occupant` is the Session
-// whose Occupancy holds it, or null, `occupantHost` and `occupantShort` its
-// host and its id cut short, as the Deck service names them; `isOrphaned`
-// says that Session has ended while the Task is open. `hasEvidence` says a
-// report gave Acceptance Evidence for it, open or closed.
+// A Task as the kernel lists it. `key` is its stable Task Key and `display`
+// how it is shown (`#12` for GitHub, `auth/01` for local Markdown); `number`,
+// `parent`, `blockers` and `blockedBy` keep the GitHub integer fields for
+// backward compatibility while `parentKey`, `blockerKeys` and `blockedByKeys`
+// carry canonical Task Keys across every Task Source. `occupant` is the
+// Session whose Occupancy holds it, or null, `occupantHost` and
+// `occupantShort` its host and its id cut short, as the Deck service names
+// them; `isOrphaned` says that Session has ended while the Task is open.
+// `hasEvidence` says a report gave Acceptance Evidence for it, open or closed.
 export type Task = {
-  number: number
+  key: TaskKey
+  display: string
+  number: number | null
+  kind: TaskKind
+  location: TaskLocation
   title: string
   isOpen: boolean
   labels: string[]
   parent: number | null
+  parentKey: TaskKey | null
   blockers: number[]
+  blockerKeys: TaskKey[]
   blockedBy: number[]
+  blockedByKeys: TaskKey[]
   closedAt: string | null
   occupant: string | null
   occupantHost: string | null
@@ -84,17 +131,21 @@ export type Task = {
   // Executable: a Task, not a Spec or Map, ready or in progress, held by
   // any Session or none.
   isExecutable: boolean
+  diagnostics?: TaskDiagnostic[]
 }
 
-// A Spec or a Map: a Task with Child Tasks, or a Map with none yet. `group`
-// is where it would stand as a Task; `progress` counts its Child Tasks.
+// A Spec or a Map: an explicit Spec or Map (even with no Child Tasks yet), or
+// any Task that has Child Tasks. `group` is where it would stand as a Task;
+// `progress` counts its Child Tasks.
 export type Container = Task & {
   kind: 'spec' | 'map'
-  // Only an open Spec whose Child Tasks are all closed. This says nothing
-  // about acceptance and never changes its Task Status.
+  // Only an open Spec with at least one Child Task whose Child Tasks are all
+  // closed (0/0 never triggers Pending Closeout). This says nothing about
+  // acceptance and never changes its Task Status.
   isPendingCloseout: boolean
   group: Group
   children: number[]
+  childKeys: TaskKey[]
   progress: { closed: number; inProgress: number; total: number }
   // The closeout check the Panes prefill, Pending Closeout; else null.
   closeoutPrompt: string | null
@@ -107,6 +158,7 @@ export type TaskList = {
   // Every Spec and Map, open and closed, in no group.
   containers: Container[]
   groups: Record<Group, Task[]>
+  diagnostics?: TaskDiagnostic[]
 }
 
 export type TaskListFailure = { ok: false; failure: { kind: TaskSourceFailure; message: string } }
@@ -124,7 +176,7 @@ const groupOf = (task: Task): Group => {
   if (task.occupant !== null) {
     return 'inProgress'
   }
-  if (task.blockers.length > 0 || task.labels.some(label => WAITING_LABELS.includes(label))) {
+  if (task.blockerKeys.length > 0 || task.labels.some(label => WAITING_LABELS.includes(label))) {
     return 'blocked'
   }
 
@@ -132,55 +184,71 @@ const groupOf = (task: Task): Group => {
 }
 
 // The Tasks of a read of the Task Source, read at `fetchedAt`, grouped with
-// the Occupancies of its open Tasks, `occupants`, by Task number, their
-// Sessions named by `nameSession`, and the Tasks a report gave Acceptance
-// Evidence for, `evidenced`.
+// the Occupancies of its open Tasks, `occupants`, by Task Key, their Sessions
+// named by `nameSession`, and the Tasks a report gave Acceptance Evidence for,
+// `evidenced`.
 export const listTasks = (
   source: SourceRead,
   fetchedAt: number,
-  occupants: ReadonlyMap<number, Occupant>,
-  evidenced: ReadonlySet<number>,
+  occupants: ReadonlyMap<TaskKey, Occupant>,
+  evidenced: ReadonlySet<TaskKey>,
   nameSession: NameSession,
 ): TaskList => {
-  const read = [...source.tasks].sort((a, b) => a.number - b.number)
-  const isOpen = new Map(read.map(task => [task.number, task.isOpen]))
-  const tasks = read.map(({ blockedBy, isMap, updatedAt, body, ...task }) => {
-    const occupancy = task.isOpen ? occupants.get(task.number) : undefined
+  const read = [...source.tasks].sort((a, b) => compareTaskKeys(a.key, b.key))
+  const isOpen = new Map(read.map(task => [task.key, task.isOpen]))
+  const tasks = read.map(({ blockedBy, updatedAt, body, diagnostics, ...task }) => {
+    const occupancy = task.isOpen ? occupants.get(task.key) : undefined
     const named = occupancy === undefined ? undefined : nameSession(occupancy.session, occupancy.host)
+    // A parent the source does not hold makes no Spec.
+    const parentKey = task.parent !== null && isOpen.has(task.parent) ? task.parent : null
+    // A closed Task is blocked by nothing. A blocker the source does not hold
+    // (a pull request, another repository's issue) cannot be checked, so it
+    // does not block.
+    const blockedByKeys = [...new Set(blockedBy.filter(key => isOpen.has(key)))].sort(compareTaskKeys)
+    const blockerKeys = task.isOpen ? blockedByKeys.filter(key => isOpen.get(key) === true) : []
 
-    return {
-      isMap,
-      task: {
-        ...task,
-        // A parent the source does not hold makes no Spec.
-        parent: task.parent !== null && isOpen.has(task.parent) ? task.parent : null,
-        // A closed Task is blocked by nothing. A blocker the source does not
-        // hold (a pull request, another repository's issue) cannot be checked,
-        // so it does not block.
-        blockers: task.isOpen ? blockedBy.filter(number => isOpen.get(number) === true).sort((a, b) => a - b) : [],
-        blockedBy: blockedBy.filter(number => isOpen.has(number)).sort((a, b) => a - b),
-        occupant: occupancy?.session ?? null,
-        occupantHost: named?.host ?? null,
-        occupantShort: named?.short ?? null,
-        isOrphaned: occupancy?.isOrphaned === true,
-        hasEvidence: evidenced.has(task.number),
-        isExecutable: false,
-      } as Task,
+    const built: Task = {
+      key: task.key,
+      display: task.display,
+      number: task.number,
+      kind: task.kind,
+      location: task.location,
+      title: task.title,
+      isOpen: task.isOpen,
+      labels: task.labels,
+      parent: parentKey === null ? null : numericTaskKey(parentKey),
+      parentKey,
+      blockers: numericKeysOf(blockerKeys),
+      blockerKeys,
+      blockedBy: numericKeysOf(blockedByKeys),
+      blockedByKeys,
+      closedAt: task.closedAt,
+      occupant: occupancy?.session ?? null,
+      occupantHost: named?.host ?? null,
+      occupantShort: named?.short ?? null,
+      isOrphaned: occupancy?.isOrphaned === true,
+      hasEvidence: evidenced.has(task.key),
+      isExecutable: false,
+      ...(diagnostics !== undefined && diagnostics.length > 0 ? { diagnostics } : {}),
     }
+
+    return built
   })
 
   const containers: Container[] = []
   const groups: Record<Group, Task[]> = { ready: [], inProgress: [], blocked: [], done: [] }
-  for (const { isMap, task } of tasks) {
-    const children = tasks.filter(child => child.task.parent === task.number).map(child => child.task)
-    if (isMap || children.length > 0) {
+  for (const task of tasks) {
+    const children = tasks.filter(child => child.parentKey === task.key)
+    const isContainer = task.kind === 'map' || task.kind === 'spec' || children.length > 0
+    if (isContainer) {
       const progress = {
         closed: children.filter(child => !child.isOpen).length,
         inProgress: children.filter(child => groupOf(child) === 'inProgress').length,
         total: children.length,
       }
-      const kind = isMap ? 'map' : 'spec'
-      const isPendingCloseout = kind === 'spec' && task.isOpen && progress.closed === progress.total
+      const kind: 'spec' | 'map' = task.kind === 'map' ? 'map' : 'spec'
+      const isPendingCloseout = kind === 'spec' && task.isOpen && progress.total > 0 && progress.closed === progress.total
+      const childKeys = children.map(child => child.key)
       containers.push({
         ...task,
         // A Spec or Map is never executed itself.
@@ -188,26 +256,33 @@ export const listTasks = (
         kind,
         isPendingCloseout,
         group: groupOf(task),
-        children: children.map(child => child.number),
+        children: numericKeysOf(childKeys),
+        childKeys,
         progress,
-        closeoutPrompt: isPendingCloseout ? closeoutPrompt({ number: task.number, progress }) : null,
+        closeoutPrompt: isPendingCloseout ? closeoutPrompt({ display: task.display, progress }) : null,
       })
     } else {
       const group = groupOf(task)
-      groups[group].push({ ...task, isExecutable: group === 'ready' || group === 'inProgress' })
+      groups[group].push({ ...task, kind: 'task', isExecutable: group === 'ready' || group === 'inProgress' })
     }
   }
-  groups.done.sort((a, b) => (b.closedAt ?? '').localeCompare(a.closedAt ?? ''))
+  groups.done.sort((a, b) => (b.closedAt ?? '').localeCompare(a.closedAt ?? '') || compareTaskKeys(a.key, b.key))
 
-  return { ok: true, fetchedAt, containers, groups }
+  return {
+    ok: true,
+    fetchedAt,
+    containers,
+    groups,
+    ...(source.diagnostics !== undefined && source.diagnostics.length > 0 ? { diagnostics: source.diagnostics } : {}),
+  }
 }
 
 // The closeout check of a Pending Closeout Spec, which both hosts' Panes
 // prefill: a check for the person to decide on, never a request to close the
 // Spec. Adapted from the reference project's specComplete template, pinned
 // by Spec #1 at 5d90182 (config/prompts/map-advancement.yaml).
-const closeoutPrompt = ({ number, progress }: { number: number; progress: Container['progress'] }) =>
-  `请对当前项目的 Spec #${number} 做收尾核对。Pane 显示 Child Task 已全部关闭` +
+const closeoutPrompt = ({ display, progress }: { display: string; progress: Container['progress'] }) =>
+  `请对当前项目的 Spec ${display} 做收尾核对。Pane 显示 Child Task 已全部关闭` +
   `（${progress.closed}/${progress.total}），这只是触发条件，不是完成或验收通过的证据。\n\n` +
   '先重新读取 Spec 及其全部 Child Task 的正文、评论和当前状态。对照 Spec 的每条用户故事与验收条件，' +
   '逐条核对 Child Task 的交付、最终代码、测试或运行结果，并列出可复核的 Acceptance Evidence 及出处；' +
@@ -234,9 +309,9 @@ const HEADING_PREFIX = /^#{1,6}\s+(?:\*+\s*)?/
 // belongs to, what blocks it, its acceptance criteria.
 const DRAWN_ELSEWHERE = /^(?:parent|blocked by|acceptance criteria)\b/i
 
-// The Task `number`, with the identity of the Task Source holding it.
-export const readTask = async (source: TaskSource, number: number): Promise<{ identity: string; task: TaskDetail }> => {
-  const { identity, body, ...task } = await source.readOne(number)
+// The Task `key`, with the identity of the Task Source holding it.
+export const readTask = async (source: TaskSource, key: TaskKey): Promise<{ identity: string; task: TaskDetail }> => {
+  const { identity, body, ...task } = await source.readOne(key)
 
   return { identity, task: { ...task, ...describe(body) } }
 }
@@ -308,7 +383,7 @@ const QUERY = `query($owner: String!, $name: String!, $endCursor: String) {
     nameWithOwner
     issues(first: 100, after: $endCursor, states: [OPEN, CLOSED]) {
       nodes {
-        number title state closedAt updatedAt body
+        number title state closedAt updatedAt url body
         labels(first: 50) { nodes { name } }
         parent { number repository { nameWithOwner } }
         blockedBy(first: 50) { nodes { number repository { nameWithOwner } } }
@@ -328,6 +403,7 @@ type IssueNode = {
   state: 'OPEN' | 'CLOSED'
   closedAt: string | null
   updatedAt: string
+  url?: string
   body: string
   labels: { nodes: { name: string }[] }
   parent: IssueRef | null
@@ -609,6 +685,22 @@ const parseIssueNode = (value: unknown, graphqlError: string | undefined): Issue
       graphqlError ?? 'gh returned a GraphQL response with an issue missing required fields',
     )
   }
+  let url: string | undefined
+  if (node.url !== undefined) {
+    if (typeof node.url !== 'string') {
+      throw new TaskSourceError('failed', graphqlError ?? 'gh returned a GraphQL response with an invalid issue URL')
+    }
+    let parsedUrl: URL
+    try {
+      parsedUrl = new URL(node.url)
+    } catch (error: any) {
+      throw new TaskSourceError('failed', graphqlError ?? `gh returned a GraphQL response with an invalid issue URL: ${error.message}`)
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new TaskSourceError('failed', graphqlError ?? `gh returned a GraphQL issue URL with an unsupported scheme: ${node.url}`)
+    }
+    url = node.url
+  }
   const labels: { name: string }[] = []
   for (const label of rawLabels) {
     if (typeof label !== 'object' || label === null || typeof (label as { name?: unknown }).name !== 'string') {
@@ -625,6 +717,7 @@ const parseIssueNode = (value: unknown, graphqlError: string | undefined): Issue
     state: node.state,
     closedAt: node.closedAt,
     updatedAt: node.updatedAt,
+    ...(url === undefined ? {} : { url }),
     body: node.body,
     labels: { nodes: labels },
     parent,
@@ -743,9 +836,15 @@ const parseViewedIssue = (stdout: string): SourceTaskDetail => {
     assignees.push((assignee as { login: string }).login)
   }
 
+  const key = String(issue.number)
+
   return {
     identity: segments.join('/'),
+    key,
+    display: displayTaskKey(key),
     number: issue.number,
+    kind: labels.includes('wayfinder:map') ? 'map' : 'task',
+    location: { kind: 'url', url: issue.url },
     title: issue.title,
     isOpen: issue.state === 'OPEN',
     closedAt: issue.closedAt,
@@ -758,7 +857,11 @@ const parseViewedIssue = (stdout: string): SourceTaskDetail => {
 }
 
 export const githubIssues = (workspace: string): TaskSource => ({
-  readOne: async number => {
+  readOne: async key => {
+    const number = numericTaskKey(key)
+    if (number === null) {
+      throw new TaskSourceError('failed', `GitHub Issues has no Task ${key}`)
+    }
     const stdout = await gh(workspace, [
       'issue',
       'view',
@@ -783,42 +886,214 @@ export const githubIssues = (workspace: string): TaskSource => ({
       `query=${QUERY}`,
     ])
     const { identity, nodes } = parseGraphqlPages(stdout)
-    const tasks = nodes.map(node => {
-        // A parent or blocker in another repository is not this
-        // repository's issue of the same number; it is taken as if GitHub
-        // had not given it.
-        const parent = node.parent?.repository.nameWithOwner === identity ? node.parent.number : undefined
-        const blockers = node.blockedBy.nodes
-          .filter(blocker => blocker.repository.nameWithOwner === identity)
-          .map(blocker => blocker.number)
+    const tasks: SourceTask[] = nodes.map(node => {
+      // A parent or blocker in another repository is not this repository's
+      // issue of the same number; it is taken as if GitHub had not given it.
+      const parentNumber =
+        (node.parent?.repository.nameWithOwner === identity ? node.parent.number : undefined) ??
+        // The section's first reference is its parent; one in another
+        // repository gives none, and the `Part of` line is read next.
+        references(declared(node.body, 'Parent') ?? '', identity)[0] ??
+        references(node.body.trimStart().match(/^Part of #\d+/i)?.[0] ?? '', identity)[0] ??
+        null
+      const nativeBlockers = node.blockedBy.nodes
+        .filter(blocker => blocker.repository.nameWithOwner === identity)
+        .map(blocker => blocker.number)
+      // GitHub's own dependencies first; without any in this repository,
+      // the body's, leaving out those in another repository.
+      const blockerNumbers =
+        nativeBlockers.length > 0
+          ? nativeBlockers
+          : references(declared(node.body, 'Blocked by') ?? '', identity).filter(
+              (number): number is number => number !== null,
+            )
+      const labels = node.labels.nodes.map(label => label.name)
+      const key = String(node.number)
 
-        return {
-          number: node.number,
-          title: node.title,
-          isOpen: node.state === 'OPEN',
-          closedAt: node.closedAt,
-          updatedAt: node.updatedAt,
-          body: node.body,
-          labels: node.labels.nodes.map(label => label.name),
-          isMap: node.labels.nodes.some(label => label.name === 'wayfinder:map'),
-          // A sub-issue first, then the body's `Parent` section, then a `Part
-          // of #n` line at its top.
-          parent:
-            parent ??
-            // The section's first reference is its parent; one in another
-            // repository gives none, and the `Part of` line is read next.
-            references(declared(node.body, 'Parent') ?? '', identity)[0] ??
-            references(node.body.trimStart().match(/^Part of #\d+/i)?.[0] ?? '', identity)[0] ??
-            null,
-          // GitHub's own dependencies first; without any in this repository,
-          // the body's, leaving out those in another repository.
-          blockedBy:
-            blockers.length > 0
-              ? blockers
-              : references(declared(node.body, 'Blocked by') ?? '', identity).filter(number => number !== null),
-        }
-      })
+      return {
+        key,
+        display: displayTaskKey(key),
+        number: node.number,
+        kind: labels.includes('wayfinder:map') ? 'map' : 'task',
+        location: { kind: 'url', url: node.url ?? `https://github.com/${identity}/issues/${node.number}` },
+        title: node.title,
+        isOpen: node.state === 'OPEN',
+        closedAt: node.closedAt,
+        updatedAt: node.updatedAt,
+        body: node.body,
+        labels,
+        // A sub-issue first, then the body's `Parent` section, then a `Part
+        // of #n` line at its top.
+        parent: parentNumber === null ? null : String(parentNumber),
+        blockedBy: blockerNumbers.map(String),
+      }
+    })
 
     return { identity, tasks }
   },
 })
+
+// A Task Source resolved from the project's config, bound to its source target
+// (`binding`) so caches, in-flight reads and report attribution stay scoped to
+// the active Task Source configuration.
+export type SelectedTaskSource = {
+  binding: string
+  source: TaskSource
+  settleMode: 'missing-or-closed' | 'closed-only'
+}
+
+// Unified config-driven Task Source selector shared by the Deck service and
+// read-only inspect (ADR-0007).
+export const selectTaskSource = async (
+  workspace: string,
+  taskSource: ProjectConfig['taskSource'],
+): Promise<SelectedTaskSource> => {
+  switch (taskSource.type) {
+    case 'github-issues':
+      return {
+        binding: 'github-issues',
+        source: githubIssues(workspace),
+        settleMode: 'missing-or-closed',
+      }
+  }
+}
+
+// Resolves the Task Source of a Configured Project at `workspace`, throwing
+// when the workspace is not configured or its config is malformed.
+export const resolveTaskSource = async (workspace: string): Promise<SelectedTaskSource> => {
+  const project = await readProjectConfig(workspace)
+  if (!project.configured) {
+    throw new Error('This workspace is not a Configured Project: .matt-deck/config.json does not exist')
+  }
+
+  return selectTaskSource(workspace, project.config.taskSource)
+}
+
+export type CachedRead = {
+  binding: string
+  source: SourceRead
+  settleMode: SelectedTaskSource['settleMode']
+  fetchedAt: number
+  endedAt: number
+}
+
+// Source-bound read cache and report identity tracker: caches a Task Source
+// read for `ttlMs` from the time it ended, coalesces concurrent non-refresh
+// reads only within the same source binding, and prevents late responses from
+// a superseded read or old source binding from poisoning the cache or
+// attributing a report to the wrong source.
+export const createSourceCache = (resolve: () => Promise<SelectedTaskSource>, ttlMs: number) => {
+  type InternalRead = { generation: number; cached: CachedRead }
+  let cachedRead: CachedRead | undefined
+  let readGeneration = 0
+  let settledGeneration = 0
+  let inFlight: { generation: number; binding: string; read: Promise<InternalRead> } | undefined
+  let knownIdentity: { binding: string; identity: string } | undefined
+
+  const invalidate = () => {
+    readGeneration++
+    settledGeneration = readGeneration
+    cachedRead = undefined
+    inFlight = undefined
+    knownIdentity = undefined
+  }
+
+  const resolveCurrent = async () => {
+    try {
+      return await resolve()
+    } catch (error) {
+      invalidate()
+      throw error
+    }
+  }
+
+  const readInternal = async (refresh: boolean, preResolved?: SelectedTaskSource): Promise<InternalRead> => {
+    const selected = preResolved ?? (await resolveCurrent())
+    const now = Date.now()
+    if (cachedRead !== undefined && cachedRead.binding !== selected.binding) {
+      cachedRead = undefined
+    }
+    if (knownIdentity !== undefined && knownIdentity.binding !== selected.binding) {
+      knownIdentity = undefined
+    }
+    if (!refresh) {
+      if (inFlight !== undefined && inFlight.binding === selected.binding) {
+        return inFlight.read
+      }
+      if (cachedRead !== undefined && cachedRead.binding === selected.binding && now - cachedRead.endedAt < ttlMs) {
+        return { generation: settledGeneration, cached: cachedRead }
+      }
+    }
+    const generation = ++readGeneration
+    const promise: Promise<InternalRead> = (async () => {
+      try {
+        const source = await selected.source.read()
+        const cached: CachedRead = {
+          binding: selected.binding,
+          source,
+          settleMode: selected.settleMode,
+          fetchedAt: now,
+          endedAt: Date.now(),
+        }
+        const current = await resolve().catch(() => undefined)
+        if (generation > settledGeneration && current?.binding === selected.binding) {
+          cachedRead = cached
+          settledGeneration = generation
+          knownIdentity =
+            source.identity === null ? undefined : { binding: selected.binding, identity: source.identity }
+        }
+
+        return { generation, cached }
+      } catch (error) {
+        const current = await resolve().catch(() => undefined)
+        if (generation > settledGeneration && current?.binding === selected.binding) {
+          cachedRead = undefined
+          settledGeneration = generation
+        }
+        throw error
+      } finally {
+        if (inFlight?.generation === generation) {
+          inFlight = undefined
+        }
+      }
+    })()
+    inFlight = { generation, binding: selected.binding, read: promise }
+
+    return promise
+  }
+
+  const read = async (refresh: boolean): Promise<CachedRead> => (await readInternal(refresh)).cached
+
+  // Resolves the Task Source's identity for keeping a report: reuses the last
+  // observed identity only when the current source binding matches (so reports
+  // survive temporary reachability issues on the same source), otherwise reads
+  // the current source and refuses to return an identity superseded mid-flight.
+  const identityForReport = async (): Promise<string | null> => {
+    const selected = await resolveCurrent()
+    if (knownIdentity !== undefined && knownIdentity.binding === selected.binding) {
+      return knownIdentity.identity
+    }
+    if (knownIdentity !== undefined && knownIdentity.binding !== selected.binding) {
+      knownIdentity = undefined
+    }
+    const loaded = await readInternal(cachedRead?.source.identity === null, selected)
+    const after = await resolveCurrent()
+    if (after.binding !== selected.binding) {
+      throw new TaskSourceError('failed', 'Task Source changed while resolving source identity')
+    }
+    if (loaded.generation < settledGeneration) {
+      if (
+        knownIdentity !== undefined &&
+        knownIdentity.binding === after.binding &&
+        knownIdentity.identity === loaded.cached.source.identity
+      ) {
+        return knownIdentity.identity
+      }
+      throw new TaskSourceError('failed', 'Task Source changed while resolving source identity')
+    }
+
+    return loaded.cached.source.identity
+  }
+
+  return { read, identityForReport, invalidate }
+}

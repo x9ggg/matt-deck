@@ -1,21 +1,35 @@
 // One read-only diagnostic snapshot, shared by the CLI and Deck service.
 import { readProjectConfig } from './config.ts'
+import type { ProjectConfig } from './config.ts'
+import { numericTaskKey } from './keys.ts'
 import { readOccupancies } from './occupancy.ts'
 import type { NameSession } from './occupancy.ts'
 import { evidencedTasks } from './reports.ts'
 import { statePath } from './state.ts'
-import { githubIssues, listTasks, TaskSourceError } from './tasks.ts'
+import { listTasks, selectTaskSource, TaskSourceError } from './tasks.ts'
 
-const inspectTasks = async (workspace: string, home: string, nameSession: NameSession) => {
+const inspectTasks = async (
+  workspace: string,
+  taskSource: ProjectConfig['taskSource'],
+  home: string,
+  nameSession: NameSession,
+) => {
+  const selected = await selectTaskSource(workspace, taskSource)
   const fetchedAt = Date.now()
-  const source = await githubIssues(workspace).read()
+  const source = await selected.source.read()
+  if (source.identity === null) {
+    return {
+      tasks: listTasks(source, fetchedAt, new Map(), new Set(), nameSession),
+      occupancies: [],
+    }
+  }
   const occupants = readOccupancies(home, source.identity, Date.now())
-  const open = new Set(source.tasks.filter(task => task.isOpen).map(task => task.number))
+  const open = new Set(source.tasks.filter(task => task.isOpen).map(task => task.key))
   const occupancies = [...occupants]
     .filter(([task]) => open.has(task))
     .map(([task, { session, host, isOrphaned }]) => {
       const named = nameSession(session, host)
-      return { task, session, sessionHost: named.host, sessionShort: named.short, isOrphaned }
+      return { task: numericTaskKey(task) ?? task, session, sessionHost: named.host, sessionShort: named.short, isOrphaned }
     })
 
   return {
@@ -39,7 +53,7 @@ export const inspectProject = async (workspace: string, home: string, nameSessio
     }
   }
   try {
-    return { ...context, ok: true, ...(await inspectTasks(workspace, home, nameSession)) }
+    return { ...context, ok: true, ...(await inspectTasks(workspace, project.config.taskSource, home, nameSession)) }
   } catch (error) {
     if (!(error instanceof TaskSourceError)) throw error
     return { ...context, ok: false, failure: { kind: error.kind, message: error.message } }

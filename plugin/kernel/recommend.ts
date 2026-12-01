@@ -2,19 +2,26 @@
 // with the Task Snapshot it carries, and the Recommendations the agent
 // reports back, kept by request in the local state (ADR-0005).
 // Host-agnostic: it knows a Task list and a home directory.
+import { displayTaskKey } from './keys.ts'
+import type { TaskKey } from './keys.ts'
 import { hasStateTable, openState, readState } from './state.ts'
 import type { Task, TaskList } from './tasks.ts'
 
 // The Tasks in a few lines for the agent: the open ones by group, the
 // closed ones counted.
 export const snapshotOf = (list: TaskList) => {
+  const byKey = new Map<TaskKey, Task>(
+    [...list.containers, ...Object.values(list.groups).flat()].map(task => [task.key, task]),
+  )
+  const displayOf = (key: TaskKey) => byKey.get(key)?.display ?? displayTaskKey(key)
   const line = (task: Task) => {
     const labels = task.labels.length > 0 ? ` [${task.labels.join(', ')}]` : ''
-    const parent = task.parent !== null ? ` (in #${task.parent})` : ''
-    const blockers = task.blockers.length > 0 ? `, blocked by ${task.blockers.map(number => `#${number}`).join(' ')}` : ''
+    const parent = task.parentKey !== null ? ` (in ${displayOf(task.parentKey)})` : ''
+    const blockers =
+      task.blockerKeys.length > 0 ? `, blocked by ${task.blockerKeys.map(displayOf).join(' ')}` : ''
     const orphaned = task.isOrphaned ? ', Orphaned: its Session has ended' : ''
 
-    return `- #${task.number} ${task.title}${labels}${parent}${blockers}${orphaned}`
+    return `- ${task.display} ${task.title}${labels}${parent}${blockers}${orphaned}`
   }
   const section = (title: string, lines: string[]) => (lines.length > 0 ? [`${title}:`, ...lines] : [`${title}: none`])
   const done = list.groups.done.length
@@ -26,7 +33,7 @@ export const snapshotOf = (list: TaskList) => {
         .filter(container => container.isOpen)
         .map(
           container =>
-            `- #${container.number} ${container.title} (${container.kind}, ${container.progress.closed} of ${container.progress.total} Child Tasks closed)`,
+            `- ${container.display} ${container.title} (${container.kind}, ${container.progress.closed} of ${container.progress.total} Child Tasks closed)`,
         ),
     ),
     ...section('Ready', list.groups.ready.map(line)),
@@ -46,9 +53,16 @@ export const askArgs = (requestId: string, snapshot: string) =>
   'task (the number of the Task to do next, or null), nextStep, skill (the skill to use, as it is called), ' +
   'reason and blockers. Then answer in a sentence or two.'
 
-// What the agent reports for a request: the Task to do next by number, or
-// null for none, and the four texts, each "" where there is nothing to say.
-export type Recommendation = { task: number | null; nextStep: string; skill: string; reason: string; blockers: string }
+// What the agent reports for a request: the Task to do next by GitHub issue
+// number or canonical string Task Key, or null for none, and the four texts,
+// each "" where there is nothing to say.
+export type Recommendation = {
+  task: number | TaskKey | null
+  nextStep: string
+  skill: string
+  reason: string
+  blockers: string
+}
 
 // Keeps the Recommendation for a request; a later report for the same
 // request replaces it.

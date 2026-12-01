@@ -4,6 +4,8 @@
 // Host-agnostic: it knows a home directory, a Task Source's identity and
 // Sessions by their ids.
 import type { DatabaseSync } from 'node:sqlite'
+import { compareTaskKeys, numericTaskKey } from './keys.ts'
+import type { TaskKey } from './keys.ts'
 import { hasStateTable, openState, readState } from './state.ts'
 
 // How the Deck service names a Session in its answers: its host and its id
@@ -20,28 +22,48 @@ export type Occupant = { session: string; host: string | null; isOrphaned: boole
 const ORPHANED_AFTER_MS = 180_000
 
 const occupantsIn = (db: DatabaseSync, source: string, now: number) => {
-  // Older state may predate heartbeats, or hosts. A missing Session has
-  // never beat.
+  // Older state may predate heartbeats, hosts, or text-key tables. A missing
+  // Session has never beat.
   const sessions = hasStateTable(db, 'sessions')
     ? 'sessions'
     : '(SELECT NULL AS session, NULL AS beat_at, NULL AS is_ended)'
   const hosts = hasStateTable(db, 'session_hosts') ? 'session_hosts' : '(SELECT NULL AS session, NULL AS host)'
-  const rows = db.prepare(
-    `SELECT task, occupancies.session AS session, beat_at, is_ended, host FROM occupancies LEFT JOIN ${sessions} USING (session) LEFT JOIN ${hosts} USING (session) WHERE source = ? ORDER BY task`,
-  ).all(source)
-  return new Map<number, Occupant>(rows.map(row => [row.task as number, {
+  const toOccupant = (row: Record<string, unknown>): Occupant => ({
     session: row.session as string,
     host: row.host as string | null,
     isOrphaned: row.beat_at === null || row.is_ended === 1 || now - (row.beat_at as number) > ORPHANED_AFTER_MS,
-  }]))
+  })
+  const entries: [TaskKey, Occupant][] = []
+  if (hasStateTable(db, 'occupancies')) {
+    const rows = db
+      .prepare(
+        `SELECT task, occupancies.session AS session, beat_at, is_ended, host FROM occupancies LEFT JOIN ${sessions} USING (session) LEFT JOIN ${hosts} USING (session) WHERE source = ? ORDER BY task`,
+      )
+      .all(source)
+    for (const row of rows) {
+      entries.push([String(row.task as number), toOccupant(row)])
+    }
+  }
+  if (hasStateTable(db, 'task_occupancies')) {
+    const rows = db
+      .prepare(
+        `SELECT task, task_occupancies.session AS session, beat_at, is_ended, host FROM task_occupancies LEFT JOIN ${sessions} USING (session) LEFT JOIN ${hosts} USING (session) WHERE source = ? ORDER BY task`,
+      )
+      .all(source)
+    for (const row of rows) {
+      entries.push([row.task as string, toOccupant(row)])
+    }
+  }
+  entries.sort(([a], [b]) => compareTaskKeys(a, b))
+
+  return new Map<TaskKey, Occupant>(entries)
 }
 
 // Read without releasing closed Tasks or creating a state file.
 export const readOccupancies = (home: string, source: string, now: number) => {
   const db = readState(home)
-  if (db === undefined) return new Map<number, Occupant>()
+  if (db === undefined) return new Map<TaskKey, Occupant>()
   try {
-    if (!hasStateTable(db, 'occupancies')) return new Map<number, Occupant>()
     return occupantsIn(db, source, now)
   } finally {
     db.close()
@@ -66,16 +88,16 @@ const BY_LINK = /^https:\/\/github\.com\/([^/\s?#]+\/[^/\s?#]+)\/issues\/(\d+)\/
 // The Task the first word of `text` refers to, with the repository a link
 // names, if any; undefined where it refers to none. Punctuation right after
 // the reference is not part of it.
-export const taskReference = (text: string): { task: number; repository?: string } | undefined => {
+export const taskReference = (text: string): { task: TaskKey; repository?: string } | undefined => {
   const first = text.trimStart()
   const word = first.slice(0, first.search(/\s|$/))
   const byNumber = BY_NUMBER.exec(word)
-  if (byNumber !== null) return { task: Number(byNumber[1]) }
+  if (byNumber !== null) return { task: String(Number(byNumber[1])) }
   const cut = word.search(FULL_WIDTH)
   let end = cut === -1 ? word.length : cut
   while (end > 0 && AFTER_REFERENCE.has(word[end - 1]!)) end--
   const byLink = BY_LINK.exec(word.slice(0, end))
-  return byLink === null ? undefined : { task: Number(byLink[2]), repository: byLink[1] }
+  return byLink === null ? undefined : { task: String(Number(byLink[2])), repository: byLink[1] }
 }
 
 // The Tasks a prompt runs `call`, the host's call of implement, on: each line
@@ -121,23 +143,26 @@ export const endSession = (home: string, session: string, now: number) => {
 export const occupy = (
   home: string,
   source: string,
-  task: number,
+  task: TaskKey,
   session: string,
   now: number,
   takeOverFrom: string | undefined,
 ) => {
+  const num = numericTaskKey(task)
+  const table = num !== null ? 'occupancies' : 'task_occupancies'
+  const keyValue = num !== null ? num : task
   const db = openState(home)
   try {
     if (takeOverFrom !== undefined) {
-      db.prepare('UPDATE occupancies SET session = ?, occupied_at = ? WHERE source = ? AND task = ? AND session = ?').run(
+      db.prepare(`UPDATE ${table} SET session = ?, occupied_at = ? WHERE source = ? AND task = ? AND session = ?`).run(
         session,
         now,
         source,
-        task,
+        keyValue,
         takeOverFrom,
       )
     }
-    db.prepare('INSERT OR IGNORE INTO occupancies VALUES (?, ?, ?, ?)').run(source, task, session, now)
+    db.prepare(`INSERT OR IGNORE INTO ${table} VALUES (?, ?, ?, ?)`).run(source, keyValue, session, now)
 
     return occupantsIn(db, source, now).get(task)!
   } finally {
@@ -147,11 +172,14 @@ export const occupy = (
 
 // Releases the Occupancy `session` holds of the Task `task`; answers whether
 // it held one. One that passed to another Session since stays with it.
-export const release = (home: string, source: string, task: number, session: string) => {
+export const release = (home: string, source: string, task: TaskKey, session: string) => {
+  const num = numericTaskKey(task)
+  const table = num !== null ? 'occupancies' : 'task_occupancies'
+  const keyValue = num !== null ? num : task
   const db = openState(home)
   try {
     return (
-      db.prepare('DELETE FROM occupancies WHERE source = ? AND task = ? AND session = ?').run(source, task, session)
+      db.prepare(`DELETE FROM ${table} WHERE source = ? AND task = ? AND session = ?`).run(source, keyValue, session)
         .changes > 0
     )
   } finally {
@@ -159,21 +187,38 @@ export const release = (home: string, source: string, task: number, session: str
   }
 }
 
-// The Occupancies of the Task Source's open Tasks, `open`, by Task number,
-// as a read begun at `readAt` found them, each Orphaned at `now` when its
-// Session has ended, has not beaten for too long, or never beat. Those of
-// every other Task are released: a Task closed, or no longer in the source.
+// The Occupancies of the Task Source's open Tasks, `open`, by Task Key, as a
+// read begun at `readAt` found them, each Orphaned at `now` when its Session
+// has ended, has not beaten for too long, or never beat. Without
+// `releaseOnly`, those of every Task outside `open` are released (closed or
+// no longer in the source); with `releaseOnly`, only Tasks explicitly read as
+// closed are released so temporarily absent local files keep their Occupancy.
 // One recorded after the read began stays: it was recorded on a later read,
 // which found its Task open.
-export const settleOccupancies = (home: string, source: string, open: number[], readAt: number, now: number) => {
+export const settleOccupancies = (
+  home: string,
+  source: string,
+  open: readonly TaskKey[],
+  readAt: number,
+  now: number,
+  releaseOnly?: ReadonlySet<TaskKey>,
+) => {
   const db = openState(home)
   try {
+    const openSet = new Set(open)
     const held = occupantsIn(db, source, now)
-    const release = db.prepare('DELETE FROM occupancies WHERE source = ? AND task = ? AND occupied_at <= ?')
-    for (const task of held.keys()) {
-      if (!open.includes(task)) {
+    const releaseInt = db.prepare('DELETE FROM occupancies WHERE source = ? AND task = ? AND occupied_at <= ?')
+    const releaseText = db.prepare('DELETE FROM task_occupancies WHERE source = ? AND task = ? AND occupied_at <= ?')
+    for (const task of [...held.keys()]) {
+      const shouldRelease = releaseOnly === undefined ? !openSet.has(task) : releaseOnly.has(task)
+      if (shouldRelease) {
         held.delete(task)
-        release.run(source, task, readAt)
+        const num = numericTaskKey(task)
+        if (num !== null) {
+          releaseInt.run(source, num, readAt)
+        } else {
+          releaseText.run(source, task, readAt)
+        }
       }
     }
 
