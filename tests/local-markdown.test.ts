@@ -29,12 +29,21 @@ const FAKE_CLOCK = join(import.meta.dirname, 'fake-clock.ts')
 const CLI = join(import.meta.dirname, '..', 'plugin', 'cli', 'main.ts')
 const exec = promisify(execFile)
 
-const startDeck = (cwd: string, env: Record<string, string> = {}, host = 'claude-code') => {
-  const child = spawn(process.execPath, ['--import', FAKE_CLOCK, SERVER, '--host', host], {
-    cwd,
-    env: { ...process.env, HOME: mkdtempSync(join(tmpdir(), 'deck-local-home-')), ...env },
-    stdio: ['pipe', 'pipe', 'inherit'],
-  })
+const startDeck = (
+  cwd: string,
+  env: Record<string, string> = {},
+  host = 'claude-code',
+  extraImports: string[] = [],
+) => {
+  const child = spawn(
+    process.execPath,
+    [...extraImports.flatMap(file => ['--import', file]), '--import', FAKE_CLOCK, SERVER, '--host', host],
+    {
+      cwd,
+      env: { ...process.env, HOME: mkdtempSync(join(tmpdir(), 'deck-local-home-')), ...env },
+      stdio: ['pipe', 'pipe', 'inherit'],
+    },
+  )
   const waiting = new Map<number, (message: any) => void>()
   let unread = ''
   child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
@@ -63,6 +72,16 @@ const startDeck = (cwd: string, env: Record<string, string> = {}, host = 'claude
     request,
     callTool: (name: string, args: object = {}) =>
       request('tools/call', { name, arguments: args }).then(reply => reply.result),
+    callFrom: (session: string | undefined, name: string, args: object = {}) =>
+      request('tools/call', {
+        name,
+        arguments: args,
+        ...(session === undefined ? {} : { _meta: { threadId: session } }),
+      }).then(reply => reply.result),
+    cpuMs: async () => {
+      const { stdout } = await exec('ps', ['-o', 'time=', '-p', String(child.pid)])
+      return Math.round(stdout.trim().split(':').reduce((ms, part) => ms * 60 + Number(part) * 1000, 0))
+    },
     stop: () => child.kill('SIGKILL'),
   }
 }
@@ -1417,4 +1436,994 @@ process.exitCode = 1
     refreshedLocal.groups.ready.map((task: any) => task.key),
     ['local/01', 'local/02'],
   )
+})
+
+const HOOK_TOOL = 'deck_prompt_submitted'
+const CODEX_SESSION = '019a0000-0000-7000-8000-abcdef123456'
+const CODEX_OTHER = '019a0000-0000-7000-8000-fedcba654321'
+
+const writeSkill = (dir: string, name: string, description: string) =>
+  writeDoc(dir, `${name}/SKILL.md`, `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n`)
+
+const writeInstalledPlugins = (home: string, plugins: Record<string, { scope: string; installPath: string }[]>) =>
+  writeDoc(home, '.claude/plugins/installed_plugins.json', JSON.stringify({ version: 2, plugins }))
+
+const localPromptOf = (call: string, formattedPath: string, taskKey: string) =>
+  `${call} ${formattedPath}\n\n` +
+  `When you finish, call the tool deck_report with task ${JSON.stringify(taskKey)}: what you did, ` +
+  'and the Acceptance Evidence for each acceptance criterion with where it comes from.'
+
+const githubPromptOf = (call: string, number: number) =>
+  `${call} #${number}\n\n` +
+  `When you finish, call the tool deck_report for Task #${number}: what you did, ` +
+  'and the Acceptance Evidence for each acceptance criterion with where it comes from.'
+
+test('deck_execute emits Workspace-relative paths (quoted when needed) and stable Task Key deck_report instructions for local Markdown, rejects missing/closed/colliding tasks, and keeps GitHub #N format unchanged', async t => {
+  const user = await tempDir('deck-exec-home-')
+  const skillsDir = join(user, '.agents', 'skills')
+  await writeSkill(skillsDir, 'implement', 'Execute a Task.')
+  const pluginPath = join(user, '.claude', 'plugins', 'cache', 'official', 'mattpocock-skills', '1.0.0')
+  await writeSkill(join(pluginPath, 'skills', 'engineering'), 'implement', 'Execute a Task.')
+  await writeInstalledPlugins(user, { 'mattpocock-skills@official': [{ scope: 'user', installPath: pluginPath }] })
+
+  // 1. Standard `.scratch` root with open, root standalone, closed, and colliding tasks.
+  const ws = await localWorkspace('.scratch')
+  await writeDoc(ws, '.scratch/auth/spec.md', '# Auth Spec\n\nAuth work.\n')
+  await writeDoc(ws, '.scratch/auth/issues/01-login.md', '# Login\n\nStatus: open\n')
+  await writeDoc(ws, '.scratch/auth/issues/02-done.md', '# Already Done\n\nStatus: done\n')
+  await writeDoc(ws, '.scratch/issues/01-root.md', '# Root Task\n\nStatus: open\n')
+  await writeDoc(ws, '.scratch/dup/issues/1-alpha.md', '# Alpha\n\nStatus: open\n')
+  await writeDoc(ws, '.scratch/dup/issues/01-beta.md', '# Beta\n\nStatus: open\n')
+
+  const claudeDir = startDeck(ws, { HOME: user }, 'claude-code')
+  const codexDir = startDeck(ws, { HOME: user }, 'codex')
+  t.after(claudeDir.stop)
+  t.after(codexDir.stop)
+
+  const claudeOpen = (await claudeDir.callTool('deck_execute', { task: 'auth/01' })).structuredContent
+  const codexOpen = (await codexDir.callTool('deck_execute', { task: 'auth/01' })).structuredContent
+  const rootOpen = (await claudeDir.callTool('deck_execute', { task: 'issues/01' })).structuredContent
+
+  assert.deepEqual(claudeOpen, {
+    ok: true,
+    prompt: localPromptOf('/implement', '.scratch/auth/issues/01-login.md', 'auth/01'),
+  })
+  assert.deepEqual(codexOpen, {
+    ok: true,
+    prompt: localPromptOf('$implement', '.scratch/auth/issues/01-login.md', 'auth/01'),
+  })
+  assert.deepEqual(rootOpen, {
+    ok: true,
+    prompt: localPromptOf('/implement', '.scratch/issues/01-root.md', 'issues/01'),
+  })
+
+  // Slug rename on disk is reflected immediately (reads past cache) while keeping Task Key stable.
+  await rename(join(ws, '.scratch/auth/issues/01-login.md'), join(ws, '.scratch/auth/issues/01-oauth-login.md'))
+  const afterRename = (await claudeDir.callTool('deck_execute', { task: 'auth/01' })).structuredContent
+  assert.deepEqual(afterRename, {
+    ok: true,
+    prompt: localPromptOf('/implement', '.scratch/auth/issues/01-oauth-login.md', 'auth/01'),
+  })
+
+  // Rejects non-existent, numeric GitHub key, closed, and duplicate-number colliding tasks.
+  const missingTask = (await claudeDir.callTool('deck_execute', { task: 'auth/99' })).structuredContent
+  const numericOnLocal = (await claudeDir.callTool('deck_execute', { task: 1 })).structuredContent
+  const closedTask = (await claudeDir.callTool('deck_execute', { task: 'auth/02' })).structuredContent
+  const collidedTask = (await claudeDir.callTool('deck_execute', { task: 'dup/01' })).structuredContent
+
+  assert.equal(missingTask.ok, false)
+  assert.equal(missingTask.failure.kind, 'not-open')
+  assert.match(missingTask.failure.message, /auth\/99/)
+
+  assert.equal(numericOnLocal.ok, false)
+  assert.equal(numericOnLocal.failure.kind, 'not-open')
+
+  assert.equal(closedTask.ok, false)
+  assert.equal(closedTask.failure.kind, 'not-open')
+  assert.match(closedTask.failure.message, /auth\/02 is closed/)
+
+  assert.equal(collidedTask.ok, false)
+  assert.equal(collidedTask.failure.kind, 'not-open')
+  assert.match(collidedTask.failure.message, /01-beta\.md/)
+  assert.match(collidedTask.failure.message, /1-alpha\.md/)
+
+  // 2. Paths with spaces, quotes, or full-width punctuation are properly quoted; plugin skill call prefix works.
+  const spacedWs = await tempDir('deck-exec-spaced-')
+  await writeDoc(
+    spacedWs,
+    '.matt-deck/config.json',
+    JSON.stringify({
+      taskSource: { type: 'local-markdown', path: 'docs/local tasks' },
+      skillSource: { type: 'plugin', name: 'mattpocock-skills' },
+    }),
+  )
+  await writeDoc(spacedWs, 'docs/local tasks/my feature/issues/01-login flow.md', '# Login Flow\n\nStatus: open\n')
+  await writeDoc(spacedWs, 'docs/local tasks/my feature/issues/02-say "hi".md', '# Say Hi\n\nStatus: open\n')
+  await writeDoc(spacedWs, 'docs/local tasks/my feature/issues/03-登录，注册.md', '# CJK Punct\n\nStatus: open\n')
+  await writeDoc(spacedWs, 'docs/local tasks/my feature/issues/04-a\\b.md', '# Backslash Slug\n\nStatus: open\n')
+  await writeDoc(spacedWs, 'docs/local tasks/say "hi"/issues/01-quoted scope.md', '# Quoted Scope\n\nStatus: open\n')
+
+  const pluginDeck = startDeck(spacedWs, { HOME: user }, 'claude-code')
+  t.after(pluginDeck.stop)
+
+  assert.deepEqual((await pluginDeck.callTool('deck_execute', { task: 'my feature/01' })).structuredContent, {
+    ok: true,
+    prompt: localPromptOf('/mattpocock-skills:implement', '"docs/local tasks/my feature/issues/01-login flow.md"', 'my feature/01'),
+  })
+  assert.deepEqual((await pluginDeck.callTool('deck_execute', { task: 'my feature/02' })).structuredContent, {
+    ok: true,
+    prompt: localPromptOf('/mattpocock-skills:implement', '"docs/local tasks/my feature/issues/02-say \\"hi\\".md"', 'my feature/02'),
+  })
+  assert.deepEqual((await pluginDeck.callTool('deck_execute', { task: 'my feature/03' })).structuredContent, {
+    ok: true,
+    prompt: localPromptOf('/mattpocock-skills:implement', '"docs/local tasks/my feature/issues/03-登录，注册.md"', 'my feature/03'),
+  })
+  assert.deepEqual((await pluginDeck.callTool('deck_execute', { task: 'my feature/04' })).structuredContent, {
+    ok: true,
+    prompt: localPromptOf('/mattpocock-skills:implement', '"docs/local tasks/my feature/issues/04-a\\\\b.md"', 'my feature/04'),
+  })
+  assert.deepEqual((await pluginDeck.callTool('deck_execute', { task: 'say "hi"/01' })).structuredContent, {
+    ok: true,
+    prompt: localPromptOf('/mattpocock-skills:implement', '"docs/local tasks/say \\"hi\\"/issues/01-quoted scope.md"', 'say "hi"/01'),
+  })
+
+  // 3. Missing root, broken symlink root, and missing implement skill all return structured failures.
+  const missingRootWs = await localWorkspace('.scratch')
+  const emptyHome = await tempDir('deck-exec-empty-home-')
+  await writeSkill(join(emptyHome, '.agents', 'skills'), 'implement', 'Execute a Task.')
+  const missingRootDeck = startDeck(missingRootWs, { HOME: emptyHome })
+  t.after(missingRootDeck.stop)
+  const execMissingRoot = (await missingRootDeck.callTool('deck_execute', { task: 'auth/01' })).structuredContent
+  assert.equal(execMissingRoot.ok, false)
+  assert.equal(execMissingRoot.failure.kind, 'not-open')
+  // Only `.agents` exists under emptyHome; no `.matt-deck` state was created.
+  assert.deepEqual(await readdir(emptyHome), ['.agents'])
+
+  const brokenWs = await localWorkspace('.scratch')
+  await symlink(join(brokenWs, 'no-such-dir'), join(brokenWs, '.scratch'))
+  const brokenDeck = startDeck(brokenWs, { HOME: user })
+  t.after(brokenDeck.stop)
+  const execBroken = (await brokenDeck.callTool('deck_execute', { task: 'auth/01' })).structuredContent
+  assert.equal(execBroken.ok, false)
+  assert.equal(execBroken.failure.kind, 'broken-symlink')
+
+  const noSkillHome = await tempDir('deck-exec-noskill-')
+  await writeSkill(join(noSkillHome, '.agents', 'skills'), 'tdd', 'Write tests first.')
+  const noSkillDeck = startDeck(ws, { HOME: noSkillHome })
+  t.after(noSkillDeck.stop)
+  assert.deepEqual((await noSkillDeck.callTool('deck_execute', { task: 'auth/01' })).structuredContent, {
+    ok: false,
+    failure: { kind: 'unknown-skill', message: 'the Skill Source has no skill named implement' },
+  })
+
+  // 4. GitHub Issues keeps the exact `#N` prompt format unchanged on both hosts and rejects non-numeric keys.
+  const ghWs = await tempDir('deck-exec-gh-')
+  await writeDoc(
+    ghWs,
+    '.matt-deck/config.json',
+    JSON.stringify({
+      taskSource: { type: 'github-issues' },
+      skillSource: { type: 'directory', path: '~/.agents/skills' },
+    }),
+  )
+  const ghClaude = startDeck(ghWs, { HOME: user }, 'claude-code')
+  const ghCodex = startDeck(ghWs, { HOME: user }, 'codex')
+  t.after(ghClaude.stop)
+  t.after(ghCodex.stop)
+
+  assert.deepEqual((await ghClaude.callTool('deck_execute', { task: 7 })).structuredContent, {
+    ok: true,
+    prompt: githubPromptOf('/implement', 7),
+  })
+  assert.deepEqual((await ghCodex.callTool('deck_execute', { task: '7' })).structuredContent, {
+    ok: true,
+    prompt: githubPromptOf('$implement', 7),
+  })
+  const localKeyOnGh = (await ghClaude.callTool('deck_execute', { task: 'auth/01' })).structuredContent
+  assert.equal(localKeyOnGh.ok, false)
+  assert.equal(localKeyOnGh.failure.kind, 'not-open')
+})
+
+test('shared submit-hook parser in deck_occupy and Codex deck_prompt_submitted recognizes indexed paths and full Task Keys, rejects bare numbers and stale/colliding paths, and disambiguates multi-feature numbers', async t => {
+  const user = await tempDir('deck-hook-home-')
+  await writeSkill(join(user, '.agents', 'skills'), 'implement', 'Execute a Task.')
+
+  // 1. Multi-feature workspace where auth/01, billing/01, and issues/01 share number 01.
+  const ws = await localWorkspace('.scratch')
+  await writeDoc(ws, '.scratch/auth/spec.md', '# Auth Spec\n\nAuth.\n')
+  await writeDoc(ws, '.scratch/auth/issues/01-login.md', '# Auth Login\n\nStatus: open\n')
+  await writeDoc(ws, '.scratch/auth/issues/02-closed.md', '# Auth Closed\n\nStatus: closed\n')
+  await writeDoc(ws, '.scratch/billing/issues/01-plan.md', '# Billing Plan\n\nStatus: open\n')
+  await writeDoc(ws, '.scratch/issues/01-root.md', '# Root Cleanup\n\nStatus: open\n')
+  await writeDoc(ws, '.scratch/dup/issues/1-alpha.md', '# Alpha\n\nStatus: open\n')
+  await writeDoc(ws, '.scratch/dup/issues/01-beta.md', '# Beta\n\nStatus: open\n')
+
+  const claude = startDeck(ws, { HOME: user }, 'claude-code')
+  const codex = startDeck(ws, { HOME: user }, 'codex')
+  t.after(claude.stop)
+  t.after(codex.stop)
+
+  await claude.callTool('deck_heartbeat', { session: 'claude-a' })
+
+  // Bare numbers and invalid/non-canonical references MUST be rejected on BOTH hosts without guessing.
+  const rejectedBare = ['01', '#01', '1', '#1', '01.', '#01，接着做', '"01"', '"#01"', "'01'"]
+  const rejectedOther = [
+    '',
+    '   ',
+    '先看看',
+    'auth/1',
+    'auth/001',
+    '01-login',
+    'https://github.com/acme/shop/issues/1',
+    '../outside/01-login.md',
+    '/tmp/01-login.md',
+    '\\\\server\\share\\01-login.md',
+    '~/.scratch/auth/issues/01-login.md',
+    '".scratch/auth/issues/01-login.md',
+    '".scratch/auth/issues/01-login.md"extra',
+  ]
+  for (const ref of rejectedBare) {
+    const answer = (await claude.callTool('deck_occupy', { session: 'claude-a', reference: ref })).structuredContent
+    assert.equal(answer.ok, false, `bare ${ref} should fail`)
+    assert.equal(answer.failure.kind, 'no-reference', `bare ${ref} kind`)
+    assert.match(answer.failure.message, /Bare task number/, `bare ${ref} message`)
+    assert.equal(answer.task, undefined, `bare ${ref} must not name a task`)
+  }
+  for (const ref of rejectedOther) {
+    const answer = (await claude.callTool('deck_occupy', { session: 'claude-a', reference: ref })).structuredContent
+    assert.equal(answer.ok, false, `other ${ref} should fail`)
+    assert.equal(answer.failure.kind, 'no-reference', `other ${ref} kind`)
+  }
+
+  // Codex hook receives all rejected forms at once (plus wrong-host /implement and indented $implement): answers silent and occupies nothing.
+  const codexRejected = await codex.callFrom(CODEX_SESSION, HOOK_TOOL, {
+    prompt: [
+      ...[...rejectedBare, ...rejectedOther].map(ref => `$implement ${ref}`),
+      '/implement .scratch/auth/issues/01-login.md',
+      ' $implement auth/01',
+      'mid-line $implement .scratch/auth/issues/01-login.md',
+    ].join('\n'),
+  })
+  assert.deepEqual(codexRejected, { content: [], isError: false })
+  assert.deepEqual((await claude.callTool('deck_tasks', { refresh: true })).structuredContent.groups.inProgress, [])
+
+  // Unmatched/root-stripped/bare-filename/Windows-separator paths fail clearly with refresh guidance (NOT silent no-reference).
+  for (const unmatched of [
+    '01-login.md',
+    'auth/issues/01-login.md',
+    '.scratch/auth/issues/01-nonexistent.md',
+    '.scratch\\auth\\issues\\01-login.md',
+  ]) {
+    const answer = (await claude.callTool('deck_occupy', { session: 'claude-a', reference: unmatched })).structuredContent
+    assert.equal(answer.ok, false, unmatched)
+    assert.equal(answer.failure.kind, 'not-open', unmatched)
+    assert.match(answer.failure.message, /refresh/i, unmatched)
+    assert.equal(answer.task, undefined, unmatched)
+  }
+
+  // Closed and colliding tasks fail cleanly by both path and canonical Task Key.
+  for (const closedRef of ['.scratch/auth/issues/02-closed.md', 'auth/02']) {
+    const answer = (await claude.callTool('deck_occupy', { session: 'claude-a', reference: closedRef })).structuredContent
+    assert.equal(answer.ok, false, closedRef)
+    assert.equal(answer.task, 'auth/02', closedRef)
+    assert.equal(answer.failure.kind, 'not-open', closedRef)
+    assert.match(answer.failure.message, /auth\/02 is closed/, closedRef)
+  }
+  for (const dupRef of ['.scratch/dup/issues/01-beta.md', './.scratch/dup/issues/1-alpha.md', 'dup/01']) {
+    const answer = (await claude.callTool('deck_occupy', { session: 'claude-a', reference: dupRef })).structuredContent
+    assert.equal(answer.ok, false, dupRef)
+    assert.equal(answer.task, 'dup/01', dupRef)
+    assert.equal(answer.failure.kind, 'not-open', dupRef)
+    assert.match(answer.failure.message, /01-beta\.md/, dupRef)
+  }
+
+  // Multi-feature disambiguation: full Execute Prompt from deck_execute, `./` prefix,
+  // and canonical Task Keys each hit ONLY their exact target task.
+  const execAuth = (await claude.callTool('deck_execute', { task: 'auth/01' })).structuredContent
+  assert.equal(execAuth.ok, true)
+  const authArgs = execAuth.prompt.slice('/implement '.length)
+  const occAuth = (await claude.callTool('deck_occupy', { session: 'claude-a', reference: authArgs })).structuredContent
+  assert.deepEqual(occAuth, {
+    ok: true,
+    task: 'auth/01',
+    occupied: true,
+    occupant: 'claude-a',
+    occupantHost: 'claude-code',
+    occupantShort: 'claude-a',
+  })
+
+  // `./` prefix + trailing punctuation hits billing/01 alone; auth/01 and issues/01 unaffected.
+  const occBilling = (
+    await claude.callTool('deck_occupy', { session: 'claude-a', reference: './.scratch/billing/issues/01-plan.md，先写测试' })
+  ).structuredContent
+  assert.equal(occBilling.ok, true)
+  assert.equal(occBilling.task, 'billing/01')
+  assert.equal(occBilling.occupied, true)
+
+  // Codex hook recognizes full canonical Task Key (`issues/01`) with trailing punctuation,
+  // skipping earlier bare numbers and stale paths on previous lines.
+  const codexMixed = await codex.callFrom(CODEX_SESSION, HOOK_TOOL, {
+    prompt: [
+      'a draft mentioning $implement auth/01 in the middle',
+      '$implement 01',
+      '$implement #01',
+      '$implement .scratch/auth/issues/01-stale.md',
+      '$implement .scratch/auth/issues/02-closed.md',
+      '$implement .scratch/dup/issues/01-beta.md',
+      '$implement issues/01，开始处理',
+    ].join('\n'),
+  })
+  assert.deepEqual(codexMixed, { content: [], isError: false })
+
+  const afterOcc = (await claude.callTool('deck_tasks', { refresh: true })).structuredContent
+  assert.deepEqual(
+    Object.fromEntries(afterOcc.groups.inProgress.map((task: any) => [task.key, task.occupant])),
+    {
+      'auth/01': 'claude-a',
+      'billing/01': 'claude-a',
+      'issues/01': CODEX_SESSION,
+    },
+  )
+
+  // Stale/renamed path rejection EVEN within the 15-second cache window:
+  // release auth/01, warm cache via deck_tasks, rename 01-login.md -> 01-oauth-login.md,
+  // then try occupying with the old path on BOTH Claude Code and Codex.
+  assert.deepEqual((await claude.callTool('deck_release', { task: 'auth/01', session: 'claude-a' })).structuredContent, {
+    ok: true,
+    released: true,
+  })
+  await codex.callTool('deck_tasks', { refresh: true })
+  await rename(join(ws, '.scratch/auth/issues/01-login.md'), join(ws, '.scratch/auth/issues/01-oauth-login.md'))
+
+  const staleClaude = (
+    await claude.callTool('deck_occupy', { session: 'claude-a', reference: '.scratch/auth/issues/01-login.md' })
+  ).structuredContent
+  assert.equal(staleClaude.ok, false)
+  assert.equal(staleClaude.failure.kind, 'not-open')
+  assert.equal(staleClaude.task, undefined)
+  assert.match(staleClaude.failure.message, /refresh/i)
+
+  // Codex hook must also read fresh on local Markdown and refuse the stale path instead of using cache.
+  await codex.callFrom(CODEX_SESSION, HOOK_TOOL, { prompt: '$implement .scratch/auth/issues/01-login.md' })
+  const stillFree = (await claude.callTool('deck_tasks', { refresh: true })).structuredContent
+  assert.equal(stillFree.groups.ready.some((task: any) => task.key === 'auth/01'), true)
+
+  // Now using the NEW path OR stable canonical Task Key `auth/01` succeeds on Codex hook.
+  await codex.callFrom(CODEX_SESSION, HOOK_TOOL, { prompt: '$implement ./.scratch/auth/issues/01-oauth-login.md' })
+  const reoccupied = (await claude.callTool('deck_tasks', { refresh: true })).structuredContent
+  assert.equal(
+    reoccupied.groups.inProgress.find((task: any) => task.key === 'auth/01')?.occupant,
+    CODEX_SESSION,
+  )
+
+  // 2. Quoted paths with spaces, escaped quotes, backslashes, full-width punctuation, and quoted Task Keys round-trip end-to-end on BOTH hosts.
+  const spacedWs = await localWorkspace('docs/local tasks')
+  await writeDoc(spacedWs, 'docs/local tasks/my feature/issues/01-login flow.md', '# Login Flow\n\nStatus: open\n')
+  await writeDoc(spacedWs, 'docs/local tasks/my feature/issues/02-say "hi".md', '# Say Hi\n\nStatus: open\n')
+  await writeDoc(spacedWs, 'docs/local tasks/my feature/issues/03-登录，注册.md', '# CJK\n\nStatus: open\n')
+  await writeDoc(spacedWs, 'docs/local tasks/my feature/issues/04-single quote.md', '# Single\n\nStatus: open\n')
+  await writeDoc(spacedWs, 'docs/local tasks/my feature/issues/05-a\\b.md', '# Backslash A\n\nStatus: open\n')
+  await writeDoc(spacedWs, 'docs/local tasks/my feature/issues/06-c\\d.md', '# Backslash B\n\nStatus: open\n')
+  await writeDoc(spacedWs, 'docs/local tasks/say "hi"/issues/01-quoted scope.md', '# Quoted Scope\n\nStatus: open\n')
+
+  const spacedUser = await tempDir('deck-spaced-hook-home-')
+  await writeSkill(join(spacedUser, '.agents', 'skills'), 'implement', 'Execute a Task.')
+  const spacedClaude = startDeck(spacedWs, { HOME: spacedUser }, 'claude-code')
+  const spacedCodex = startDeck(spacedWs, { HOME: spacedUser }, 'codex')
+  t.after(spacedClaude.stop)
+  t.after(spacedCodex.stop)
+
+  const exec01 = (await spacedClaude.callTool('deck_execute', { task: 'my feature/01' })).structuredContent
+  const exec02 = (await spacedCodex.callTool('deck_execute', { task: 'my feature/02' })).structuredContent
+  const exec03 = (await spacedCodex.callTool('deck_execute', { task: 'my feature/03' })).structuredContent
+  const exec05 = (await spacedClaude.callTool('deck_execute', { task: 'my feature/05' })).structuredContent
+  const exec06 = (await spacedCodex.callTool('deck_execute', { task: 'my feature/06' })).structuredContent
+  const execQuotedScope = (await spacedClaude.callTool('deck_execute', { task: 'say "hi"/01' })).structuredContent
+
+  const occ01 = (
+    await spacedClaude.callTool('deck_occupy', { session: 'claude-s', reference: exec01.prompt.slice('/implement '.length) })
+  ).structuredContent
+  assert.equal(occ01.ok, true)
+  assert.equal(occ01.task, 'my feature/01')
+  assert.equal(occ01.occupied, true)
+
+  // Backslash filename Execute Prompt round-trips on BOTH Claude Code (`deck_occupy`) and Codex (`deck_prompt_submitted`).
+  const occ05 = (
+    await spacedClaude.callTool('deck_occupy', { session: 'claude-s', reference: exec05.prompt.slice('/implement '.length) })
+  ).structuredContent
+  assert.equal(occ05.ok, true)
+  assert.equal(occ05.task, 'my feature/05')
+  assert.equal(occ05.occupied, true)
+
+  const occQuotedScope = (
+    await spacedClaude.callTool('deck_occupy', {
+      session: 'claude-s',
+      reference: execQuotedScope.prompt.slice('/implement '.length),
+    })
+  ).structuredContent
+  assert.equal(occQuotedScope.ok, true)
+  assert.equal(occQuotedScope.task, 'say "hi"/01')
+  assert.equal(occQuotedScope.occupied, true)
+
+  await spacedCodex.callFrom(CODEX_SESSION, HOOK_TOOL, { prompt: exec02.prompt })
+  await spacedCodex.callFrom(CODEX_SESSION, HOOK_TOOL, { prompt: exec03.prompt })
+  await spacedCodex.callFrom(CODEX_SESSION, HOOK_TOOL, { prompt: exec06.prompt })
+
+  // Single-quoted `./` path and quoted Task Key with space also resolve cleanly.
+  const occ04 = (
+    await spacedClaude.callTool('deck_occupy', {
+      session: 'claude-s',
+      reference: "'./docs/local tasks/my feature/issues/04-single quote.md' 先看测试",
+    })
+  ).structuredContent
+  assert.equal(occ04.ok, true)
+  assert.equal(occ04.task, 'my feature/04')
+
+  const spacedList = (await spacedClaude.callTool('deck_tasks', { refresh: true })).structuredContent
+  assert.deepEqual(
+    Object.fromEntries(spacedList.groups.inProgress.map((task: any) => [task.key, task.occupant])),
+    {
+      'my feature/01': 'claude-s',
+      'my feature/02': CODEX_SESSION,
+      'my feature/03': CODEX_SESSION,
+      'my feature/04': 'claude-s',
+      'my feature/05': 'claude-s',
+      'my feature/06': CODEX_SESSION,
+      'say "hi"/01': 'claude-s',
+    },
+  )
+
+  // Quoted canonical Task Keys with spaces or escaped quotes work in deck_occupy too.
+  const quotedKey = (
+    await spacedClaude.callTool('deck_occupy', { session: 'claude-other', reference: '"my feature/01" 继续' })
+  ).structuredContent
+  assert.equal(quotedKey.ok, true)
+  assert.equal(quotedKey.task, 'my feature/01')
+  assert.equal(quotedKey.occupied, false)
+  assert.equal(quotedKey.occupant, 'claude-s')
+
+  const quotedEscapedKey = (
+    await spacedClaude.callTool('deck_occupy', { session: 'claude-other', reference: '"say \\"hi\\"/01" 继续' })
+  ).structuredContent
+  assert.equal(quotedEscapedKey.ok, true)
+  assert.equal(quotedEscapedKey.task, 'say "hi"/01')
+  assert.equal(quotedEscapedKey.occupied, false)
+  assert.equal(quotedEscapedKey.occupant, 'claude-s')
+
+  // Linear-time guard on local Markdown: 60,000-character inputs finish well under 1s CPU time.
+  const hugeInputs = [
+    'a'.repeat(60_000),
+    `"${'a'.repeat(60_000)}`,
+    `${'a/'.repeat(30_000)}issues/01.md`,
+  ]
+  for (const word of hugeInputs) {
+    const began = await codex.cpuMs()
+    await codex.callFrom(CODEX_SESSION, HOOK_TOOL, { prompt: `$implement ${word}` })
+    const ms = (await codex.cpuMs()) - began
+    assert.ok(ms < 1_000, `${word.slice(0, 20)}… took ${ms} ms`)
+  }
+})
+
+test('local Markdown end-to-end closed loop: occupy/takeOver/release, deck_report (both hosts) + evidence, deck_ask Task Snapshot + Pending Closeout prompt, deck_recommend, and SQLite text-table isolation', async t => {
+  const user = await tempDir('deck-loop-home-')
+  await writeSkill(join(user, '.agents', 'skills'), 'ask-matt', 'Recommend the next Task.')
+  await writeSkill(join(user, '.agents', 'skills'), 'implement', 'Execute a Task.')
+
+  const wsA = await localWorkspace('.scratch')
+  await writeDoc(wsA, '.scratch/auth/spec.md', '# Auth Spec\n\nShip authentication.\n')
+  await writeDoc(wsA, '.scratch/auth/issues/01-login.md', '# Login\n\nStatus: open\nLabels: ready-for-agent\n')
+  await writeDoc(wsA, '.scratch/auth/issues/02-session.md', '# Session\n\nStatus: open\nBlocked by: 01\n')
+  await writeDoc(wsA, '.scratch/done/spec.md', '# Done Spec\n\nAll children closed.\n')
+  await writeDoc(wsA, '.scratch/done/issues/01-finished.md', '# Finished\n\nStatus: done\n')
+  await writeDoc(wsA, '.scratch/explore/map.md', '# Explore Map\n\nOpen questions.\n')
+  await writeDoc(wsA, '.scratch/explore/issues/01-spike.md', '# Spike\n\nType: research\nStatus: open\n')
+  await writeDoc(wsA, '.scratch/issues/01-root.md', '# Root Task\n\nStatus: open\n')
+
+  // Separate workspace with identical feature keys MUST stay completely isolated by local:<realpath>.
+  const wsB = await localWorkspace('.scratch')
+  await writeDoc(wsB, '.scratch/auth/issues/01-login.md', '# Other Workspace Login\n\nStatus: open\n')
+
+  const claude = startDeck(wsA, { HOME: user }, 'claude-code')
+  const codex = startDeck(wsA, { HOME: user }, 'codex')
+  const isolated = startDeck(wsB, { HOME: user }, 'claude-code')
+  t.after(claude.stop)
+  t.after(codex.stop)
+  t.after(isolated.stop)
+
+  // 1. Occupy on Claude Code, end session -> Orphaned -> appears in deck_ask Task Snapshot.
+  await claude.callTool('deck_heartbeat', { session: 'claude-ended' })
+  assert.equal(
+    (await claude.callTool('deck_occupy', { session: 'claude-ended', task: 'auth/01' })).structuredContent.occupied,
+    true,
+  )
+  await claude.callTool('deck_end_session', { session: 'claude-ended' })
+
+  const askedClaude = (await claude.callTool('deck_ask')).structuredContent
+  const askedCodex = (await codex.callTool('deck_ask')).structuredContent
+  assert.equal(askedClaude.ok, true)
+  assert.equal(askedClaude.call, '/ask-matt')
+  assert.equal(askedCodex.ok, true)
+  assert.equal(askedCodex.call, '$ask-matt')
+  assert.equal(askedCodex.prompt, `$ask-matt ${askedCodex.args}`)
+
+  const expectedSnapshot = [
+    'Specs and Maps:',
+    '- auth/spec Auth Spec (spec, 0 of 2 Child Tasks closed)',
+    '- done/spec Done Spec (spec, 1 of 1 Child Tasks closed)',
+    '- explore/map Explore Map (map, 0 of 1 Child Tasks closed)',
+    'Ready:',
+    '- explore/01 Spike [wayfinder:research] (in explore/map)',
+    '- issues/01 Root Task',
+    'In progress:',
+    '- auth/01 Login [ready-for-agent] (in auth/spec), Orphaned: its Session has ended',
+    'Blocked:',
+    '- auth/02 Session (in auth/spec), blocked by auth/01',
+    'Done: 1 Task closed',
+  ].join('\n')
+  assert.ok(askedClaude.args.includes(expectedSnapshot), askedClaude.args)
+  assert.match(askedClaude.args, /task \(the Task Key of the Task to do next, e\.g\. "auth\/01", or null\)/)
+  assert.doesNotMatch(askedClaude.args, /#null/)
+
+  // Pending Closeout Spec carries closeoutPrompt referencing both Spec Task Key and Workspace-relative path.
+  const listA = (await claude.callTool('deck_tasks', { refresh: true })).structuredContent
+  const mapA = (await claude.callTool('deck_map', { session: 'claude-live' })).structuredContent
+  const doneContainer = listA.containers.find((each: any) => each.key === 'done/spec')
+  const doneMap = mapA.maps.find((each: any) => each.key === 'done/spec')
+  assert.equal(doneContainer.isPendingCloseout, true)
+  assert.match(doneContainer.closeoutPrompt, /Spec done\/spec 做收尾核对（路径：\.scratch\/done\/spec\.md）。.*（1\/1）/)
+  assert.equal(doneMap.closeoutPrompt, doneContainer.closeoutPrompt)
+
+  // 2. deck_recommend + deck_recommendation persist and read canonical local Task Keys across processes.
+  const rec = {
+    task: 'auth/01',
+    nextStep: 'Take over Orphaned auth/01 and finish login.',
+    skill: '$tdd',
+    reason: 'Unblocks auth/02.',
+    blockers: '',
+  }
+  assert.equal((await codex.callTool('deck_recommend', { requestId: askedCodex.requestId, ...rec })).isError, false)
+  assert.deepEqual((await claude.callTool('deck_recommendation', { requestId: askedCodex.requestId })).structuredContent, {
+    found: true,
+    recommendation: rec,
+  })
+  const badRecs = await Promise.all(
+    ['01', '#01', 'auth/1', '.scratch/auth/issues/01-login.md'].map(badTask =>
+      codex.callTool('deck_recommend', {
+        requestId: 'bad-req',
+        task: badTask,
+        nextStep: '',
+        skill: '',
+        reason: '',
+        blockers: '',
+      }),
+    ),
+  )
+  assert.deepEqual(
+    badRecs.map(res => res.isError),
+    [true, true, true, true],
+  )
+
+  // 3. Codex takes over Orphaned auth/01, reports via `_meta.threadId` (no explicit `session`), then releases.
+  const taken = (
+    await codex.callFrom(CODEX_SESSION, 'deck_occupy', {
+      session: CODEX_SESSION,
+      task: 'auth/01',
+      takeOver: 'claude-ended',
+    })
+  ).structuredContent
+  assert.deepEqual(taken, {
+    ok: true,
+    occupied: true,
+    occupant: CODEX_SESSION,
+    occupantHost: 'codex',
+    occupantShort: 'ef123456',
+  })
+
+  // First report has empty evidence -> hasEvidence stays false.
+  const firstReport = (
+    await claude.callTool('deck_report', {
+      session: 'claude-ended',
+      task: 'auth/01',
+      result: 'Halfway done.',
+      evidence: [],
+    })
+  ).structuredContent
+  assert.deepEqual(firstReport, { ok: true })
+  assert.equal(
+    (await claude.callTool('deck_tasks', { refresh: true })).structuredContent.groups.inProgress.find(
+      (task: any) => task.key === 'auth/01',
+    ).hasEvidence,
+    false,
+  )
+
+  // Second report from Codex via `_meta.threadId` carries Acceptance Evidence -> hasEvidence becomes true.
+  const codexReport = (
+    await codex.callFrom(CODEX_SESSION, 'deck_report', {
+      task: 'auth/01',
+      result: 'Implemented login with tests.',
+      evidence: [{ text: 'Login tests pass', source: 'npm test' }],
+    })
+  ).structuredContent
+  assert.deepEqual(codexReport, { ok: true })
+
+  // Report on a closed local task also succeeds (deck_report never closes/requires open).
+  assert.deepEqual(
+    (
+      await claude.callTool('deck_report', {
+        session: 'claude-ended',
+        task: 'done/01',
+        result: 'Verified closed task.',
+        evidence: [{ text: 'Verified', source: 'commit abc' }],
+      })
+    ).structuredContent,
+    { ok: true },
+  )
+
+  const detail = (await claude.callTool('deck_task', { task: 'auth/01' })).structuredContent
+  assert.equal(detail.ok, true)
+  assert.equal(detail.reports.length, 2)
+  assert.equal(detail.reports[0].session, 'claude-ended')
+  assert.equal(detail.reports[0].sessionHost, 'claude-code')
+  assert.equal(detail.reports[1].session, CODEX_SESSION)
+  assert.equal(detail.reports[1].sessionHost, 'codex')
+  assert.equal(detail.reports[1].sessionShort, 'ef123456')
+  assert.deepEqual(detail.reports[1].evidence, [{ text: 'Login tests pass', source: 'npm test' }])
+
+  // Release auth/01 -> moves back to ready, keeping hasEvidence: true.
+  assert.deepEqual((await codex.callTool('deck_release', { task: 'auth/01', session: CODEX_SESSION })).structuredContent, {
+    ok: true,
+    released: true,
+  })
+  const afterRelease = (await claude.callTool('deck_tasks', { refresh: true })).structuredContent
+  const releasedTask = afterRelease.groups.ready.find((task: any) => task.key === 'auth/01')
+  assert.ok(releasedTask)
+  assert.equal(releasedTask.occupant, null)
+  assert.equal(releasedTask.hasEvidence, true)
+
+  // Isolated workspace sees NO occupancy and NO reports for its own auth/01.
+  const isoDetail = (await isolated.callTool('deck_task', { task: 'auth/01' })).structuredContent
+  assert.equal(isoDetail.ok, true)
+  assert.deepEqual(isoDetail.reports, [])
+  const isoList = (await isolated.callTool('deck_tasks')).structuredContent
+  assert.equal(isoList.groups.ready[0].hasEvidence, false)
+
+  // SQLite persistence uses ONLY text-key tables (`task_occupancies`, `task_reports`) keyed by `local:<realpath>`;
+  // legacy GitHub integer tables (`occupancies`, `reports`) remain completely untouched.
+  await claude.callTool('deck_occupy', { session: 'claude-keep', task: 'issues/01' })
+  const db = new DatabaseSync(join(user, '.matt-deck', 'deck.sqlite'), { readOnly: true })
+  t.after(() => db.close())
+  const realRootA = await realpath(join(wsA, '.scratch'))
+  assert.deepEqual(db.prepare('SELECT * FROM occupancies').all(), [])
+  assert.deepEqual(db.prepare('SELECT * FROM reports').all(), [])
+  assert.deepEqual(
+    db
+      .prepare('SELECT source, task, session FROM task_occupancies')
+      .all()
+      .map(row => ({ ...row })),
+    [{ source: `local:${realRootA}`, task: 'issues/01', session: 'claude-keep' }],
+  )
+  assert.deepEqual(
+    db
+      .prepare('SELECT source, task, result FROM task_reports ORDER BY rowid')
+      .all()
+      .map(row => ({ ...row })),
+    [
+      { source: `local:${realRootA}`, task: 'auth/01', result: 'Halfway done.' },
+      { source: `local:${realRootA}`, task: 'auth/01', result: 'Implemented login with tests.' },
+      { source: `local:${realRootA}`, task: 'done/01', result: 'Verified closed task.' },
+    ],
+  )
+
+  // 4. Missing root directory: deck_ask returns empty snapshot, deck_release returns released:false,
+  //    deck_occupy and deck_report refuse, and NO deck.sqlite is created.
+  const emptyWs = await localWorkspace('.scratch')
+  const freshHome = await tempDir('deck-empty-loop-home-')
+  await writeSkill(join(freshHome, '.agents', 'skills'), 'ask-matt', 'Recommend.')
+  const emptyDeck = startDeck(emptyWs, { HOME: freshHome })
+  t.after(emptyDeck.stop)
+
+  const emptyAsk = (await emptyDeck.callTool('deck_ask')).structuredContent
+  assert.equal(emptyAsk.ok, true)
+  assert.ok(emptyAsk.args.includes('Specs and Maps: none\nReady: none\nIn progress: none\nBlocked: none\nDone: 0 Tasks closed'))
+  assert.equal((await emptyDeck.callTool('deck_occupy', { session: 's1', task: 'auth/01' })).structuredContent.ok, false)
+  assert.equal(
+    (await emptyDeck.callTool('deck_occupy', { session: 's1', reference: '.scratch/auth/issues/01-login.md' })).structuredContent.ok,
+    false,
+  )
+  assert.equal(
+    (await emptyDeck.callTool('deck_report', { session: 's1', task: 'auth/01', result: 'x', evidence: [] })).structuredContent.ok,
+    false,
+  )
+  assert.deepEqual((await emptyDeck.callTool('deck_release', { task: 'auth/01', session: 's1' })).structuredContent, {
+    ok: true,
+    released: false,
+  })
+  assert.deepEqual(await readdir(freshHome), ['.agents'])
+})
+
+test('symlink repointing, root removal/breakage, and config switches prevent late reports and stale hook calls from polluting the new source', async t => {
+  const dirA = await tempDir('deck-repoint-a-')
+  const dirB = await tempDir('deck-repoint-b-')
+  await writeDoc(dirA, 'auth/issues/01-login.md', '# Auth Login\n\nStatus: open\n')
+  await writeDoc(dirA, 'dup/issues/1-a.md', '# Dup A\n\nStatus: open\n')
+  await writeDoc(dirA, 'dup/issues/01-b.md', '# Dup B\n\nStatus: open\n')
+  await writeDoc(dirB, 'billing/issues/01-plan.md', '# Billing Plan\n\nStatus: open\n')
+
+  const ws = await localWorkspace('.scratch')
+  await symlink(dirA, join(ws, '.scratch'))
+  const user = await tempDir('deck-repoint-home-')
+  await writeSkill(join(user, '.agents', 'skills'), 'ask-matt', 'Ask.')
+  await writeSkill(join(user, '.agents', 'skills'), 'implement', 'Impl.')
+
+  const claude = startDeck(ws, { HOME: user }, 'claude-code')
+  const codex = startDeck(ws, { HOME: user }, 'codex')
+  t.after(claude.stop)
+  t.after(codex.stop)
+
+  // Warm cache, occupy, and report on dirA.
+  await claude.callTool('deck_heartbeat', { session: 'session-a' })
+  assert.equal((await claude.callTool('deck_occupy', { session: 'session-a', task: 'auth/01' })).structuredContent.occupied, true)
+  assert.deepEqual(
+    (
+      await claude.callTool('deck_report', {
+        session: 'session-a',
+        task: 'auth/01',
+        result: 'Report on A',
+        evidence: [{ text: 'A ok', source: 'test A' }],
+      })
+    ).structuredContent,
+    { ok: true },
+  )
+
+  // Colliding task key and GitHub numeric key are rejected by deck_report on local Markdown.
+  const dupReport = (
+    await claude.callTool('deck_report', { session: 'session-a', task: 'dup/01', result: 'no', evidence: [] })
+  ).structuredContent
+  assert.equal(dupReport.ok, false)
+  assert.match(dupReport.failure.message, /1-a\.md/)
+
+  const ghKeyOnLocalReport = (
+    await claude.callTool('deck_report', { session: 'session-a', task: 9, result: 'late gh', evidence: [] })
+  ).structuredContent
+  assert.equal(ghKeyOnLocalReport.ok, false)
+  assert.match(ghKeyOnLocalReport.failure.message, /#9/)
+
+  // Repoint `.scratch` symlink from dirA -> dirB (which has billing/01 and NO auth/01).
+  await rm(join(ws, '.scratch'))
+  await symlink(dirB, join(ws, '.scratch'))
+
+  // Late report for dirA's `auth/01` MUST be rejected and NEVER written under local:<dirB>.
+  const lateReportToB = (
+    await claude.callTool('deck_report', {
+      session: 'session-a',
+      task: 'auth/01',
+      result: 'Late report from A',
+      evidence: [{ text: 'stale', source: 'old' }],
+    })
+  ).structuredContent
+  assert.equal(lateReportToB.ok, false)
+  assert.match(lateReportToB.failure.message, /auth\/01/)
+
+  // Late submit-hook calls referencing dirA's old path MUST be rejected on both hosts.
+  const lateOccClaude = (
+    await claude.callTool('deck_occupy', { session: 'session-b', reference: '.scratch/auth/issues/01-login.md' })
+  ).structuredContent
+  assert.equal(lateOccClaude.ok, false)
+  assert.equal(lateOccClaude.failure.kind, 'not-open')
+  assert.match(lateOccClaude.failure.message, /refresh/i)
+
+  await codex.callFrom(CODEX_OTHER, HOOK_TOOL, { prompt: '$implement .scratch/auth/issues/01-login.md' })
+
+  // Valid report on dirB writes strictly to local:<dirB>.
+  assert.deepEqual(
+    (
+      await claude.callTool('deck_report', {
+        session: 'session-b',
+        task: 'billing/01',
+        result: 'Report on B',
+        evidence: [],
+      })
+    ).structuredContent,
+    { ok: true },
+  )
+
+  const db = new DatabaseSync(join(user, '.matt-deck', 'deck.sqlite'), { readOnly: true })
+  t.after(() => db.close())
+  assert.deepEqual(db.prepare('SELECT * FROM reports').all(), [])
+  assert.deepEqual(
+    db
+      .prepare('SELECT source, task, result FROM task_reports ORDER BY rowid')
+      .all()
+      .map(row => ({ ...row })),
+    [
+      { source: `local:${dirA}`, task: 'auth/01', result: 'Report on A' },
+      { source: `local:${dirB}`, task: 'billing/01', result: 'Report on B' },
+    ],
+  )
+  assert.deepEqual(
+    db
+      .prepare('SELECT source, task, session FROM task_occupancies ORDER BY rowid')
+      .all()
+      .map(row => ({ ...row })),
+    [{ source: `local:${dirA}`, task: 'auth/01', session: 'session-a' }],
+  )
+
+  // Repointing back to dirA restores dirA's intact occupancy and report with zero dirB contamination.
+  await rm(join(ws, '.scratch'))
+  await symlink(dirA, join(ws, '.scratch'))
+  const backA = (await claude.callTool('deck_tasks')).structuredContent
+  assert.deepEqual(
+    backA.groups.inProgress.map((task: any) => ({ key: task.key, occupant: task.occupant, hasEvidence: task.hasEvidence })),
+    [{ key: 'auth/01', occupant: 'session-a', hasEvidence: true }],
+  )
+
+  // Removing `.scratch` after warm cache immediately invalidates known identity so occupy/report refuse.
+  await rm(join(ws, '.scratch'))
+  assert.equal((await claude.callTool('deck_occupy', { session: 'session-b', task: 'auth/01' })).structuredContent.ok, false)
+  assert.equal(
+    (await claude.callTool('deck_report', { session: 'session-b', task: 'auth/01', result: 'no root', evidence: [] }))
+      .structuredContent.ok,
+    false,
+  )
+
+  // Replacing `.scratch` with a broken symlink causes read/execute/occupy/report/ask to report broken-symlink.
+  await symlink(join(ws, 'dangling-target'), join(ws, '.scratch'))
+  for (const [tool, args] of [
+    ['deck_tasks', {}],
+    ['deck_execute', { task: 'auth/01' }],
+    ['deck_occupy', { session: 'session-b', task: 'auth/01' }],
+    ['deck_report', { session: 'session-b', task: 'auth/01', result: 'broken', evidence: [] }],
+    ['deck_ask', {}],
+  ] as const) {
+    const res = (await claude.callTool(tool, args)).structuredContent
+    assert.equal(res.ok, false, tool)
+    assert.equal(res.failure.kind, 'broken-symlink', tool)
+  }
+
+  // Switching config from local-markdown to github-issues rejects a late local Task Key report without invoking gh or writing SQLite.
+  await writeDoc(
+    ws,
+    '.matt-deck/config.json',
+    JSON.stringify({
+      taskSource: { type: 'github-issues' },
+      skillSource: { type: 'directory', path: '~/.agents/skills' },
+    }),
+  )
+  const lateLocalOnGh = (
+    await claude.callTool('deck_report', { session: 'session-a', task: 'auth/01', result: 'late local', evidence: [] })
+  ).structuredContent
+  assert.equal(lateLocalOnGh.ok, false)
+  assert.match(lateLocalOnGh.failure.message, /GitHub Issues has no Task auth\/01/)
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM task_reports').get()!.n, 2)
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM reports').get()!.n, 0)
+})
+
+test('mid-flight ABA symlink flips (dirA->dirB->dirA and broken->dirA->broken) neither poison cache nor write Occupancy or reports', async t => {
+  const dirA = await tempDir('deck-aba-a-')
+  const dirB = await tempDir('deck-aba-b-')
+  await writeDoc(dirA, 'auth/issues/01-login.md', '# Auth Login\n\nStatus: open\n')
+  await writeDoc(dirB, 'billing/issues/01-plan.md', '# Billing Plan\n\nStatus: open\n')
+
+  // Test-only ESM preload that deterministically performs an A->B->A symlink flip
+  // between the pre-read selection lstat (#1), the scan lstat (#2), and the post-read
+  // verification lstat (#3).
+  const helperDir = await tempDir('deck-aba-hook-')
+  const abaImport = join(helperDir, 'aba-flip.mjs')
+  await writeFile(
+    abaImport,
+    `import fsPromises from 'node:fs/promises'
+import { symlinkSync, unlinkSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+
+const linkPath = process.env.ABA_LINK_PATH
+const targetA = process.env.ABA_TARGET_A
+const targetB = process.env.ABA_TARGET_B
+let seen = 0
+
+const origLstat = fsPromises.lstat
+fsPromises.lstat = async function (path, options) {
+  if (String(path) === linkPath) {
+    seen++
+    if (seen === 2) {
+      unlinkSync(linkPath)
+      symlinkSync(targetB, linkPath)
+    } else if (seen === 3) {
+      unlinkSync(linkPath)
+      symlinkSync(targetA, linkPath)
+    }
+  }
+  return origLstat.call(this, path, options)
+}
+syncBuiltinESMExports()
+`,
+    'utf8',
+  )
+
+  // (a1) dirA -> dirB -> dirA during deck_occupy: active binding stays dirA,
+  //      read returned dirB -> MUST refuse and write NO Occupancy under dirB.
+  const occWs = await localWorkspace('.scratch')
+  const occLink = join(occWs, '.scratch')
+  await symlink(dirA, occLink)
+  const occHome = await tempDir('deck-aba-occ-home-')
+  const occDeck = startDeck(
+    occWs,
+    { HOME: occHome, ABA_LINK_PATH: occLink, ABA_TARGET_A: dirA, ABA_TARGET_B: dirB },
+    'claude-code',
+    [abaImport],
+  )
+  t.after(occDeck.stop)
+
+  const occResult = (await occDeck.callTool('deck_occupy', { session: 's1', task: 'billing/01' })).structuredContent
+  assert.equal(occResult.ok, false)
+  assert.equal(occResult.failure.kind, 'failed')
+  assert.match(occResult.failure.message, /Task Source changed/)
+  assert.deepEqual(await readdir(occHome), [])
+
+  // (a2) dirA -> dirB -> dirA during Codex deck_prompt_submitted: MUST write NO Occupancy under dirB.
+  const hookWs = await localWorkspace('.scratch')
+  const hookLink = join(hookWs, '.scratch')
+  await symlink(dirA, hookLink)
+  const hookHome = await tempDir('deck-aba-hook-home-')
+  const hookDeck = startDeck(
+    hookWs,
+    { HOME: hookHome, ABA_LINK_PATH: hookLink, ABA_TARGET_A: dirA, ABA_TARGET_B: dirB },
+    'codex',
+    [abaImport],
+  )
+  t.after(hookDeck.stop)
+
+  const hookResult = await hookDeck.callFrom(CODEX_SESSION, HOOK_TOOL, { prompt: '$implement billing/01' })
+  assert.deepEqual(hookResult, { content: [], isError: false })
+  const hookDb = new DatabaseSync(join(hookHome, '.matt-deck', 'deck.sqlite'), { readOnly: true })
+  t.after(() => hookDb.close())
+  assert.deepEqual(hookDb.prepare('SELECT * FROM task_occupancies').all(), [])
+
+  // (b1) broken-symlink -> dirA -> broken-symlink during deck_tasks:
+  //      MUST NOT cache dirA's tasks under the broken-symlink error binding.
+  const cacheWs = await localWorkspace('.scratch')
+  const cacheLink = join(cacheWs, '.scratch')
+  const brokenTarget = join(cacheWs, 'does-not-exist')
+  await symlink(brokenTarget, cacheLink)
+  const cacheHome = await tempDir('deck-aba-cache-home-')
+  const cacheDeck = startDeck(
+    cacheWs,
+    { HOME: cacheHome, ABA_LINK_PATH: cacheLink, ABA_TARGET_A: brokenTarget, ABA_TARGET_B: dirA },
+    'claude-code',
+    [abaImport],
+  )
+  t.after(cacheDeck.stop)
+
+  const firstBrokenAba = (await cacheDeck.callTool('deck_tasks')).structuredContent
+  assert.equal(firstBrokenAba.ok, true)
+  assert.deepEqual(
+    firstBrokenAba.groups.ready.map((task: any) => task.key),
+    ['auth/01'],
+  )
+  // Immediately following non-refresh read MUST observe broken-symlink, never cached dirA tasks.
+  const afterBrokenAba = (await cacheDeck.callTool('deck_tasks')).structuredContent
+  assert.equal(afterBrokenAba.ok, false)
+  assert.equal(afterBrokenAba.failure.kind, 'broken-symlink')
+
+  // (b2) broken-symlink -> dirA -> broken-symlink during deck_report:
+  //      MUST reject and write ZERO rows to SQLite.
+  const repWs = await localWorkspace('.scratch')
+  const repLink = join(repWs, '.scratch')
+  const repBroken = join(repWs, 'does-not-exist')
+  await symlink(repBroken, repLink)
+  const repHome = await tempDir('deck-aba-rep-home-')
+  const repDeck = startDeck(
+    repWs,
+    { HOME: repHome, ABA_LINK_PATH: repLink, ABA_TARGET_A: repBroken, ABA_TARGET_B: dirA },
+    'claude-code',
+    [abaImport],
+  )
+  t.after(repDeck.stop)
+
+  const repResult = (
+    await repDeck.callTool('deck_report', { session: 's1', task: 'auth/01', result: 'must fail', evidence: [] })
+  ).structuredContent
+  assert.equal(repResult.ok, false)
+  assert.equal(repResult.failure.kind, 'failed')
+  assert.match(repResult.failure.message, /Task Source changed/)
+  assert.deepEqual(await readdir(repHome), [])
 })

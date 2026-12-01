@@ -193,18 +193,22 @@ const resolveTaskRoot = async (workspace: string, taskPath: string): Promise<Roo
   return { status: 'ready', realRoot, identity: `local:${realRoot}`, entries }
 }
 
-// Binding string for `createSourceCache`: tracks both the configured relative
-// path and the current resolved realpath (or missing/error state) so repointing
-// a root symlink or creating/breaking the root immediately changes the binding.
-export const localMarkdownBinding = async (workspace: string, taskPath: string): Promise<string> => {
+// Binding and expected identity for `createSourceCache`: tracks both the
+// configured relative path and the current resolved realpath (or missing/error
+// state) so repointing a root symlink or creating/breaking the root immediately
+// changes the binding and flags mid-flight moves.
+export const localMarkdownSelection = async (
+  workspace: string,
+  taskPath: string,
+): Promise<{ binding: string; expectedIdentity?: string | null }> => {
   try {
     const resolved = await resolveTaskRoot(workspace, taskPath)
     return resolved.status === 'missing'
-      ? `local-markdown:${taskPath}:missing`
-      : `local-markdown:${taskPath}:${resolved.realRoot}`
+      ? { binding: `local-markdown:${taskPath}:missing`, expectedIdentity: null }
+      : { binding: `local-markdown:${taskPath}:${resolved.realRoot}`, expectedIdentity: resolved.identity }
   } catch (error) {
     if (error instanceof TaskSourceError) {
-      return `local-markdown:${taskPath}:error:${error.kind}`
+      return { binding: `local-markdown:${taskPath}:error:${error.kind}` }
     }
     throw error
   }

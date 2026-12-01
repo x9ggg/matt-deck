@@ -3,10 +3,12 @@
 // heartbeats of the Sessions holding it.
 // Host-agnostic: it knows a home directory, a Task Source's identity and
 // Sessions by their ids.
+import { statSync } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
-import { compareTaskKeys, numericTaskKey } from './keys.ts'
+import { compareTaskKeys, displayTaskKey, isCanonicalTaskKey, numericTaskKey } from './keys.ts'
 import type { TaskKey } from './keys.ts'
-import { hasStateTable, openState, readState } from './state.ts'
+import { hasStateTable, openState, readState, statePath } from './state.ts'
+import type { SourceRead, SourceTask } from './tasks.ts'
 
 // How the Deck service names a Session in its answers: its host and its id
 // cut short, from the host its heartbeat recorded, null where none did.
@@ -70,6 +72,23 @@ export const readOccupancies = (home: string, source: string, now: number) => {
   }
 }
 
+export type SourceKind = 'github-issues' | 'local-markdown'
+
+export type ParsedTaskReference =
+  | { kind: 'key'; task: TaskKey; repository?: string }
+  | { kind: 'path'; path: string }
+  | { kind: 'bare-number'; raw: string }
+
+export type ResolvedTaskReference =
+  | { ok: true; task: SourceTask }
+  | { ok: false; kind: 'no-reference' | 'not-open'; task?: TaskKey; message: string }
+
+// Formats a Workspace-relative path for the first line of an Execute Prompt so
+// both Claude Code and Codex submit hooks parse it back verbatim: paths with
+// white space, quotes, backslashes, or full-width punctuation are double-quoted.
+export const formatExecutePath = (path: string): string =>
+  /[\s"'\\。，；：！？]/.test(path) ? `"${path.replace(/([\\"])/g, '\\$1')}"` : path
+
 // Punctuation that may follow a Task reference without being part of it;
 // the full-width kind is never part of a link either, so it ends one even
 // where text follows it with no space.
@@ -84,30 +103,188 @@ const FULL_WIDTH = /[。，；：！？]/
 // length alone: no part of it can match in more than one way.
 const BY_NUMBER = /^#?(\d+)(?:[.,;:!?]*$|[。，；：！？])/
 const BY_LINK = /^https:\/\/github\.com\/([^/\s?#]+\/[^/\s?#]+)\/issues\/(\d+)\/?(?:[?#]\S*)?$/
+const BARE_NUMBER_EXACT = /^#?\d+$/
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/
+const WINDOWS_DRIVE = /^[A-Za-z]:/
+const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i
 
-// The Task the first word of `text` refers to, with the repository a link
-// names, if any; undefined where it refers to none. Punctuation right after
-// the reference is not part of it.
-export const taskReference = (text: string): { task: TaskKey; repository?: string } | undefined => {
+// Extracts the first argument token of a local Markdown implement call,
+// supporting single- and double-quoted paths with spaces while running in
+// linear time.
+const extractLocalToken = (text: string): { token: string; word: string; wasQuoted: boolean } | undefined => {
   const first = text.trimStart()
+  if (first === '') return undefined
+  const open = first[0]!
+  if (open === '"' || open === "'") {
+    let value = ''
+    let close = -1
+    for (let i = 1; i < first.length; i++) {
+      const ch = first[i]!
+      if (ch === '\n' || ch === '\r') return undefined
+      if (open === '"' && ch === '\\' && i + 1 < first.length && (first[i + 1] === '"' || first[i + 1] === '\\')) {
+        value += first[i + 1]!
+        i++
+        continue
+      }
+      if (ch === open) {
+        close = i
+        break
+      }
+      value += ch
+    }
+    if (close === -1 || value === '') return undefined
+    const next = first[close + 1]
+    if (next !== undefined && !/\s/.test(next) && !AFTER_REFERENCE.has(next)) {
+      return undefined
+    }
+    return { token: value, word: first.slice(0, close + 1), wasQuoted: true }
+  }
   const word = first.slice(0, first.search(/\s|$/))
-  const byNumber = BY_NUMBER.exec(word)
-  if (byNumber !== null) return { task: String(Number(byNumber[1])) }
+  if (word === '') return undefined
   const cut = word.search(FULL_WIDTH)
   let end = cut === -1 ? word.length : cut
   while (end > 0 && AFTER_REFERENCE.has(word[end - 1]!)) end--
-  const byLink = BY_LINK.exec(word.slice(0, end))
-  return byLink === null ? undefined : { task: String(Number(byLink[2])), repository: byLink[1] }
+  const token = word.slice(0, end)
+  return token === '' ? undefined : { token, word, wasQuoted: false }
 }
 
-// The Tasks a prompt runs `call`, the host's call of implement, on: each line
-// that begins with the call and a Task reference after it. Any line counts:
-// the host appends a prompt filled in to the draft before it.
-export const implementedTasks = (prompt: string, call: string) =>
-  prompt.split('\n').flatMap(line => {
+const looksLikeLocalPath = (token: string, taskPath?: string): boolean => {
+  if (URL_SCHEME.test(token)) return false
+  if (token.startsWith('./') || /\.md$/i.test(token)) return true
+  const firstSlash = token.indexOf('/')
+  if (firstSlash !== -1 && token.indexOf('/', firstSlash + 1) !== -1) return true
+  return taskPath !== undefined && token.startsWith(`${taskPath}/`)
+}
+
+const normalizeWorkspaceRelativePath = (raw: string): string | undefined => {
+  if (raw === '' || raw.trim() !== raw || raw.endsWith('/')) return undefined
+  if (CONTROL_CHARS.test(raw) || raw.startsWith('\\') || WINDOWS_DRIVE.test(raw)) return undefined
+  if (raw.startsWith('/') || raw.startsWith('~')) return undefined
+  const segments = raw.split('/').filter(segment => segment !== '' && segment !== '.')
+  if (segments.length === 0 || segments.some(segment => segment === '..')) return undefined
+  return segments.join('/')
+}
+
+// Unified Task reference parser shared by Claude Code (`deck_occupy`) and Codex
+// (`deck_prompt_submitted`). On GitHub Issues it reads `#12`, `12`, or a
+// github.com issue link. On local Markdown it reads only full canonical scoped
+// Task Keys (e.g. `auth/01`, `issues/01`) or Workspace-relative paths (quoted
+// or with `./` prefix), explicitly rejecting bare numbers (`01`, `#01`).
+export const parseTaskReference = (
+  text: string,
+  sourceKind: SourceKind = 'github-issues',
+  taskPath?: string,
+): ParsedTaskReference | undefined => {
+  if (sourceKind === 'github-issues') {
+    const first = text.trimStart()
+    const word = first.slice(0, first.search(/\s|$/))
+    const byNumber = BY_NUMBER.exec(word)
+    if (byNumber !== null) return { kind: 'key', task: String(Number(byNumber[1])) }
+    const cut = word.search(FULL_WIDTH)
+    let end = cut === -1 ? word.length : cut
+    while (end > 0 && AFTER_REFERENCE.has(word[end - 1]!)) end--
+    const byLink = BY_LINK.exec(word.slice(0, end))
+    return byLink === null ? undefined : { kind: 'key', task: String(Number(byLink[2])), repository: byLink[1] }
+  }
+
+  const extracted = extractLocalToken(text)
+  if (extracted === undefined) return undefined
+  const { token, word, wasQuoted } = extracted
+  if ((!wasQuoted && BY_NUMBER.test(word)) || (wasQuoted && BARE_NUMBER_EXACT.test(token))) {
+    return { kind: 'bare-number', raw: token }
+  }
+  if (isCanonicalTaskKey(token) && numericTaskKey(token) === null) {
+    return { kind: 'key', task: token }
+  }
+  if (looksLikeLocalPath(token, taskPath)) {
+    const normalized = normalizeWorkspaceRelativePath(token)
+    return normalized === undefined ? undefined : { kind: 'path', path: normalized }
+  }
+  return undefined
+}
+
+export const bareNumberMessage = (raw: string) =>
+  `Bare task number ${JSON.stringify(raw)} is not supported for local Markdown; use an indexed Workspace-relative path or full Task Key`
+
+// Resolves a parsed Task reference against a read of the Task Source.
+// On local Markdown, path references match ONLY exact indexed Workspace-relative
+// paths: stale or renamed paths fail with refresh guidance and never silently
+// rebind to another Task.
+export const resolveTaskReference = (parsed: ParsedTaskReference, source: SourceRead): ResolvedTaskReference => {
+  if (parsed.kind === 'bare-number') {
+    return { ok: false, kind: 'no-reference', message: bareNumberMessage(parsed.raw) }
+  }
+  if (parsed.kind === 'path') {
+    const collision = source.diagnostics?.find(
+      diag => diag.code === 'duplicate-task-number' && diag.paths?.includes(parsed.path),
+    )
+    if (collision !== undefined) {
+      return {
+        ok: false,
+        kind: 'not-open',
+        ...(collision.task === undefined ? {} : { task: collision.task }),
+        message: collision.message,
+      }
+    }
+    const found = source.tasks.find(
+      each => each.location.kind === 'workspace-path' && each.location.path === parsed.path,
+    )
+    if (source.identity === null || found === undefined) {
+      return {
+        ok: false,
+        kind: 'not-open',
+        message: `Path ${JSON.stringify(parsed.path)} does not match any indexed Task; refresh the Task list and try again`,
+      }
+    }
+    if (!found.isOpen) {
+      return { ok: false, kind: 'not-open', task: found.key, message: `${found.display} is closed` }
+    }
+    return { ok: true, task: found }
+  }
+
+  const label = displayTaskKey(parsed.task)
+  // GitHub takes a repository's owner and name in any case.
+  if (
+    source.identity !== null &&
+    parsed.repository !== undefined &&
+    parsed.repository.toLowerCase() !== source.identity.toLowerCase()
+  ) {
+    return {
+      ok: false,
+      kind: 'not-open',
+      task: parsed.task,
+      message: `${label} of ${parsed.repository} is not a Task of the Task Source, ${source.identity}`,
+    }
+  }
+  const found = source.tasks.find(each => each.key === parsed.task)
+  if (source.identity === null || found === undefined || !found.isOpen) {
+    const collision = source.diagnostics?.find(
+      diag => diag.code === 'duplicate-task-number' && diag.task === parsed.task,
+    )
+    const message =
+      collision !== undefined
+        ? collision.message
+        : found === undefined
+          ? `the Task Source has no Task ${label}`
+          : `${label} is closed`
+    return { ok: false, kind: 'not-open', task: parsed.task, message }
+  }
+  return { ok: true, task: found }
+}
+
+// The Task references a prompt runs `call`, the host's call of implement, on:
+// each line that begins with the call and a Task reference after it. Any line
+// counts: the host appends a prompt filled in to the draft before it.
+export const implementedTasks = (
+  prompt: string,
+  call: string,
+  sourceKind: SourceKind = 'github-issues',
+  taskPath?: string,
+): ParsedTaskReference[] =>
+  prompt.split(/\r?\n/).flatMap(line => {
     const rest = line.startsWith(call) ? line.slice(call.length) : ''
-    const reference = /^\s/.test(rest) ? taskReference(rest) : undefined
-    return reference === undefined ? [] : [reference]
+    const parsed = /^\s/.test(rest) ? parseTaskReference(rest, sourceKind, taskPath) : undefined
+    return parsed === undefined || parsed.kind === 'bare-number' ? [] : [parsed]
   })
 
 // Records a heartbeat of `session` at `now`, in the host `host`: the Session
@@ -173,6 +350,9 @@ export const occupy = (
 // Releases the Occupancy `session` holds of the Task `task`; answers whether
 // it held one. One that passed to another Session since stays with it.
 export const release = (home: string, source: string, task: TaskKey, session: string) => {
+  if (statSync(statePath(home), { throwIfNoEntry: false }) === undefined) {
+    return false
+  }
   const num = numericTaskKey(task)
   const table = num !== null ? 'occupancies' : 'task_occupancies'
   const keyValue = num !== null ? num : task

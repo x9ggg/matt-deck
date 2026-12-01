@@ -7,7 +7,7 @@ import { readProjectConfig } from './config.ts'
 import type { ProjectConfig } from './config.ts'
 import { compareTaskKeys, displayTaskKey, numericKeysOf, numericTaskKey } from './keys.ts'
 import type { TaskKey } from './keys.ts'
-import { localMarkdown, localMarkdownBinding } from './local-markdown.ts'
+import { localMarkdown, localMarkdownSelection } from './local-markdown.ts'
 import type { NameSession, Occupant } from './occupancy.ts'
 
 export type { TaskKey } from './keys.ts'
@@ -295,7 +295,9 @@ export const listTasks = (
         children: numericKeysOf(childKeys),
         childKeys,
         progress,
-        closeoutPrompt: isPendingCloseout ? closeoutPrompt({ display: task.display, progress }) : null,
+        closeoutPrompt: isPendingCloseout
+          ? closeoutPrompt({ display: task.display, location: task.location, progress })
+          : null,
       })
     } else {
       const group = groupFor(task)
@@ -317,8 +319,17 @@ export const listTasks = (
 // prefill: a check for the person to decide on, never a request to close the
 // Spec. Adapted from the reference project's specComplete template, pinned
 // by Spec #1 at 5d90182 (config/prompts/map-advancement.yaml).
-const closeoutPrompt = ({ display, progress }: { display: string; progress: Container['progress'] }) =>
-  `请对当前项目的 Spec ${display} 做收尾核对。Pane 显示 Child Task 已全部关闭` +
+const closeoutPrompt = ({
+  display,
+  location,
+  progress,
+}: {
+  display: string
+  location: TaskLocation
+  progress: Container['progress']
+}) =>
+  `请对当前项目的 Spec ${display} 做收尾核对` +
+  `${location.kind === 'workspace-path' ? `（路径：${location.path}）` : ''}。Pane 显示 Child Task 已全部关闭` +
   `（${progress.closed}/${progress.total}），这只是触发条件，不是完成或验收通过的证据。\n\n` +
   '先重新读取 Spec 及其全部 Child Task 的正文、评论和当前状态。对照 Spec 的每条用户故事与验收条件，' +
   '逐条核对 Child Task 的交付、最终代码、测试或运行结果，并列出可复核的 Acceptance Evidence 及出处；' +
@@ -980,7 +991,10 @@ export const githubIssues = (workspace: string): TaskSource => ({
 // (`binding`) so caches, in-flight reads and report attribution stay scoped to
 // the active Task Source configuration.
 export type SelectedTaskSource = {
+  sourceKind: ProjectConfig['taskSource']['type']
+  taskPath?: string
   binding: string
+  expectedIdentity?: string | null
   source: TaskSource
   settleMode: 'missing-or-closed' | 'closed-only'
 }
@@ -994,16 +1008,22 @@ export const selectTaskSource = async (
   switch (taskSource.type) {
     case 'github-issues':
       return {
+        sourceKind: 'github-issues',
         binding: 'github-issues',
         source: githubIssues(workspace),
         settleMode: 'missing-or-closed',
       }
-    case 'local-markdown':
+    case 'local-markdown': {
+      const { binding, expectedIdentity } = await localMarkdownSelection(workspace, taskSource.path)
       return {
-        binding: await localMarkdownBinding(workspace, taskSource.path),
+        sourceKind: 'local-markdown',
+        taskPath: taskSource.path,
+        binding,
+        ...(expectedIdentity === undefined ? {} : { expectedIdentity }),
         source: localMarkdown(workspace, taskSource.path),
         settleMode: 'closed-only',
       }
+    }
   }
 }
 
@@ -1019,12 +1039,26 @@ export const resolveTaskSource = async (workspace: string): Promise<SelectedTask
 }
 
 export type CachedRead = {
+  sourceKind: ProjectConfig['taskSource']['type']
+  taskPath?: string
   binding: string
   source: SourceRead
   settleMode: SelectedTaskSource['settleMode']
   fetchedAt: number
   endedAt: number
 }
+
+// Whether a completed `SourceRead` matches the selected Task Source target:
+// GitHub Issues learns its repository identity from the read itself, whereas
+// local Markdown requires an explicit expected identity (ready realpath or
+// missing null) so error bindings never match a successful read and ABA
+// symlink flips never pass as unchanged.
+export const sourceMatchesSelected = (
+  selected: Pick<SelectedTaskSource, 'sourceKind' | 'expectedIdentity'>,
+  source: Pick<SourceRead, 'identity'>,
+): boolean =>
+  selected.sourceKind === 'github-issues' ||
+  (selected.expectedIdentity !== undefined && source.identity === selected.expectedIdentity)
 
 // Source-bound read cache and report identity tracker: caches a Task Source
 // read for `ttlMs` from the time it ended, coalesces concurrent non-refresh
@@ -1078,6 +1112,8 @@ export const createSourceCache = (resolve: () => Promise<SelectedTaskSource>, tt
       try {
         const source = await selected.source.read()
         const cached: CachedRead = {
+          sourceKind: selected.sourceKind,
+          ...(selected.taskPath === undefined ? {} : { taskPath: selected.taskPath }),
           binding: selected.binding,
           source,
           settleMode: selected.settleMode,
@@ -1085,7 +1121,11 @@ export const createSourceCache = (resolve: () => Promise<SelectedTaskSource>, tt
           endedAt: Date.now(),
         }
         const current = await resolve().catch(() => undefined)
-        if (generation > settledGeneration && current?.binding === selected.binding) {
+        if (
+          generation > settledGeneration &&
+          current?.binding === selected.binding &&
+          sourceMatchesSelected(selected, source)
+        ) {
           cachedRead = cached
           settledGeneration = generation
           knownIdentity =
@@ -1113,35 +1153,67 @@ export const createSourceCache = (resolve: () => Promise<SelectedTaskSource>, tt
 
   const read = async (refresh: boolean): Promise<CachedRead> => (await readInternal(refresh)).cached
 
-  // Resolves the Task Source's identity for keeping a report: reuses the last
-  // observed identity only when the current source binding matches (so reports
-  // survive temporary reachability issues on the same source), otherwise reads
-  // the current source and refuses to return an identity superseded mid-flight.
-  const identityForReport = async (): Promise<string | null> => {
-    const selected = await resolveCurrent()
-    if (knownIdentity !== undefined && knownIdentity.binding === selected.binding) {
-      return knownIdentity.identity
-    }
-    if (knownIdentity !== undefined && knownIdentity.binding !== selected.binding) {
-      knownIdentity = undefined
-    }
-    const loaded = await readInternal(cachedRead?.source.identity === null, selected)
+  const readVerifiedForReport = async (refresh: boolean, selected: SelectedTaskSource): Promise<SourceRead> => {
+    const loaded = await readInternal(refresh, selected)
     const after = await resolveCurrent()
-    if (after.binding !== selected.binding) {
+    if (after.binding !== selected.binding || !sourceMatchesSelected(selected, loaded.cached.source)) {
       throw new TaskSourceError('failed', 'Task Source changed while resolving source identity')
     }
     if (loaded.generation < settledGeneration) {
       if (
-        knownIdentity !== undefined &&
-        knownIdentity.binding === after.binding &&
-        knownIdentity.identity === loaded.cached.source.identity
+        !(
+          knownIdentity !== undefined &&
+          knownIdentity.binding === after.binding &&
+          knownIdentity.identity === loaded.cached.source.identity
+        )
       ) {
-        return knownIdentity.identity
+        throw new TaskSourceError('failed', 'Task Source changed while resolving source identity')
       }
-      throw new TaskSourceError('failed', 'Task Source changed while resolving source identity')
     }
 
-    return loaded.cached.source.identity
+    return loaded.cached.source
+  }
+
+  // Resolves and validates the Task Source's identity for keeping a report of
+  // `task`. Refuses cross-source key mismatches (e.g. a late GitHub numeric
+  // report arriving after switching to local Markdown or vice versa). On GitHub
+  // Issues it reuses the last observed identity for the same binding so reports
+  // survive temporary offline periods; on local Markdown it verifies against a
+  // fresh read that the binding did not move mid-flight and that `task` exists
+  // without a duplicate-number collision in the current root.
+  const identityForReport = async (task: TaskKey): Promise<string | null> => {
+    const selected = await resolveCurrent()
+    const isNumeric = numericTaskKey(task) !== null
+    if (selected.sourceKind === 'github-issues' && !isNumeric) {
+      throw new TaskSourceError('failed', `GitHub Issues has no Task ${task}`)
+    }
+    if (selected.sourceKind === 'local-markdown' && isNumeric) {
+      throw new TaskSourceError('failed', `Local Markdown Task Source has no Task ${displayTaskKey(task)}`)
+    }
+    if (selected.sourceKind === 'github-issues') {
+      if (knownIdentity !== undefined && knownIdentity.binding === selected.binding) {
+        return knownIdentity.identity
+      }
+      if (knownIdentity !== undefined && knownIdentity.binding !== selected.binding) {
+        knownIdentity = undefined
+      }
+
+      return (await readVerifiedForReport(cachedRead?.source.identity === null, selected)).identity
+    }
+
+    const source = await readVerifiedForReport(true, selected)
+    if (source.identity === null) {
+      return null
+    }
+    const collision = source.diagnostics?.find(diag => diag.code === 'duplicate-task-number' && diag.task === task)
+    if (collision !== undefined) {
+      throw new TaskSourceError('failed', collision.message)
+    }
+    if (!source.tasks.some(each => each.key === task)) {
+      throw new TaskSourceError('failed', `Local Markdown Task Source has no Task ${task}`)
+    }
+
+    return source.identity
   }
 
   return { read, identityForReport, invalidate }

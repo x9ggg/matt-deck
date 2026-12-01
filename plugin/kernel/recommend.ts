@@ -45,12 +45,19 @@ export const snapshotOf = (list: TaskList) => {
 
 // The arguments of the request `requestId`: the request, the snapshot, and
 // the ask to report through deck_recommend and to do nothing more.
-export const askArgs = (requestId: string, snapshot: string) =>
+export const askArgs = (
+  requestId: string,
+  snapshot: string,
+  sourceKind: 'github-issues' | 'local-markdown' = 'github-issues',
+) =>
   `Matt Deck Recommendation Request ${requestId}.\n\n` +
   `Task Snapshot, read from the Task Source as this request was sent:\n${snapshot}\n\n` +
   'Recommend only: do not start the work, change no file and run no other skill. ' +
   `Once you have decided, call the tool deck_recommend with requestId "${requestId}", ` +
-  'task (the number of the Task to do next, or null), nextStep, skill (the skill to use, as it is called), ' +
+  (sourceKind === 'local-markdown'
+    ? 'task (the Task Key of the Task to do next, e.g. "auth/01", or null), '
+    : 'task (the number of the Task to do next, or null), ') +
+  'nextStep, skill (the skill to use, as it is called), ' +
   'reason and blockers. Then answer in a sentence or two.'
 
 // What the agent reports for a request: the Task to do next by GitHub issue

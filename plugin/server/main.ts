@@ -13,12 +13,31 @@ import { hookReceivedAt, receiveHookCall } from '../kernel/hook.ts'
 import { inspectProject } from '../kernel/inspect.ts'
 import { displayTaskKey, isPositiveInt, numericTaskKey, parseTaskKeyInput } from '../kernel/keys.ts'
 import { mapViews } from '../kernel/maps.ts'
-import { beat, endSession, implementedTasks, occupy, release, settleOccupancies, taskReference } from '../kernel/occupancy.ts'
+import {
+  bareNumberMessage,
+  beat,
+  endSession,
+  formatExecutePath,
+  implementedTasks,
+  occupy,
+  parseTaskReference,
+  release,
+  resolveTaskReference,
+  settleOccupancies,
+} from '../kernel/occupancy.ts'
+import type { ParsedTaskReference } from '../kernel/occupancy.ts'
 import { askArgs, readRecommendation, saveRecommendation, snapshotOf } from '../kernel/recommend.ts'
 import { evidencedTasks, readReports, saveReport } from '../kernel/reports.ts'
 import { surveySetup } from '../kernel/setup.ts'
 import { listSkills, readSkill, SkillSourceError } from '../kernel/skills.ts'
-import { createSourceCache, listTasks, readTask, resolveTaskSource, TaskSourceError } from '../kernel/tasks.ts'
+import {
+  createSourceCache,
+  listTasks,
+  readTask,
+  resolveTaskSource,
+  sourceMatchesSelected,
+  TaskSourceError,
+} from '../kernel/tasks.ts'
 import { workspaceAt } from '../kernel/workspace.ts'
 import type { ProjectConfig } from '../kernel/config.ts'
 import type { CachedRead, TaskListFailure } from '../kernel/tasks.ts'
@@ -134,6 +153,23 @@ const skillAnswer = async (read: (source: ProjectConfig['skillSource']) => Promi
   return { content: [{ type: 'text', text: JSON.stringify(answer) }], structuredContent: answer, isError: false }
 }
 
+const parseOccupyReference = (
+  raw: string,
+  sourceKind: ProjectConfig['taskSource']['type'],
+  taskPath?: string,
+): { ok: true; parsed: ParsedTaskReference } | { ok: false; result: ToolResult } => {
+  const parsed = parseTaskReference(raw, sourceKind, taskPath)
+  if (parsed === undefined || parsed.kind === 'bare-number') {
+    const message = parsed === undefined ? `${JSON.stringify(raw)} refers to no Task` : bareNumberMessage(parsed.raw)
+    const answer = { ok: false, failure: { kind: 'no-reference', message } }
+    return {
+      ok: false,
+      result: { content: [{ type: 'text', text: JSON.stringify(answer) }], structuredContent: answer, isError: false },
+    }
+  }
+  return { ok: true, parsed }
+}
+
 const tools = {
   deck_inspect: {
     description: 'Inspect project config, local state location, grouped Tasks and Occupancy without changing local state.',
@@ -221,7 +257,7 @@ const tools = {
   },
   deck_occupy: {
     description:
-      'For the Pane: record that a Session executes a Task, as the prompt starting it is sent. The Task is given by its Task Key (or GitHub issue number), or by reference: the arguments of implement as sent, whose first word refers to it (#12, 12, or a link to an issue of github.com), the answer then naming it as task; a reference to none answers so, kind no-reference. A Task held by another Session stays with it unless takeOver names that Session; the answer names the Session holding it and, when it is another, whether that Occupancy is Orphaned.',
+      'For the Pane: record that a Session executes a Task, as the prompt starting it is sent. The Task is given by its Task Key (or GitHub issue number), or by reference: the arguments of implement as sent, whose first token refers to it (#12, 12, or a github.com issue link on GitHub Issues; an indexed Workspace-relative path or canonical scoped Task Key such as auth/01 on local Markdown, never a bare number), the answer then naming it as task; a reference to none answers so, kind no-reference. A Task held by another Session stays with it unless takeOver names that Session; the answer names the Session holding it and, when it is another, whether that Occupancy is Orphaned.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -232,7 +268,7 @@ const tools = {
           minLength: 1,
           description: 'The Task Key (or GitHub issue number); or reference instead.',
         },
-        reference: { type: 'string', description: 'The arguments of implement as sent, whose first word refers to the Task; or task instead.' },
+        reference: { type: 'string', description: 'The arguments of implement as sent, whose first token refers to the Task; or task instead.' },
         takeOver: {
           type: 'string',
           minLength: 1,
@@ -261,51 +297,67 @@ const tools = {
           isError: true,
         }
       }
-      const referred = reference === undefined ? { task: parsedTask! } : taskReference(reference)
-      if (referred === undefined) {
-        const answer = { ok: false, failure: { kind: 'no-reference', message: `${JSON.stringify(reference)} refers to no Task` } }
-        return { content: [{ type: 'text', text: JSON.stringify(answer) }], structuredContent: answer, isError: false }
+      const project = await readProjectConfig(workspace)
+      if (!project.configured) {
+        throw new Error('This workspace is not a Configured Project: .matt-deck/config.json does not exist')
       }
-      const { task, repository } = referred
-      // Given by reference, the answer names the Task it read (keeping an
-      // integer for GitHub Issues compatibility).
-      const named = reference === undefined ? {} : { task: numericTaskKey(task) ?? task }
-      const label = displayTaskKey(task)
+      const initialSourceKind = project.config.taskSource.type
+      const initialTaskPath =
+        project.config.taskSource.type === 'local-markdown' ? project.config.taskSource.path : undefined
+      let parsed: ParsedTaskReference
+      if (reference === undefined) {
+        parsed = { kind: 'key', task: parsedTask! }
+      } else {
+        const checked = parseOccupyReference(reference, initialSourceKind, initialTaskPath)
+        if (!checked.ok) {
+          return checked.result
+        }
+        parsed = checked.parsed
+      }
       let answer: object
       try {
         // Read now, past the cache: a Task closed a moment ago is not occupied.
-        const { source } = await readSource(true)
-        const found = source.tasks.find(each => each.key === task)
-        // GitHub takes a repository's owner and name in any case.
-        if (
-          source.identity !== null &&
-          repository !== undefined &&
-          repository.toLowerCase() !== source.identity.toLowerCase()
-        ) {
-          const message = `${label} of ${repository} is not a Task of the Task Source, ${source.identity}`
-          answer = { ok: false, ...named, failure: { kind: 'not-open', message } }
-        } else if (source.identity === null || found === undefined || !found.isOpen) {
-          const collision = source.diagnostics?.find(diag => diag.code === 'duplicate-task-number' && diag.task === task)
-          const message =
-            collision !== undefined
-              ? collision.message
-              : found === undefined
-                ? `the Task Source has no Task ${label}`
-                : `${label} is closed`
-          answer = { ok: false, ...named, failure: { kind: 'not-open', message } }
+        const { binding, source, sourceKind, taskPath } = await readSource(true)
+        if (reference !== undefined && sourceKind !== initialSourceKind) {
+          const rechecked = parseOccupyReference(reference, sourceKind, taskPath)
+          if (!rechecked.ok) {
+            return rechecked.result
+          }
+          parsed = rechecked.parsed
+        }
+        const resolved = resolveTaskReference(parsed, source)
+        if (!resolved.ok) {
+          const named =
+            reference === undefined || resolved.task === undefined
+              ? {}
+              : { task: numericTaskKey(resolved.task) ?? resolved.task }
+          answer = { ok: false, ...named, failure: { kind: resolved.kind, message: resolved.message } }
         } else {
-          const held = occupy(homedir(), source.identity, task, session, Date.now(), takeOver)
-          const holder = nameSession(held.session, held.host)
-          const occupant = { occupant: held.session, occupantHost: holder.host, occupantShort: holder.short }
-          answer =
-            held.session === session
-              ? { ok: true, ...named, occupied: true, ...occupant }
-              : { ok: true, ...named, occupied: false, ...occupant, isOrphaned: held.isOrphaned }
+          const current = await resolveTaskSource(workspace)
+          const task = resolved.task.key
+          const named = reference === undefined ? {} : { task: numericTaskKey(task) ?? task }
+          if (current.binding !== binding || !sourceMatchesSelected(current, source)) {
+            answer = {
+              ok: false,
+              ...named,
+              failure: { kind: 'failed', message: 'Task Source changed while resolving Occupancy' },
+            }
+          } else {
+            const held = occupy(homedir(), source.identity!, task, session, Date.now(), takeOver)
+            const holder = nameSession(held.session, held.host)
+            const occupant = { occupant: held.session, occupantHost: holder.host, occupantShort: holder.short }
+            answer =
+              held.session === session
+                ? { ok: true, ...named, occupied: true, ...occupant }
+                : { ok: true, ...named, occupied: false, ...occupant, isOrphaned: held.isOrphaned }
+          }
         }
       } catch (error: any) {
         if (!(error instanceof TaskSourceError)) {
           throw error
         }
+        const named =
+          reference !== undefined && parsed.kind === 'key' ? { task: numericTaskKey(parsed.task) ?? parsed.task } : {}
         answer = { ok: false, ...named, failure: { kind: error.kind, message: error.message } }
       }
 
@@ -345,10 +397,15 @@ const tools = {
       let answer: object
       try {
         // The Task Source's identity only: a read from the cache names it.
-        const { source } = await readSource(false)
-        answer = {
-          ok: true,
-          released: source.identity === null ? false : release(homedir(), source.identity, task, session),
+        const { binding, source } = await readSource(false)
+        const current = await resolveTaskSource(workspace)
+        if (current.binding !== binding || !sourceMatchesSelected(current, source)) {
+          answer = { ok: false, failure: { kind: 'failed', message: 'Task Source changed while resolving Occupancy' } }
+        } else {
+          answer = {
+            ok: true,
+            released: source.identity === null ? false : release(homedir(), source.identity, task, session),
+          }
         }
       } catch (error: any) {
         if (!(error instanceof TaskSourceError)) {
@@ -521,7 +578,7 @@ const tools = {
       }
       let answer: object
       try {
-        const identity = await sourceCache.identityForReport()
+        const identity = await sourceCache.identityForReport(task)
         if (identity === null) {
           answer = { ok: false, failure: { kind: 'failed', message: 'Task Source has no identity yet' } }
         } else {
@@ -605,15 +662,43 @@ const tools = {
       let answer: object
       try {
         const { call } = await readSkill(project.config.skillSource, workspace, homedir(), callOf(host), IMPLEMENT)
-        answer = {
-          ok: true,
-          prompt:
-            `${call} ${label}\n\n` +
-            `When you finish, call the tool deck_report for Task ${label}: what you did, ` +
-            'and the Acceptance Evidence for each acceptance criterion with where it comes from.',
+        if (project.config.taskSource.type === 'github-issues') {
+          if (numericTaskKey(task) === null) {
+            answer = { ok: false, failure: { kind: 'not-open', message: `the Task Source has no Task ${label}` } }
+          } else {
+            answer = {
+              ok: true,
+              prompt:
+                `${call} ${label}\n\n` +
+                `When you finish, call the tool deck_report for Task ${label}: what you did, ` +
+                'and the Acceptance Evidence for each acceptance criterion with where it comes from.',
+            }
+          }
+        } else {
+          const { source } = await readSource(true)
+          const resolved = resolveTaskReference({ kind: 'key', task }, source)
+          if (!resolved.ok) {
+            answer = { ok: false, failure: { kind: resolved.kind, message: resolved.message } }
+          } else if (resolved.task.location.kind === 'workspace-path') {
+            answer = {
+              ok: true,
+              prompt:
+                `${call} ${formatExecutePath(resolved.task.location.path)}\n\n` +
+                `When you finish, call the tool deck_report with task ${JSON.stringify(task)}: what you did, ` +
+                'and the Acceptance Evidence for each acceptance criterion with where it comes from.',
+            }
+          } else {
+            answer = {
+              ok: true,
+              prompt:
+                `${call} ${label}\n\n` +
+                `When you finish, call the tool deck_report for Task ${label}: what you did, ` +
+                'and the Acceptance Evidence for each acceptance criterion with where it comes from.',
+            }
+          }
         }
       } catch (error: any) {
-        if (!(error instanceof SkillSourceError)) {
+        if (!(error instanceof SkillSourceError) && !(error instanceof TaskSourceError)) {
           throw error
         }
         answer = { ok: false, failure: { kind: error.kind, message: error.message } }
@@ -634,9 +719,10 @@ const tools = {
       let answer: object
       try {
         const { call } = await readSkill(project.config.skillSource, workspace, homedir(), callOf(host), 'ask-matt')
-        const list = tasksOf(await readSource(true))
+        const read = await readSource(true)
+        const list = tasksOf(read)
         const requestId = randomUUID()
-        const args = askArgs(requestId, snapshotOf(list))
+        const args = askArgs(requestId, snapshotOf(list), read.sourceKind)
         answer = { ok: true, requestId, call, command: call.slice(1), args, prompt: `${call} ${args}` }
       } catch (error: any) {
         if (!(error instanceof SkillSourceError) && !(error instanceof TaskSourceError)) {
@@ -857,7 +943,8 @@ const codexTools = {
       try {
         // Outside a Configured Project, Codex's own Sessions included, the call
         // is noted in this process alone, and the tool returns at once.
-        if (!(await readProjectConfig(workspace)).configured) {
+        const project = await readProjectConfig(workspace)
+        if (!project.configured) {
           unconfiguredHookCallAt = Math.max(unconfiguredHookCallAt ?? 0, Date.now())
           return SILENT
         }
@@ -872,24 +959,37 @@ const codexTools = {
         if (typeof prompt !== 'string' || typeof session !== 'string' || session === '') {
           return SILENT
         }
-        const called = implementedTasks(prompt, callOf(host)(IMPLEMENT, undefined))
+        const initialSourceKind = project.config.taskSource.type
+        const initialTaskPath =
+          project.config.taskSource.type === 'local-markdown' ? project.config.taskSource.path : undefined
+        const call = callOf(host)(IMPLEMENT, undefined)
+        let called = implementedTasks(prompt, call, initialSourceKind, initialTaskPath)
         if (called.length === 0) {
           return SILENT
         }
-        // The read cached last, by whichever call made it, will do while it
-        // is under 15 seconds old; an older one is read again. A Task closed
-        // since is released by the next read past it.
-        const { source } = await readSource(false)
+        // On GitHub Issues the cached read (under 15 seconds old) avoids an
+        // extra gh call; on local Markdown a fresh read ensures renamed or
+        // removed paths are rejected rather than matched from stale cache.
+        const { binding, source, sourceKind, taskPath } = await readSource(initialSourceKind === 'local-markdown')
         if (source.identity === null) {
           return SILENT
         }
-        for (const { task, repository } of called) {
-          // GitHub takes a repository's owner and name in any case.
-          const isOurs = repository === undefined || repository.toLowerCase() === source.identity.toLowerCase()
-          if (isOurs && source.tasks.some(each => each.key === task && each.isOpen)) {
+        if (sourceKind !== initialSourceKind) {
+          called = implementedTasks(prompt, call, sourceKind, taskPath)
+          if (called.length === 0) {
+            return SILENT
+          }
+        }
+        const current = await resolveTaskSource(workspace)
+        if (current.binding !== binding || !sourceMatchesSelected(current, source)) {
+          return SILENT
+        }
+        for (const parsed of called) {
+          const resolved = resolveTaskReference(parsed, source)
+          if (resolved.ok) {
             // One that fails to be written stops none after it.
             try {
-              occupy(homedir(), source.identity, task, session, Date.now(), undefined)
+              occupy(homedir(), source.identity, resolved.task.key, session, Date.now(), undefined)
             } catch {}
           }
         }
