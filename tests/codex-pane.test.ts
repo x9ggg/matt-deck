@@ -10164,3 +10164,1056 @@ test('the Recommendation\'s "执行这个 Task" taken over, its Execute Prompt a
     assert.deepEqual(hasFocus(page, execute()), [true, false], late)
   }
 })
+
+// ---- Local Markdown Task Source (#171) ----
+
+type LocalTask = {
+  key: string
+  display: string
+  number: null
+  kind: 'task' | 'spec' | 'map'
+  location: { kind: 'workspace-path'; path: string }
+  title: string
+  isOpen: boolean
+  labels: string[]
+  parent: null
+  parentKey: string | null
+  blockers: number[]
+  blockerKeys: string[]
+  blockedBy: number[]
+  blockedByKeys: string[]
+  closedAt: string | null
+  occupant: string | null
+  occupantHost: string | null
+  occupantShort: string | null
+  isOrphaned: boolean
+  hasEvidence: boolean
+  isExecutable: boolean
+  diagnostics?: { code: string; message: string; task?: string; paths?: string[] }[]
+}
+
+const localTask = (key: string, title: string, path: string, more: Partial<LocalTask> = {}): LocalTask => ({
+  key,
+  display: key,
+  number: null,
+  kind: 'task',
+  location: { kind: 'workspace-path', path },
+  title,
+  isOpen: true,
+  labels: ['ready-for-agent'],
+  parent: null,
+  parentKey: null,
+  blockers: [],
+  blockerKeys: [],
+  blockedBy: [],
+  blockedByKeys: [],
+  closedAt: null,
+  occupant: null,
+  occupantHost: null,
+  occupantShort: null,
+  isOrphaned: false,
+  hasEvidence: false,
+  isExecutable: true,
+  ...more,
+})
+
+const localCard = (listed: LocalTask, group: string, more: object = {}) => ({
+  ...listed,
+  group,
+  updatedAt: '2026-11-22T08:00:00Z',
+  blocking: [],
+  blockingKeys: [],
+  ...more,
+})
+
+const localDetail = (
+  key: string,
+  title: string,
+  path: string,
+  more: object = {},
+  reports: object[] = [],
+) => ({
+  ok: true,
+  task: {
+    key,
+    display: key,
+    number: null,
+    kind: 'task',
+    location: { kind: 'workspace-path', path },
+    title,
+    isOpen: true,
+    closedAt: null,
+    updatedAt: '2026-11-21T08:30:00Z',
+    labels: ['ready-for-agent'],
+    assignees: [],
+    url: null,
+    description: `${key} 的描述。`,
+    acceptance: [{ text: `${key} 的验收条件`, isChecked: false }],
+    ...more,
+  },
+  reports,
+})
+
+const localExecutePrompt = (key: string, path: string) =>
+  `${IMPLEMENT} ${path}\n\nWhen you finish, call the tool deck_report with task "${key}": what you did, and the Acceptance Evidence for each acceptance criterion with where it comes from.`
+
+const localRowOf = (document: Document, key: string) =>
+  [...document.querySelectorAll('#tasks .dk-row')].find(row => text(row.querySelector('.dk-id')) === key)!
+
+const localCardOf = (document: Document, key: string) =>
+  [...document.querySelectorAll('#map .dk-card')].find(card => text(card.querySelector('.dk-id')) === key)!
+
+const buildLocalProject = () => {
+  const authSpec = {
+    ...localTask('auth/spec', '认证规格', '.scratch/auth/spec.md', { kind: 'spec', labels: [], isExecutable: false }),
+    isPendingCloseout: false,
+    group: 'ready',
+    children: [],
+    childKeys: ['auth/01', 'auth/02', 'auth/03', 'auth/04', 'auth/05', 'auth/06'],
+    progress: { closed: 1, inProgress: 3, total: 6 },
+    closeoutPrompt: null as string | null,
+  }
+  const authMap = {
+    ...localTask('auth/map', '认证探索地图', '.scratch/auth/map.md', { kind: 'map', labels: ['wayfinder:map'], isExecutable: false }),
+    isPendingCloseout: false,
+    group: 'ready',
+    children: [],
+    childKeys: ['auth/07'],
+    progress: { closed: 0, inProgress: 0, total: 1 },
+    closeoutPrompt: null as string | null,
+  }
+  const draftSpec = {
+    ...localTask('draft/spec', '空白规格', '.scratch/draft/spec.md', { kind: 'spec', labels: [], isExecutable: false }),
+    isPendingCloseout: false,
+    group: 'ready',
+    children: [],
+    childKeys: [],
+    progress: { closed: 0, inProgress: 0, total: 0 },
+    closeoutPrompt: null as string | null,
+  }
+
+  const readyAuth = localTask('auth/01', '登录接口', '.scratch/auth/issues/01-login.md', { parentKey: 'auth/spec' })
+  const wayfinderClaimed = localTask('auth/07', '调研 OAuth 回调', '.scratch/auth/issues/07-oauth.md', {
+    parentKey: 'auth/map',
+    labels: ['wayfinder:research', 'claimed'],
+  })
+  const standalone = localTask('issues/01', '独立分诊工单', '.scratch/issues/01-standalone.md')
+  const mine = localTask('auth/02', '会话令牌', '.scratch/auth/issues/02-token.md', {
+    parentKey: 'auth/spec',
+    occupant: SESSION.session,
+    occupantHost: 'codex',
+    occupantShort: SESSION.sessionShort,
+  })
+  const other = localTask('auth/03', '刷新轮换', '.scratch/auth/issues/03-refresh.md', {
+    parentKey: 'auth/spec',
+    occupant: OTHER_CODEX,
+    occupantHost: 'codex',
+    occupantShort: '77e0aa15',
+  })
+  const orphaned = localTask('auth/04', '失联审计', '.scratch/auth/issues/04-audit.md', {
+    parentKey: 'auth/spec',
+    occupant: OTHER_CODEX,
+    occupantHost: 'codex',
+    occupantShort: '77e0aa15',
+    isOrphaned: true,
+  })
+  const blocked = localTask('auth/05', '单点登出', '.scratch/auth/issues/05-logout.md', {
+    parentKey: 'auth/spec',
+    blockerKeys: ['auth/03', 'issues/01'],
+    blockedByKeys: ['auth/03', 'issues/01'],
+    isExecutable: false,
+  })
+  const customWaiting = localTask('issues/02', '等待自定义分诊', '.scratch/issues/02-triage.md', {
+    labels: ['triage:pending'],
+    isExecutable: false,
+  })
+  const closedNoTime = localTask('auth/06', '基础模型', '.scratch/auth/issues/06-model.md', {
+    parentKey: 'auth/spec',
+    isOpen: false,
+    closedAt: null,
+    hasEvidence: true,
+    isExecutable: false,
+  })
+
+  const groups: Record<string, LocalTask[]> = {
+    ready: [readyAuth, wayfinderClaimed, standalone],
+    inProgress: [mine, other, orphaned],
+    blocked: [blocked, customWaiting],
+    done: [closedNoTime],
+  }
+  const containers = [authSpec, authMap, draftSpec]
+
+  const details: Record<string, object> = {
+    'auth/spec': localDetail('auth/spec', '认证规格', '.scratch/auth/spec.md', { kind: 'spec', labels: [] }),
+    'auth/map': localDetail('auth/map', '认证探索地图', '.scratch/auth/map.md', { kind: 'map', labels: ['wayfinder:map'] }),
+    'draft/spec': localDetail('draft/spec', '空白规格', '.scratch/draft/spec.md', { kind: 'spec', labels: [] }),
+    'auth/01': localDetail('auth/01', '登录接口', '.scratch/auth/issues/01-login.md'),
+    'auth/02': localDetail('auth/02', '会话令牌', '.scratch/auth/issues/02-token.md'),
+    'auth/03': localDetail('auth/03', '刷新轮换', '.scratch/auth/issues/03-refresh.md'),
+    'auth/04': localDetail('auth/04', '失联审计', '.scratch/auth/issues/04-audit.md'),
+    'auth/05': localDetail('auth/05', '单点登出', '.scratch/auth/issues/05-logout.md', {
+      description: '参考 [本地规格](../spec.md) 与 file:///tmp/should-not-open.md。\n\n实现单点登出。',
+      acceptance: [{ text: '清除所有有效会话', isChecked: true }],
+    }),
+    'auth/06': localDetail('auth/06', '基础模型', '.scratch/auth/issues/06-model.md', {
+      isOpen: false,
+      closedAt: null,
+      updatedAt: '2026-11-21T08:30:00Z',
+    }),
+    'auth/07': localDetail('auth/07', '调研 OAuth 回调', '.scratch/auth/issues/07-oauth.md', {
+      labels: ['wayfinder:research', 'claimed'],
+    }),
+    'issues/01': localDetail('issues/01', '独立分诊工单', '.scratch/issues/01-standalone.md'),
+    'issues/02': localDetail('issues/02', '等待自定义分诊', '.scratch/issues/02-triage.md', { labels: ['triage:pending'] }),
+  }
+
+  const makeMaps = () => {
+    const wallOf = (parentKey: string) =>
+      (['ready', 'inProgress', 'blocked', 'done'] as const).flatMap(group =>
+        groups[group]!
+          .filter(each => each.parentKey === parentKey)
+          .map(each =>
+            localCard(each, group, {
+              blockingKeys: each.key === 'auth/01' ? ['auth/05'] : [],
+            }),
+          ),
+      )
+    return [
+      { ...authSpec, goal: '实现基于本地 Markdown 的认证工作流。', wall: wallOf('auth/spec') },
+      { ...authMap, goal: '梳理认证方案的开放决策。', wall: wallOf('auth/map') },
+      { ...draftSpec, goal: '尚未拆票的空白规格。', wall: [] },
+    ]
+  }
+
+  let diagnostics: { code: string; message: string; task?: string; paths?: string[] }[] | undefined
+
+  const deck = {
+    groups,
+    containers,
+    details,
+    setDiagnostics: (next: typeof diagnostics) => {
+      diagnostics = next
+    },
+    answer: (name: string, args: any = {}): object => {
+      if (name === 'deck_config') {
+        return answered({
+          configured: true,
+          workspace: '/work/local-project',
+          config: { taskSource: { type: 'local-markdown', path: '.scratch' }, skillSource: { type: 'plugin', name: 'mattpocock-skills' } },
+        })
+      }
+      if (name === 'deck_session') return answered(SESSION)
+      if (name === 'deck_configure') return answered({ call: CONFIGURE_CALL })
+      if (name === 'deck_hook') return answered({ receivedAt: Date.UTC(2026, 10, 22, 8, 0) })
+      if (name === 'deck_skills') return answered({ ok: true, source: { type: 'plugin', name: 'mattpocock-skills' }, skills: SKILLS })
+      if (name === 'deck_map') {
+        return answered({
+          ok: true,
+          fetchedAt: Date.UTC(2026, 10, 22, 9, 0),
+          containers,
+          groups,
+          maps: makeMaps(),
+          ...(diagnostics !== undefined && diagnostics.length > 0 ? { diagnostics } : {}),
+        })
+      }
+      if (name === 'deck_task') {
+        const found = details[args.task]
+        return answered(found ?? { ok: false, failure: { kind: 'failed', message: `Local Markdown Task Source has no Task ${args.task}` } })
+      }
+      if (name === 'deck_execute') {
+        const all = [...groups.ready, ...groups.inProgress, ...groups.blocked, ...groups.done]
+        const found = all.find(each => each.key === args.task)
+        if (found === undefined || !found.isOpen) {
+          return answered({ ok: false, failure: { kind: 'not-open', message: `the Task Source has no open Task ${args.task}` } })
+        }
+        return answered({ ok: true, prompt: localExecutePrompt(found.key, found.location.path) })
+      }
+      if (name === 'deck_occupy') {
+        const idx = groups.inProgress.findIndex(each => each.key === args.task)
+        if (idx !== -1 && groups.inProgress[idx]!.occupant === args.takeOver) {
+          groups.inProgress[idx] = {
+            ...groups.inProgress[idx]!,
+            occupant: args.session,
+            occupantHost: 'codex',
+            occupantShort: SESSION.sessionShort,
+            isOrphaned: false,
+          }
+          return answered({ ok: true, occupied: true, occupant: args.session, occupantHost: 'codex', occupantShort: SESSION.sessionShort })
+        }
+        const now = groups.inProgress.find(each => each.key === args.task)
+        return answered(
+          now === undefined
+            ? { ok: false, failure: { kind: 'not-open', message: `${args.task} is not open` } }
+            : { ok: true, occupied: false, occupant: now.occupant, occupantHost: now.occupantHost, occupantShort: now.occupantShort, isOrphaned: now.isOrphaned },
+        )
+      }
+      if (name === 'deck_release') {
+        const idx = groups.inProgress.findIndex(each => each.key === args.task && each.occupant === args.session)
+        if (idx === -1) return answered({ ok: true, released: false })
+        const [released] = groups.inProgress.splice(idx, 1)
+        groups.ready.unshift({ ...released!, occupant: null, occupantHost: null, occupantShort: null, isOrphaned: false })
+        return answered({ ok: true, released: true })
+      }
+      throw new Error(`unexpected tool: ${name}(${JSON.stringify(args)})`)
+    },
+  }
+  return deck
+}
+
+test('local Markdown task list renders scoped Task Keys, dual containers, empty Spec, wayfinder/claimed tags, custom waiting labels, closedAt null, and header executing jump without NaN', async t => {
+  const deck = buildLocalProject()
+  const page = await openPage({ answer: deck.answer })
+  t.after(page.close)
+  const { document } = page
+
+  assert.equal(text(document.querySelector('#project')), 'local-project')
+  assert.equal(text(document.querySelector('#occupied')), 'auth/02')
+  assert.equal(shown(page, document.querySelector('#tasks-diagnostics')), false)
+  assert.doesNotMatch(document.body.textContent ?? '', /\bNaN\b/)
+
+  assert.deepEqual([...document.querySelectorAll('#containers .dk-row')].map(text), [
+    'Spec auth/spec 认证规格 1/6 1 可执行 · 3 进行中 · 1 阻塞 地图 详情',
+    'Map auth/map 认证探索地图 0/1 1 可执行 · 0 进行中 · 0 阻塞 地图 详情',
+    'Spec draft/spec 空白规格 0/0 0 可执行 · 0 进行中 · 0 阻塞 地图 详情',
+  ])
+  // Empty Spec 0/0 never enters Pending Closeout.
+  assert.equal(localRowOf(document, 'draft/spec').classList.contains('is-closeout'), false)
+
+  assert.deepEqual(groupsShown(document), [
+    [
+      '可执行 3',
+      'auth/01 登录接口 可执行 ready-for-agent 执行 详情',
+      'auth/07 调研 OAuth 回调 可执行 wayfinder:research claimed 执行 详情',
+      'issues/01 独立分诊工单 可执行 ready-for-agent 执行 详情',
+    ],
+    [
+      '进行中 3',
+      'auth/02 会话令牌 进行中 · 本 Session ready-for-agent 释放 详情',
+      'auth/03 刷新轮换 进行中 · 77e0aa15 ready-for-agent 接管 详情',
+      'auth/04 失联审计 Orphaned ready-for-agent 接管 释放 详情',
+    ],
+    [
+      '阻塞 2',
+      'auth/05 单点登出 被 auth/03 issues/01 阻塞 ready-for-agent 详情',
+      'issues/02 等待自定义分诊 triage:pending 详情',
+    ],
+    [
+      '已完成 1',
+      // closedAt is null: never renders 01-01 00:00.
+      'auth/06 基础模型 已解锁 验收证据 ready-for-agent 详情',
+    ],
+  ])
+
+  // Header executing chip jumps to auth/02 detail and restores focus on return.
+  const mark = document.querySelector<HTMLButtonElement>('#occupied')!
+  await pressed(page, () => mark)
+  assert.deepEqual(calledWith(page, 'deck_task'), [{ task: 'auth/02' }])
+  assert.equal(detailShown(page)?.crumbs, '任务 / auth/02')
+  // Clicking again while already on auth/02 does nothing.
+  await page.click(mark)
+  assert.equal(calledWith(page, 'deck_task').length, 1)
+  await pressed(page, () => backOf(document))
+  assert.equal(document.activeElement, mark)
+})
+
+test('local Markdown Map View shows scoped keys, blocking edges, empty Spec, container switching, and card drill-down with focus return', async t => {
+  const deck = buildLocalProject()
+  const page = await openPage({ answer: deck.answer })
+  t.after(page.close)
+  const { document } = page
+
+  await page.click([...localRowOf(document, 'auth/spec').querySelectorAll('button')].find(each => text(each) === '地图')!)
+  assert.deepEqual(mapShown(page), {
+    card: ['Spec auth/spec 切换 认证规格 实现基于本地 Markdown 的认证工作流。 可执行 1 进行中 3 阻塞 1 已解锁 1 解锁进度 1 / 6 17%'],
+    wall: [
+      'auth/01 可执行 登录接口 挡着 auth/05 更新 11-22 执行 详情',
+      'auth/02 进行中 会话令牌 更新 11-22 释放 详情',
+      'auth/03 进行中 刷新轮换 77e0aa15 更新 11-22 接管 详情',
+      'auth/04 Orphaned 失联审计 Session 已结束 更新 11-22 接管 详情',
+      'auth/05 阻塞 单点登出 被 auth/03 issues/01 阻塞 更新 11-22 详情',
+      'auth/06 已解锁 基础模型 验收证据 更新 11-22 详情',
+    ],
+    more: [],
+  })
+  assert.doesNotMatch(document.body.textContent ?? '', /01-01 00:00|\bNaN\b/)
+
+  // Switch to Map auth/map, then to empty Spec draft/spec.
+  await page.click([...document.querySelectorAll('#map button')].find(each => text(each) === '切换')!)
+  assert.deepEqual([...document.querySelectorAll('#map .dk-row .dk-id')].map(text), ['auth/spec', 'auth/map', 'draft/spec'])
+  await page.click([...document.querySelectorAll('#map .dk-row')].find(each => text(each.querySelector('.dk-id')) === 'auth/map')!)
+  assert.equal(text(document.querySelector('#map .dk-spec .dk-id')), 'auth/map')
+  assert.deepEqual(mapShown(page).wall, ['auth/07 可执行 调研 OAuth 回调 wayfinder:research claimed 更新 11-22 执行 详情'])
+
+  await page.click([...document.querySelectorAll('#map button')].find(each => text(each) === '切换')!)
+  await page.click([...document.querySelectorAll('#map .dk-row')].find(each => text(each.querySelector('.dk-id')) === 'draft/spec')!)
+  assert.deepEqual(mapShown(page), {
+    card: ['Spec draft/spec 切换 空白规格 尚未拆票的空白规格。 可执行 0 进行中 0 阻塞 0 已解锁 0 解锁进度 0 / 0 0%'],
+    wall: [],
+    more: [],
+  })
+  assert.equal(document.querySelector('#map .dk-spec')!.classList.contains('is-closeout'), false)
+
+  // Switch back to auth/spec, drill into card auth/01, and return with focus on card.
+  await page.click([...document.querySelectorAll('#map button')].find(each => text(each) === '切换')!)
+  await page.click([...document.querySelectorAll('#map .dk-row')].find(each => text(each.querySelector('.dk-id')) === 'auth/spec')!)
+  await pressed(page, () => localCardOf(document, 'auth/01'))
+  assert.equal(detailShown(page)?.crumbs, '地图 / auth/spec / auth/01')
+  assert.deepEqual(detailShown(page)?.bar, ['返回', '执行'])
+  await pressed(page, () => backOf(document))
+  assert.equal(document.activeElement, localCardOf(document, 'auth/01'))
+})
+
+test('local Markdown detail hides "在 GitHub 打开", never calls ui/open-link, shows selectable Workspace-relative path, supports blocker/parent navigation; GitHub typed location keeps "在 GitHub 打开"', async t => {
+  const deck = buildLocalProject()
+  const page = await openPage({ answer: deck.answer })
+  t.after(page.close)
+  const { document, window } = page
+
+  await pressed(page, () => localRowOf(document, 'auth/05'))
+  assert.deepEqual(calledWith(page, 'deck_task'), [{ task: 'auth/05' }])
+  assert.equal(detailShown(page)?.crumbs, '任务 / auth/05')
+  assert.deepEqual(detailShown(page)?.bar, ['返回'])
+  assert.equal(document.querySelector('.dk-detail__location')?.tagName, 'DIV')
+  const pathCode = document.querySelector<HTMLElement>('.dk-detail__path')!
+  assert.equal(text(pathCode), '.scratch/auth/issues/05-logout.md')
+  assert.equal(window.getComputedStyle(pathCode).userSelect, 'text')
+  assert.equal(document.querySelector('.dk-detail__location button, .dk-detail__location a'), null)
+  // Relative and file links in description stay plain text and never invoke ui/open-link.
+  assert.equal(document.querySelectorAll('.dk-prose__link').length, 0)
+  assert.deepEqual(page.sent.filter(each => each.method === 'ui/open-link'), [])
+  assert.equal(text(document.querySelector('.dk-parent')), '属于 Spec auth/spec 认证规格')
+
+  // Drill into blocker edge issues/01, then step back twice restoring focus each step.
+  const edges = [...document.querySelectorAll('.dk-detail .dk-edge')]
+  assert.deepEqual(edges.map(each => text(each.querySelector('.dk-id'))), ['auth/03', 'issues/01'])
+  await pressed(page, () => edges[1]!)
+  assert.deepEqual(calledWith(page, 'deck_task').at(-1), { task: 'issues/01' })
+  assert.equal(detailShown(page)?.crumbs, '任务 / auth/05 / issues/01')
+  assert.deepEqual(detailShown(page)?.bar, ['返回', '执行'])
+  assert.equal(text(document.querySelector('.dk-detail__path')), '.scratch/issues/01-standalone.md')
+  await pressed(page, () => backOf(document))
+  assert.equal(text(document.activeElement?.querySelector('.dk-id') ?? null), 'issues/01')
+  // Parent jump opens auth/spec Map View.
+  await page.click(document.querySelector('.dk-parent__link'))
+  assert.equal(text(document.querySelector('#map .dk-spec .dk-id')), 'auth/spec')
+
+  // Closed local task with closedAt null shows updated date rather than epoch 01-01 00:00.
+  await page.click(tabNamed(document, '任务'))
+  await page.click(localRowOf(document, 'auth/06'))
+  assert.ok(detailShown(page)!.meta.includes('更新 11-21'))
+  assert.equal(detailShown(page)!.meta.some(each => each?.includes('01-01') === true), false)
+  assert.deepEqual(page.sent.filter(each => each.method === 'ui/open-link'), [])
+
+  // Milestone 3 GitHub Issues payload with explicit kind: 'task' and typed location keeps "执行" and "在 GitHub 打开".
+  const ghTask = {
+    ...task(70, 'GitHub 任务', { labels: ['ready-for-agent'] }),
+    key: '70',
+    display: '#70',
+    kind: 'task',
+    location: { kind: 'url', url: 'https://github.com/owner/repo/issues/70' },
+    parentKey: '64',
+    blockerKeys: [],
+    blockedByKeys: [],
+    isExecutable: true,
+  }
+  const ghSpec = {
+    ...TASKS.containers[0],
+    key: '64',
+    display: '#64',
+    location: { kind: 'url', url: 'https://github.com/owner/repo/issues/64' },
+    parentKey: null,
+    blockerKeys: [],
+    blockedByKeys: [],
+    childKeys: ['70'],
+    isExecutable: false,
+  }
+  const ghPage = await openPage({
+    answer: (name, args: any = {}) => {
+      if (name === 'deck_map') {
+        return answered({
+          ok: true,
+          fetchedAt: TASKS.fetchedAt,
+          containers: [ghSpec],
+          groups: { ready: [ghTask], inProgress: [], blocked: [], done: [] },
+          maps: [{ ...ghSpec, goal: '目标。', wall: [{ ...ghTask, group: 'ready', updatedAt: '2026-11-22T08:00:00Z', blocking: [], blockingKeys: [] }] }],
+        })
+      }
+      if (name === 'deck_task' && args.number === 70) {
+        return answered({
+          ok: true,
+          task: {
+            ...detail(70, 'GitHub 任务').task,
+            key: '70',
+            display: '#70',
+            kind: 'task',
+            location: { kind: 'url', url: 'https://github.com/owner/repo/issues/70' },
+            url: 'https://github.com/owner/repo/issues/70',
+          },
+          reports: [],
+        })
+      }
+      return deckWithSkills()(name, args)
+    },
+  })
+  t.after(ghPage.close)
+  await ghPage.click(rowOf(ghPage.document, 70))
+  assert.deepEqual(detailShown(ghPage)?.bar, ['返回', '执行', '在 GitHub 打开'])
+  assert.equal(ghPage.document.querySelector('.dk-detail__location'), null)
+  await ghPage.click(barButton(ghPage.document, '在 GitHub 打开'))
+  assert.deepEqual(
+    ghPage.sent.filter(each => each.method === 'ui/open-link').map(({ params }) => params),
+    [{ url: 'https://github.com/owner/repo/issues/70' }],
+  )
+})
+
+test('local Markdown execute, takeover confirm/cancel/focus, and release work with non-numeric Task Keys without NaN or cross-key collision', async t => {
+  const deck = buildLocalProject()
+  const page = await openPage({ answer: deck.answer })
+  t.after(page.close)
+  const { document } = page
+
+  const execOf = (key: string) => localRowOf(document, key).querySelector<HTMLButtonElement>('[data-execute]')!
+  const btnOf = (key: string, label: string) =>
+    [...localRowOf(document, key).querySelectorAll<HTMLButtonElement>('button')].find(each => text(each) === label)!
+
+  // Executing auth/01 disables ONLY auth/01 (not issues/01 — proves string keys, not NaN collision).
+  await pressed(page, () => execOf('auth/01'))
+  assert.deepEqual(calledWith(page, 'deck_execute'), [{ task: 'auth/01' }])
+  assert.deepEqual(prefills(page), [prefilled(localExecutePrompt('auth/01', '.scratch/auth/issues/01-login.md'))])
+  assert.deepEqual([text(execOf('auth/01')), execOf('auth/01').disabled], ['已填入', true])
+  assert.deepEqual([text(execOf('issues/01')), execOf('issues/01').disabled], ['执行', false])
+  // Same disabled/已填入 state carries into Map View while 5s hold lasts.
+  await page.click(tabNamed(document, '地图'))
+  const cardExec = localCardOf(document, 'auth/01').querySelector<HTMLButtonElement>('[data-execute]')!
+  assert.deepEqual([text(cardExec), cardExec.disabled], ['已填入', true])
+  await page.click(tabNamed(document, '任务'))
+  await page.advance(5_000)
+  assert.deepEqual([text(execOf('auth/01')), execOf('auth/01').disabled], ['执行', false])
+
+  // Focus restoration after 5s execute hold on a key containing "/".
+  await pressed(page, () => execOf('issues/01'))
+  assert.deepEqual(calledWith(page, 'deck_execute').at(-1), { task: 'issues/01' })
+  await page.advance(5_000)
+  assert.deepEqual(hasFocus(page, execOf('issues/01')), [true, false])
+
+  // Takeover confirmation: cancel restores focus to auth/03's "接管" button.
+  await page.click(btnOf('auth/03', '接管'))
+  assert.equal(askShown(page)?.title, 'auth/03 正由 Session 77e0aa15 执行')
+  await page.click(askButton(document, '取消'))
+  assert.equal(askShown(page), undefined)
+  assert.equal(document.activeElement, btnOf('auth/03', '接管'))
+
+  // Takeover confirm moves Occupancy, executes auth/03, and restores focus to auth/03's "释放".
+  await page.click(btnOf('auth/03', '接管'))
+  await page.click(askButton(document, '接管'))
+  assert.deepEqual(calledWith(page, 'deck_occupy'), [{ session: SESSION.session, task: 'auth/03', takeOver: OTHER_CODEX }])
+  assert.deepEqual(calledWith(page, 'deck_execute').at(-1), { task: 'auth/03' })
+  assert.deepEqual(prefills(page).at(-1), prefilled(localExecutePrompt('auth/03', '.scratch/auth/issues/03-refresh.md')))
+  assert.equal(document.activeElement, btnOf('auth/03', '释放'))
+
+  // Manual release of Orphaned auth/04 and this Session's auth/02.
+  await page.click(btnOf('auth/04', '释放'))
+  assert.deepEqual(calledWith(page, 'deck_release').at(-1), { task: 'auth/04', session: OTHER_CODEX })
+  await page.click(btnOf('auth/02', '释放'))
+  assert.deepEqual(calledWith(page, 'deck_release').at(-1), { task: 'auth/02', session: SESSION.session })
+  // Header occupied chip now tracks auth/03 (remaining running task of this Session).
+  assert.equal(text(document.querySelector('#occupied')), 'auth/03')
+  // Takeover in Map View (card:auth%2F04) and release in Task Detail with non-numeric keys.
+  deck.groups.ready = deck.groups.ready.filter(each => each.key !== 'auth/04')
+  deck.groups.inProgress.push(
+    localTask('auth/04', '失联审计', '.scratch/auth/issues/04-audit.md', {
+      parentKey: 'auth/spec',
+      occupant: OTHER_CODEX,
+      occupantHost: 'codex',
+      occupantShort: '77e0aa15',
+      isOrphaned: true,
+    }),
+  )
+  await page.click(document.querySelector('#refresh'))
+  await page.click(tabNamed(document, '地图'))
+  await page.click([...localCardOf(document, 'auth/04').querySelectorAll('button')].find(each => text(each) === '接管')!)
+  assert.equal(askShown(page)?.title, 'auth/04 的 Session 已结束')
+  await page.click(askButton(document, '接管'))
+  assert.deepEqual(calledWith(page, 'deck_occupy').at(-1), { session: SESSION.session, task: 'auth/04', takeOver: OTHER_CODEX })
+  assert.equal(document.activeElement, [...localCardOf(document, 'auth/04').querySelectorAll('button')].find(each => text(each) === '释放'))
+  await page.click(localCardOf(document, 'auth/04'))
+  assert.deepEqual(detailShown(page)?.bar, ['返回', '释放'])
+  await page.click(barButton(document, '释放'))
+  assert.deepEqual(calledWith(page, 'deck_release').at(-1), { task: 'auth/04', session: SESSION.session })
+  assert.doesNotMatch(document.body.textContent ?? '', /\bNaN\b/)
+
+  // Late deck_execute on a key containing "/" restores focus cleanly using CSS.escape.
+  const lateDeck = buildLocalProject()
+  const latePage = await openPage({
+    answer: (name, args: any) => (name === 'deck_execute' ? undefined : lateDeck.answer(name, args)),
+  })
+  t.after(latePage.close)
+  const lateExec = () => localRowOf(latePage.document, 'auth/01').querySelector<HTMLButtonElement>('[data-execute]')!
+  await pressed(latePage, lateExec)
+  await latePage.advance(10_000)
+  assert.deepEqual(hasFocus(latePage, lateExec()), [true, false])
+  await pastAFrame()
+  await latePage.respond(latePage.sent.filter(each => each.params?.name === 'deck_execute').at(-1), {
+    result: answered({ ok: true, prompt: localExecutePrompt('auth/01', '.scratch/auth/issues/01-login.md') }),
+  })
+  await pastAFrame()
+  assert.deepEqual([text(lateExec()), lateExec().disabled], ['已填入', true])
+  await latePage.advance(5_000)
+  assert.deepEqual(hasFocus(latePage, lateExec()), [true, false])
+})
+
+test('local Markdown Pending Closeout Spec shows "待收尾核对" and prefills distinct closeout prompts across 任务, 地图, and 详情', async t => {
+  const promptAuth = '请对当前项目的 Spec auth/spec 做收尾核对（路径：.scratch/auth/spec.md）。'
+  const promptBilling = '请对当前项目的 Spec billing/spec 做收尾核对（路径：.scratch/billing/spec.md）。'
+  const authSpec = {
+    ...localTask('auth/spec', '认证规格', '.scratch/auth/spec.md', { kind: 'spec', labels: [], isExecutable: false }),
+    isPendingCloseout: true,
+    group: 'ready',
+    children: [],
+    childKeys: ['auth/01', 'auth/02'],
+    progress: { closed: 2, inProgress: 0, total: 2 },
+    closeoutPrompt: promptAuth,
+  }
+  const billingSpec = {
+    ...localTask('billing/spec', '计费规格', '.scratch/billing/spec.md', { kind: 'spec', labels: [], isExecutable: false }),
+    isPendingCloseout: true,
+    group: 'ready',
+    children: [],
+    childKeys: ['billing/01'],
+    progress: { closed: 1, inProgress: 0, total: 1 },
+    closeoutPrompt: promptBilling,
+  }
+  const doneTasks = [
+    localTask('auth/01', '登录', '.scratch/auth/issues/01-login.md', { parentKey: 'auth/spec', isOpen: false, isExecutable: false }),
+    localTask('auth/02', '登出', '.scratch/auth/issues/02-logout.md', { parentKey: 'auth/spec', isOpen: false, isExecutable: false }),
+    localTask('billing/01', '账单', '.scratch/billing/issues/01-invoice.md', { parentKey: 'billing/spec', isOpen: false, isExecutable: false }),
+  ]
+  const page = await openPage({
+    answer: (name, args: any = {}) => {
+      if (name === 'deck_config') {
+        return answered({
+          configured: true,
+          workspace: '/work/local-project',
+          config: { taskSource: { type: 'local-markdown', path: '.scratch' }, skillSource: { type: 'plugin', name: 'mattpocock-skills' } },
+        })
+      }
+      if (name === 'deck_session') return answered(SESSION)
+      if (name === 'deck_configure') return answered({ call: CONFIGURE_CALL })
+      if (name === 'deck_hook') return answered({ receivedAt: Date.UTC(2026, 10, 22, 8, 0) })
+      if (name === 'deck_skills') return answered({ ok: true, source: { type: 'plugin', name: 'mattpocock-skills' }, skills: SKILLS })
+      if (name === 'deck_map') {
+        return answered({
+          ok: true,
+          fetchedAt: Date.UTC(2026, 10, 22, 9, 0),
+          containers: [authSpec, billingSpec],
+          groups: { ready: [], inProgress: [], blocked: [], done: doneTasks },
+          maps: [
+            { ...authSpec, goal: '认证全部关闭。', wall: doneTasks.slice(0, 2).map(each => localCard(each, 'done')) },
+            { ...billingSpec, goal: '计费全部关闭。', wall: doneTasks.slice(2).map(each => localCard(each, 'done')) },
+          ],
+        })
+      }
+      if (name === 'deck_task') {
+        return answered(localDetail(args.task, args.task === 'auth/spec' ? '认证规格' : '计费规格', `.scratch/${args.task}.md`, { kind: 'spec', labels: [] }))
+      }
+      throw new Error(`unexpected tool: ${name}`)
+    },
+  })
+  t.after(page.close)
+  const { document } = page
+
+  const closeoutInRow = (key: string) =>
+    [...localRowOf(document, key).querySelectorAll<HTMLButtonElement>('button')].find(each => ['收尾核对', '已填入'].includes(text(each)!))!
+
+  assert.equal(localRowOf(document, 'auth/spec').classList.contains('is-closeout'), true)
+  assert.ok(text(localRowOf(document, 'auth/spec'))!.includes('待收尾核对'))
+  await page.click(closeoutInRow('auth/spec'))
+  assert.deepEqual(prefills(page), [prefilled(promptAuth)])
+  assert.deepEqual([text(closeoutInRow('auth/spec')), closeoutInRow('auth/spec').disabled], ['已填入', true])
+  // Second Pending Closeout Spec stays independent.
+  assert.deepEqual([text(closeoutInRow('billing/spec')), closeoutInRow('billing/spec').disabled], ['收尾核对', false])
+
+  // Map View & Detail share the same Pending Closeout state without "在 GitHub 打开".
+  await page.click(tabNamed(document, '地图'))
+  assert.equal(document.querySelector('#map .dk-spec')!.classList.contains('is-closeout'), true)
+  assert.ok(text(document.querySelector('#map .dk-spec__foot'))!.includes('Child Task 已全部解锁，Spec 还没关闭。'))
+  const mapCloseout = document.querySelector<HTMLButtonElement>('#map .dk-spec__foot button')!
+  assert.deepEqual([text(mapCloseout), mapCloseout.disabled], ['已填入', true])
+
+  await page.click(tabNamed(document, '任务'))
+  await page.click(localRowOf(document, 'auth/spec'))
+  assert.deepEqual(detailShown(page)?.bar, ['返回', '已填入'])
+  assert.equal(text(document.querySelector('.dk-detail__path')), '.scratch/auth/spec.md')
+  await page.advance(5_000)
+  assert.deepEqual(detailShown(page)?.bar, ['返回', '收尾核对'])
+})
+
+test('local Markdown Recommendation card handles non-numeric executable, occupied takeover, container, blocked, invalid-blocker, and missing Task Keys', async t => {
+  const deck = buildLocalProject()
+  const invalidBlocker = localTask('auth/08', '坏阻塞任务', '.scratch/auth/issues/08-bad.md', {
+    parentKey: 'auth/spec',
+    isExecutable: false,
+    diagnostics: [{ code: 'missing-blocker', task: 'auth/08', paths: ['.scratch/auth/issues/08-bad.md'], message: 'Unresolved Blocked by "99" on auth/08: no matching Task found' }],
+  })
+  deck.groups.blocked.push(invalidBlocker)
+
+  let nextReq = 0
+  const reported = new Map<string, object>()
+  const page = await openPage({
+    answer: (name, args: any = {}) => {
+      if (name === 'deck_ask') {
+        const id = `local-req-${++nextReq}`
+        return answered({ ok: true, requestId: id, prompt: `$ask-matt ${id}` })
+      }
+      if (name === 'deck_recommendation') {
+        const rec = reported.get(args.requestId)
+        return answered(rec === undefined ? { found: false } : { found: true, recommendation: rec })
+      }
+      return deck.answer(name, args)
+    },
+  })
+  t.after(page.close)
+  const { document } = page
+
+  const askAndReceive = async (taskKey: string) => {
+    await page.click(tabNamed(document, '下一步'))
+    await page.click(document.querySelector<HTMLButtonElement>('#next [data-focus="ask"]')!)
+    reported.set(`local-req-${nextReq}`, {
+      task: taskKey,
+      nextStep: `推进 ${taskKey}`,
+      skill: '$implement',
+      reason: '按依赖顺序优先。',
+      blockers: '',
+    })
+    await page.advance(2_000)
+  }
+
+  // 1. Executable non-numeric Task Key: auth/01.
+  await askAndReceive('auth/01')
+  assert.equal(text(document.querySelector('.dk-rec__head .mono')), 'auth/01')
+  assert.equal(text(document.querySelector('.dk-rec__title')), '登录接口')
+  const recExec = document.querySelector<HTMLButtonElement>('.dk-rec [data-execute]')!
+  await page.click(recExec)
+  assert.deepEqual(calledWith(page, 'deck_execute'), [{ task: 'auth/01' }])
+  assert.deepEqual([text(recExec), recExec.disabled], ['已填入', true])
+  await page.advance(5_000)
+
+  // 2. Occupied by another Session: auth/03 triggers takeover confirm and executes auth/03.
+  await askAndReceive('auth/03')
+  await page.click(document.querySelector<HTMLButtonElement>('.dk-rec [data-execute]')!)
+  assert.equal(askShown(page)?.title, 'auth/03 正由 Session 77e0aa15 执行')
+  await page.click(askButton(document, '接管'))
+  assert.deepEqual(calledWith(page, 'deck_occupy'), [{ session: SESSION.session, task: 'auth/03', takeOver: OTHER_CODEX }])
+  assert.deepEqual(calledWith(page, 'deck_execute').at(-1), { task: 'auth/03' })
+
+  // 3. Container auth/spec: non-executable with "地图" button opening auth/spec.
+  await askAndReceive('auth/spec')
+  assert.equal(text(document.querySelector('.dk-rec__why')), 'auth/spec 是 Spec，不能直接执行。')
+  await page.click([...document.querySelectorAll('.dk-rec button')].find(each => text(each) === '地图')!)
+  assert.equal(text(document.querySelector('#map .dk-spec .dk-id')), 'auth/spec')
+
+  // 4. Blocked by non-numeric keys: auth/05.
+  await askAndReceive('auth/05')
+  assert.equal(text(document.querySelector('.dk-rec__why')), 'auth/05 被 auth/03 issues/01 阻塞，现在不能执行。')
+
+  // 5. Blocked by invalid blocker diagnostic: auth/08.
+  await askAndReceive('auth/08')
+  assert.equal(text(document.querySelector('.dk-rec__why')), 'auth/08 的阻塞引用无效，现在不能执行。')
+
+  // 6. Missing Task Key: auth/99 (no "#" prefix, no NaN).
+  await askAndReceive('auth/99')
+  assert.equal(text(document.querySelector('.dk-rec__head .mono')), 'auth/99')
+  assert.equal(text(document.querySelector('.dk-rec__why')), '任务列表里没有 auth/99。')
+  assert.doesNotMatch(document.body.textContent ?? '', /\bNaN\b|#auth\//)
+})
+
+test('local Markdown empty directory renders empty state (not error), and broken-symlink / unreadable / not-directory / failed map to clear Chinese notices', async t => {
+  let mapFailure: { kind: string; message: string } | undefined
+  let taskFailureAnswer: { kind: string; message: string } | undefined
+  let askFailure: { kind: string; message: string } | undefined
+
+  const emptyList = {
+    ok: true,
+    fetchedAt: Date.UTC(2026, 10, 22, 9, 0),
+    containers: [],
+    groups: { ready: [], inProgress: [], blocked: [], done: [] },
+    maps: [],
+  }
+  const page = await openPage({
+    answer: (name, args: any = {}) => {
+      if (name === 'deck_config') {
+        return answered({
+          configured: true,
+          workspace: '/work/local-project',
+          config: { taskSource: { type: 'local-markdown', path: '.scratch' }, skillSource: { type: 'plugin', name: 'mattpocock-skills' } },
+        })
+      }
+      if (name === 'deck_session') return answered(SESSION)
+      if (name === 'deck_configure') return answered({ call: CONFIGURE_CALL })
+      if (name === 'deck_hook') return answered({ receivedAt: Date.UTC(2026, 10, 22, 8, 0) })
+      if (name === 'deck_skills') return answered({ ok: true, source: { type: 'plugin', name: 'mattpocock-skills' }, skills: SKILLS })
+      if (name === 'deck_map') {
+        if (mapFailure !== undefined) return answered({ ok: false, failure: mapFailure })
+        return answered(emptyList)
+      }
+      if (name === 'deck_task') {
+        return answered({ ok: false, failure: taskFailureAnswer ?? { kind: 'failed', message: `Local Markdown Task Source has no Task ${args.task}` } })
+      }
+      if (name === 'deck_ask') {
+        return answered({ ok: false, failure: askFailure ?? { kind: 'broken-symlink', message: 'broken' } })
+      }
+      throw new Error(`unexpected tool: ${name}`)
+    },
+  })
+  t.after(page.close)
+  const { document } = page
+
+  // Missing task root (ENOENT) answers empty list, never an error.
+  assert.equal(shown(page, document.querySelector('#tasks-failed')), false)
+  assert.equal(shown(page, document.querySelector('#tasks-empty')), true)
+  assert.equal(text(document.querySelector('#tasks-empty')), 'Task Source 里还没有 Task。 在 Session 里用 Matt skills 建立，或把任务文件放到 .scratch。')
+  assert.equal(text(document.querySelector('.dk-head__fresh')), '刚刚')
+
+  const refresh = () => page.click(document.querySelector('#refresh'))
+  const tasksError = () => text(document.querySelector('#tasks-failed .dk-notice__text'))
+  const mapError = () => text(document.querySelector('#map-failed .dk-notice__text'))
+
+  for (const [failure, expected] of [
+    [{ kind: 'broken-symlink', message: 'Local Markdown task directory .scratch is a broken symbolic link' }, '本地 Markdown 任务目录 .scratch 是断开的符号链接。修复链接或重跑配置后点“刷新”重试。'],
+    [{ kind: 'unreadable', message: 'Local Markdown task directory .scratch cannot be read: permission denied' }, '没有权限读取本地 Markdown 任务目录 .scratch。检查目录权限后点“刷新”重试。'],
+    [{ kind: 'not-directory', message: 'Local Markdown task path .scratch is not a directory' }, '本地 Markdown 任务路径 .scratch 不是目录。检查路径或重跑配置后点“刷新”重试。'],
+    [{ kind: 'failed', message: 'I/O failure' }, '读取本地 Markdown Task 失败：I/O failure。点“刷新”重试。'],
+  ] as const) {
+    mapFailure = { ...failure }
+    await refresh()
+    assert.equal(tasksError(), expected, failure.kind)
+    assert.equal(mapError(), expected, failure.kind)
+    assert.doesNotMatch(tasksError()!, /gh 出错/)
+  }
+
+  // deck_ask local failure replaces "点“刷新”重试。" with the 下一步 button retry hint.
+  askFailure = { kind: 'unreadable', message: 'permission denied' }
+  await page.click(tabNamed(document, '下一步'))
+  await page.click(document.querySelector<HTMLButtonElement>('#next [data-focus="ask"]')!)
+  assert.equal(
+    text(document.querySelector('#next .dk-notice.is-danger .dk-notice__text')),
+    '没有权限读取本地 Markdown 任务目录 .scratch。检查目录权限后再点“我现在该做什么”重试。',
+  )
+
+  // deck_task local failure renders "读取 auth/01 失败" (no "#" prefix) with clear local Chinese notice.
+  const failingDetailDeck = buildLocalProject()
+  const detailErrPage = await openPage({
+    answer: (name, args: any = {}) =>
+      name === 'deck_task'
+        ? answered({ ok: false, failure: { kind: 'broken-symlink', message: 'Local Markdown task directory .scratch is a broken symbolic link' } })
+        : name === 'deck_execute'
+          ? answered({ ok: false, failure: { kind: 'not-open', message: 'Duplicate task number for auth/01: .scratch/auth/issues/01-a.md, .scratch/auth/issues/01-b.md' } })
+          : failingDetailDeck.answer(name, args),
+  })
+  t.after(detailErrPage.close)
+  await detailErrPage.click(localRowOf(detailErrPage.document, 'auth/01').querySelector('[data-execute]'))
+  assert.equal(text(detailErrPage.document.querySelector('#result .dk-notice__title')), '没有填入输入框')
+  assert.ok(text(detailErrPage.document.querySelector('#result .dk-notice__text'))!.includes('Duplicate task number for auth/01'))
+  await detailErrPage.click(localRowOf(detailErrPage.document, 'auth/01'))
+  assert.equal(text(detailErrPage.document.querySelector('#into-body .dk-notice__title')), '读取 auth/01 失败')
+  assert.equal(
+    text(detailErrPage.document.querySelector('#into-body .dk-notice__text')),
+    '本地 Markdown 任务目录 .scratch 是断开的符号链接。修复链接或重跑配置后点“刷新”重试。',
+  )
+})
+
+test('local Markdown diagnostics surface in 任务, 地图, and Task 详情, including collision-only empty lists and clearing on refresh', async t => {
+  const deck = buildLocalProject()
+  const collisionDiag = {
+    code: 'duplicate-task-number',
+    task: 'auth/01',
+    paths: ['.scratch/auth/issues/01-a.md', '.scratch/auth/issues/01-b.md'],
+    message: 'Duplicate task number for auth/01: .scratch/auth/issues/01-a.md, .scratch/auth/issues/01-b.md',
+  }
+  const ambiguousParentDiag = {
+    code: 'ambiguous-parent',
+    task: 'auth/09',
+    paths: ['.scratch/auth/issues/09-unclear.md', '.scratch/auth/spec.md', '.scratch/auth/map.md'],
+    message: 'Cannot determine whether auth/09 belongs to auth/spec or auth/map; declare Parent or Type',
+  }
+  const missingBlockerDiag = {
+    code: 'missing-blocker',
+    task: 'auth/08',
+    paths: ['.scratch/auth/issues/08-bad.md'],
+    message: 'Unresolved Blocked by "99" on auth/08: no matching Task found',
+  }
+  const symlinkDiag = {
+    code: 'symlink-skipped',
+    paths: ['.scratch/auth/issues/99-link.md'],
+    message: 'Skipped symbolic link .scratch/auth/issues/99-link.md',
+  }
+
+  deck.containers[0]!.diagnostics = [collisionDiag, ambiguousParentDiag]
+  const invalidBlockerTask = localTask('auth/08', '无效阻塞任务', '.scratch/auth/issues/08-bad.md', {
+    parentKey: 'auth/spec',
+    isExecutable: false,
+    diagnostics: [missingBlockerDiag],
+  })
+  const ambiguousTask = localTask('auth/09', '归属不明任务', '.scratch/auth/issues/09-unclear.md', {
+    parentKey: null,
+    diagnostics: [ambiguousParentDiag],
+  })
+  deck.groups.blocked.push(invalidBlockerTask)
+  deck.groups.ready.push(ambiguousTask)
+  deck.details['auth/09'] = localDetail('auth/09', '归属不明任务', '.scratch/auth/issues/09-unclear.md', {
+    diagnostics: [ambiguousParentDiag],
+  })
+  deck.setDiagnostics([collisionDiag, ambiguousParentDiag, missingBlockerDiag, symlinkDiag])
+
+  const page = await openPage({ answer: deck.answer })
+  t.after(page.close)
+  const { document } = page
+
+  // 任务 tab surfaces all diagnostics clearly with Chinese categories, Task Keys, and paths.
+  assert.equal(shown(page, document.querySelector('#tasks-diagnostics')), true)
+  const tasksDiagText = text(document.querySelector('#tasks-diagnostics'))!
+  assert.ok(tasksDiagText.includes('发现 4 条任务解析诊断'))
+  assert.ok(tasksDiagText.includes('编号碰撞'))
+  assert.ok(tasksDiagText.includes('auth/01'))
+  assert.ok(tasksDiagText.includes('.scratch/auth/issues/01-a.md'))
+  assert.ok(tasksDiagText.includes('归属不明'))
+  assert.ok(tasksDiagText.includes('auth/09'))
+  assert.ok(tasksDiagText.includes('.scratch/auth/issues/09-unclear.md'))
+  assert.ok(tasksDiagText.includes('无效阻塞'))
+  assert.ok(tasksDiagText.includes('auth/08'))
+  assert.ok(tasksDiagText.includes('跳过符号链接'))
+
+  // Affected rows carry inline cues.
+  assert.ok(text(localRowOf(document, 'auth/spec'))!.includes('诊断 2'))
+  assert.ok(text(localRowOf(document, 'auth/08'))!.includes('阻塞引用无效'))
+  assert.ok(text(localRowOf(document, 'auth/09'))!.includes('归属不明'))
+
+  // Task Detail shows a dedicated 诊断 section.
+  await page.click(localRowOf(document, 'auth/09'))
+  const diagSection = detailShown(page)?.sections.find(([head]) => head?.startsWith('诊断'))
+  assert.notEqual(diagSection, undefined)
+  assert.ok(diagSection![1]!.includes('归属不明'))
+  assert.ok(diagSection![1]!.includes('.scratch/auth/issues/09-unclear.md'))
+  await page.click(barButton(document, '返回'))
+
+  // Map View surfaces container and wall-card diagnostics and invalid-blocker cue on card.
+  await page.click(tabNamed(document, '地图'))
+  assert.equal(shown(page, document.querySelector('#map-diagnostics')), true)
+  const mapDiagText = text(document.querySelector('#map-diagnostics'))!
+  assert.ok(mapDiagText.includes('编号碰撞'))
+  assert.ok(mapDiagText.includes('无效阻塞'))
+  assert.ok(text(localCardOf(document, 'auth/08'))!.includes('阻塞引用无效'))
+
+  // Refresh after fixing diagnostics clears the diagnostic banners cleanly.
+  deck.containers[0]!.diagnostics = undefined
+  deck.groups.blocked.pop()
+  deck.groups.ready.pop()
+  deck.setDiagnostics(undefined)
+  await page.click(document.querySelector('#refresh'))
+  assert.equal(shown(page, document.querySelector('#map-diagnostics')), false)
+  await page.click(tabNamed(document, '任务'))
+  assert.equal(shown(page, document.querySelector('#tasks-diagnostics')), false)
+
+  // Collision-only directory (0 tasks, 0 containers, 1 collision diagnostic) still shows the diagnostic notice.
+  deck.containers.length = 0
+  deck.groups.ready.length = 0
+  deck.groups.inProgress.length = 0
+  deck.groups.blocked.length = 0
+  deck.groups.done.length = 0
+  deck.setDiagnostics([collisionDiag])
+  await page.click(document.querySelector('#refresh'))
+  assert.equal(shown(page, document.querySelector('#tasks-diagnostics')), true)
+  assert.ok(text(document.querySelector('#tasks-diagnostics'))!.includes('编号碰撞'))
+})
+
+test('local Markdown Map View preserves DOM nodes when combining waiting labels, valid blockers, and invalid-blocker diagnostics', async t => {
+  const deck = buildLocalProject()
+  const missingBlockerDiag = {
+    code: 'missing-blocker',
+    task: 'auth/08',
+    paths: ['.scratch/auth/issues/08-bad.md'],
+    message: 'Unresolved Blocked by "99" on auth/08: no matching Task found',
+  }
+  const mixedBlockerDiag = {
+    code: 'missing-blocker',
+    task: 'auth/10',
+    paths: ['.scratch/auth/issues/10-mixed.md'],
+    message: 'Unresolved Blocked by "98" on auth/10: no matching Task found',
+  }
+  // Card 1: waiting label (`needs-info`) AND invalid blocker diagnostic (`blockerKeys: []`).
+  const waitingAndInvalid = localTask('auth/08', '等待且坏阻塞', '.scratch/auth/issues/08-bad.md', {
+    parentKey: 'auth/spec',
+    labels: ['needs-info'],
+    isExecutable: false,
+    diagnostics: [missingBlockerDiag],
+  })
+  // Card 2: valid blocker (`auth/03`) AND invalid blocker diagnostic.
+  const validAndInvalid = localTask('auth/10', '有效兼坏阻塞', '.scratch/auth/issues/10-mixed.md', {
+    parentKey: 'auth/spec',
+    blockerKeys: ['auth/03'],
+    blockedByKeys: ['auth/03'],
+    isExecutable: false,
+    diagnostics: [mixedBlockerDiag],
+  })
+  deck.groups.blocked.push(waitingAndInvalid, validAndInvalid)
+
+  const page = await openPage({ answer: deck.answer })
+  t.after(page.close)
+  const { document } = page
+
+  await page.click(tabNamed(document, '地图'))
+  const waitingCard = localCardOf(document, 'auth/08')
+  const waitingMeta = waitingCard.querySelector('.dk-card__meta')!
+  assert.equal(text(waitingMeta), 'needs-info · 阻塞引用无效')
+  assert.equal(waitingMeta.textContent!.includes('[object'), false)
+  assert.equal(text(waitingMeta.querySelector('.dk-tag')), 'needs-info')
+  assert.equal(text(waitingMeta.querySelector('.is-warn')), '阻塞引用无效')
+
+  const mixedCard = localCardOf(document, 'auth/10')
+  const mixedMeta = mixedCard.querySelector('.dk-card__meta')!
+  assert.equal(text(mixedMeta), '被 auth/03 阻塞 · 存在无效阻塞')
+  assert.equal(mixedMeta.textContent!.includes('[object'), false)
+  assert.equal(text(mixedMeta.querySelector('.is-warn')), '存在无效阻塞')
+})
+
+test('legacy blocked GitHub Task details preserve triage labels without masking entry.blockers, and non-web URLs never show "在 GitHub 打开"', async t => {
+  const blockedReady = task(73, '被挡且带分诊标签', { blockers: [70], blockedBy: [70], labels: ['ready-for-agent'] })
+  const blockedWithBug = task(77, '被挡且带非分诊标签', { blockers: [70], blockedBy: [70], labels: ['bug', 'ready-for-agent'] })
+  const tasks = {
+    ...TASKS,
+    groups: {
+      ...TASKS.groups,
+      blocked: [blockedReady, blockedWithBug],
+    },
+  }
+  const page = await openPage({
+    answer: (name, args: any = {}) => {
+      if (name === 'deck_map') return mapRead(tasks)
+      if (name === 'deck_task' && args.number === 73) {
+        return answered(detail(73, '被挡且带分诊标签', { labels: ['ready-for-agent'] }))
+      }
+      if (name === 'deck_task' && args.number === 77) {
+        return answered(
+          detail(77, '被挡且带非分诊标签', {
+            labels: ['bug', 'ready-for-agent'],
+            url: 'javascript:alert(1)',
+          }),
+        )
+      }
+      return deckWithSkills()(name, args)
+    },
+  })
+  t.after(page.close)
+  const { document } = page
+
+  await page.click(rowOf(document, 73))
+  assert.deepEqual([...document.querySelectorAll('.dk-detail__meta .dk-tag')].map(text), ['ready-for-agent'])
+  assert.deepEqual(detailShown(page)?.bar, ['返回', '在 GitHub 打开'])
+  await page.click(barButton(document, '返回'))
+
+  await page.click(rowOf(document, 77))
+  assert.deepEqual([...document.querySelectorAll('.dk-detail__meta .dk-tag')].map(text), ['ready-for-agent'])
+  // Non-http(s) URL must never show "在 GitHub 打开" or invoke ui/open-link.
+  assert.deepEqual(detailShown(page)?.bar, ['返回'])
+  assert.deepEqual(page.sent.filter(each => each.method === 'ui/open-link'), [])
+})

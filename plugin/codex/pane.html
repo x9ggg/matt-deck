@@ -308,7 +308,16 @@ body{margin:0;background:var(--ground)}
 [hidden]{display:none !important}
 /* A tab's content, the groups and the Map View in it, are laid out as the
    Pane's own; so is what is drilled into, its way back and its content. */
-[data-panel],#groups,#map-view,#into,#into-end,#into-body,#result{display:contents}
+[data-panel],#groups,#map-view,#tasks-diagnostics,#map-diagnostics,#into,#into-end,#into-body,#result{display:contents}
+/* Workspace-relative path for local Markdown Tasks: selectable text, no link. */
+.dk-detail__location{display:flex;align-items:baseline;gap:var(--space-2);min-width:0;color:var(--ink-muted)}
+.dk-detail__path{min-width:0;color:var(--ink);font-family:var(--font-mono);font-size:12px;line-height:16px;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
+/* Task parsing diagnostics surfaced in Tasks, Map View, and Task detail. */
+.dk-diag-list{display:flex;flex-direction:column;gap:var(--space-1);min-width:0}
+.dk-diag-item{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-1) var(--space-2);min-width:0;color:var(--ink-muted);overflow-wrap:anywhere}
+.dk-diag-item__key{color:var(--ink)}
+.dk-diag-item__msg{min-width:0;overflow-wrap:anywhere}
+.dk-diag-item__paths{color:var(--ink-faint);font-size:12px;line-height:16px;overflow-wrap:anywhere}
 /* So is the skill list; a skill's text is as its file has it. */
 #skill-list{display:contents}
 .dk-raw{white-space:pre-wrap;overflow-wrap:anywhere}
@@ -403,6 +412,7 @@ button.dk-row{color:inherit}
         <span class="dk-notice__text"></span>
       </div>
     </div>
+    <div id="tasks-diagnostics" hidden></div>
     <div class="dk-filter" role="group" aria-label="筛选" id="filter" hidden>
       <button class="dk-filter__chip" type="button" aria-pressed="true" data-filter="all">全部<span class="mono"></span></button>
       <button class="dk-filter__chip is-ready" type="button" aria-pressed="false" data-filter="ready"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.1 13.9 8 8 13.9 2.1 8z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>可执行<span class="mono"></span></button>
@@ -432,6 +442,7 @@ button.dk-row{color:inherit}
         <span class="dk-notice__text"></span>
       </div>
     </div>
+    <div id="map-diagnostics" hidden></div>
     <div id="map-view"></div>
     <div class="dk-empty" id="map-empty" hidden>
       <span class="dk-empty__title heading">还没有 Spec 或 Map。</span>
@@ -569,12 +580,149 @@ button.dk-row{color:inherit}
   // gives: the Pane's own words, some of them code, and the reason it was
   // given, as text.
   const code = text => el('code', '', text)
-  const FAILURE = {
-    unauthenticated: () => [code('gh'), ' 未登录。运行 ', code('gh auth login'), ' 后点“刷新”重试。'],
-    offline: () => ['连不上 GitHub。检查网络后点“刷新”重试。'],
-    'gh-missing': () => ['找不到 ', code('gh'), ' 命令。安装 GitHub CLI 后点“刷新”重试。'],
-    'no-repository': () => ['这个 Workspace 没有指向 GitHub 的 remote，读不到 Issues。'],
-    failed: message => [code('gh'), ` 出错：${message}。点“刷新”重试。`],
+  const TASK_FAILURE_KINDS = new Set(['unauthenticated', 'offline', 'gh-missing', 'no-repository', 'broken-symlink', 'unreadable', 'not-directory', 'failed'])
+  const taskFailure = ({ kind, message }) => {
+    const localPath = taskSource?.type === 'local-markdown' && typeof taskSource.path === 'string' ? taskSource.path : undefined
+    const byKind = {
+      unauthenticated: () => [code('gh'), ' 未登录。运行 ', code('gh auth login'), ' 后点“刷新”重试。'],
+      offline: () => ['连不上 GitHub。检查网络后点“刷新”重试。'],
+      'gh-missing': () => ['找不到 ', code('gh'), ' 命令。安装 GitHub CLI 后点“刷新”重试。'],
+      'no-repository': () => ['这个 Workspace 没有指向 GitHub 的 remote，读不到 Issues。'],
+      'broken-symlink': () =>
+        localPath === undefined
+          ? ['本地 Markdown 任务目录是断开的符号链接。修复链接或重跑配置后点“刷新”重试。']
+          : ['本地 Markdown 任务目录 ', code(localPath), ' 是断开的符号链接。修复链接或重跑配置后点“刷新”重试。'],
+      unreadable: () =>
+        localPath === undefined
+          ? ['没有权限读取本地 Markdown 任务目录。检查目录权限后点“刷新”重试。']
+          : ['没有权限读取本地 Markdown 任务目录 ', code(localPath), '。检查目录权限后点“刷新”重试。'],
+      'not-directory': () =>
+        localPath === undefined
+          ? ['本地 Markdown 任务路径不是目录。检查路径或重跑配置后点“刷新”重试。']
+          : ['本地 Markdown 任务路径 ', code(localPath), ' 不是目录。检查路径或重跑配置后点“刷新”重试。'],
+      failed: () =>
+        taskSource?.type === 'local-markdown'
+          ? [`读取本地 Markdown Task 失败：${message}。点“刷新”重试。`]
+          : [code('gh'), ` 出错：${message}。点“刷新”重试。`],
+    }
+    return (byKind[kind] ?? byKind.failed)()
+  }
+  const DIAGNOSTIC_TITLE = {
+    'duplicate-task-number': '编号碰撞',
+    'ambiguous-parent': '归属不明',
+    'self-blocker': '无效阻塞',
+    'colliding-blocker': '无效阻塞',
+    'ambiguous-blocker': '无效阻塞',
+    'missing-blocker': '无效阻塞',
+    'symlink-skipped': '跳过符号链接',
+    'unreadable-entry': '无法读取',
+    'invalid-scope': '无效目录名',
+  }
+  const BLOCKER_DIAG_CODES = new Set(['self-blocker', 'colliding-blocker', 'ambiguous-blocker', 'missing-blocker'])
+  const hasInvalidBlocker = task => (task?.diagnostics ?? []).some(diag => BLOCKER_DIAG_CODES.has(diag.code))
+  // Canonical Task Key helpers (GLOSSARY.md: Task Key; ADR-0007). Keys are
+  // canonical strings internally ("70" for GitHub Issues, "auth/01" for local
+  // Markdown); numeric GitHub keys map back to positive integers when calling
+  // Deck service tools for backward compatibility.
+  const CANONICAL_INT_KEY = /^[1-9]\d*$/
+  const numericKeyOf = key => {
+    if (typeof key !== 'string' || !CANONICAL_INT_KEY.test(key)) return null
+    const parsed = Number(key)
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null
+  }
+  const normalizeKey = value => (typeof value === 'number' ? String(value) : value)
+  const taskKeyOf = item =>
+    item?.key !== undefined && item?.key !== null
+      ? String(item.key)
+      : item?.number !== undefined && item?.number !== null
+        ? String(item.number)
+        : undefined
+  const parentKeyOf = item =>
+    item?.parentKey !== undefined
+      ? item.parentKey
+      : item?.parent !== undefined && item?.parent !== null
+        ? String(item.parent)
+        : null
+  const keysOrLegacy = (item, keysField, legacyField) =>
+    Array.isArray(item?.[keysField])
+      ? { keys: item[keysField].map(String), legacy: false }
+      : Array.isArray(item?.[legacyField])
+        ? { keys: item[legacyField].map(String), legacy: true }
+        : { keys: [], legacy: false }
+  const blockerKeysOf = item => keysOrLegacy(item, 'blockerKeys', 'blockers').keys
+  const blockingKeysOf = item => keysOrLegacy(item, 'blockingKeys', 'blocking').keys
+  const formatRefs = (item, keysField, legacyField) => {
+    const { keys, legacy } = keysOrLegacy(item, keysField, legacyField)
+    return legacy ? keys.map(each => `#${each}`).join(' ') : refs(keys)
+  }
+  const displayKey = key => {
+    const k = normalizeKey(key)
+    if (k === undefined || k === null) return ''
+    return numericKeyOf(k) !== null ? `#${k}` : k
+  }
+  const displayOf = item => {
+    if (typeof item === 'string' || typeof item === 'number') {
+      const k = normalizeKey(item)
+      const listed = list === undefined ? undefined : entries().find(([each]) => taskKeyOf(each) === k)?.[0]
+      return listed?.display ?? displayKey(k)
+    }
+    return item?.display ?? displayKey(taskKeyOf(item))
+  }
+  const isContainerItem = item => item?.kind === 'spec' || item?.kind === 'map'
+  const toolTaskArg = key => {
+    const k = normalizeKey(key)
+    return numericKeyOf(k) ?? k
+  }
+  const taskDetailArgs = key => {
+    const k = normalizeKey(key)
+    const num = numericKeyOf(k)
+    return num !== null ? { number: num } : { task: k }
+  }
+  // Encoded focus id: a key's first "/" separates the row/card holder from its
+  // button label, so Task Keys containing "/" (e.g. "auth/01") must be encoded.
+  const focusId = (kind, key) => `${kind}:${encodeURIComponent(normalizeKey(key))}`
+  const dedupeDiagnostics = items => {
+    const seen = new Set()
+    const unique = []
+    for (const diag of items) {
+      if (diag === undefined || diag === null) continue
+      const id = `${diag.code}\0${diag.task ?? ''}\0${diag.message}\0${(diag.paths ?? []).join('\0')}`
+      if (seen.has(id)) continue
+      seen.add(id)
+      unique.push(diag)
+    }
+    return unique
+  }
+  const diagnosticsList = diagnostics =>
+    el(
+      'ul',
+      'dk-diag-list caption',
+      ...diagnostics.map(diag => {
+        const extraPaths = Array.isArray(diag.paths) ? diag.paths.filter(path => !diag.message.includes(path)) : []
+        return el(
+          'li',
+          'dk-diag-item',
+          el('span', 'dk-tag', DIAGNOSTIC_TITLE[diag.code] ?? '解析诊断'),
+          ...(diag.task === undefined ? [] : [el('span', 'dk-diag-item__key mono', displayOf(diag.task))]),
+          el('span', 'dk-diag-item__msg', diag.message),
+          ...(extraPaths.length === 0 ? [] : [el('span', 'dk-diag-item__paths mono', extraPaths.join(', '))]),
+        )
+      }),
+    )
+  const diagnosticsNotice = (title, diagnostics) => {
+    const notice = el(
+      'div',
+      'dk-notice is-warn dk-diagnostics',
+      el('div', 'dk-notice__body', el('div', 'dk-notice__line', el('span', 'dk-notice__title heading', title)), diagnosticsList(diagnostics)),
+    )
+    notice.setAttribute('role', 'status')
+    return notice
+  }
+  const showDiagnosticsIn = (slot, diagnostics) => {
+    const unique = dedupeDiagnostics(diagnostics ?? [])
+    slot.hidden = unique.length === 0
+    if (unique.length === 0) slot.replaceChildren()
+    else slot.replaceChildren(diagnosticsNotice(`发现 ${unique.length} 条任务解析诊断`, unique))
   }
   // A row's state: the glyph's name and its path.
   const PLATE = {
@@ -607,9 +755,10 @@ button.dk-row{color:inherit}
     return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
   }
 
-  // The Session this tab is in, the last list the Deck service gave, and the
-  // filter's choice: all, or one group.
+  // The Session this tab is in, the configured Task Source, the last list the
+  // Deck service gave, and the filter's choice: all, or one group.
   let session
+  let taskSource
   let list
   let filter = 'all'
 
@@ -637,7 +786,7 @@ button.dk-row{color:inherit}
     const from = document.activeElement
     // The asking places the focus on its own buttons, and in the place of
     // the row or card it is asked in.
-    const asking = takeover !== undefined && from !== null && (from.dataset?.takeover !== undefined || from.closest('[data-focus]')?.dataset.focus === `${takeover.place === 'map' ? 'card' : 'row'}:${takeover.number}`)
+    const asking = takeover !== undefined && from !== null && (from.dataset?.takeover !== undefined || from.closest('[data-focus]')?.dataset.focus === focusId(takeover.place === 'map' ? 'card' : 'row', takeover.task))
     const key = from !== null && from !== scope && scope.contains(from) && !away && !asking && refocus === undefined ? focusKey(from) : undefined
     draw()
     if (key === undefined || scope.contains(document.activeElement)) return
@@ -647,43 +796,67 @@ button.dk-row{color:inherit}
     ;(same ?? holder ?? controls.find(each => !each.disabled))?.focus({ preventScroll: true })
   }
 
-  // A row: the glyph, the number and title, then what it says of itself. It
+  // A row: the glyph, the Task Key and title, then what it says of itself. It
   // takes the focus, as a closed asking may leave it there.
   const row = (task, state, className, before, after, meta, aside, tag = 'li') => {
     const element = el(tag, `dk-row is-${state}${className}`, plate(state), el('div', 'dk-row__main',
-      el('div', 'dk-row__line', ...before, el('span', `dk-id is-${state}`, `#${task.number}`), el('span', 'dk-row__title heading', task.title), ...after),
+      el('div', 'dk-row__line', ...before, el('span', `dk-id is-${state}`, displayOf(task)), el('span', 'dk-row__title heading', task.title), ...after),
       el('div', 'dk-row__line', el('span', 'dk-row__meta caption', ...meta), ...aside)))
     element.tabIndex = 0
-    element.dataset.focus = `row:${task.number}`
+    element.dataset.focus = focusId('row', taskKeyOf(task))
     return element
   }
 
   // What a Task's row says of its state, and the detail's badge.
-  const statusOf = (task, state) =>
-    ({
+  const statusOf = (task, state) => {
+    const blockers = blockerKeysOf(task)
+    return ({
       ready: [el('span', '', '可执行')],
       running: [el('span', '', '进行中 · 本 Session')],
       // Another Session of this Host by its cut-short id alone, one of the
       // other Host after the Host's name.
       other: [el('span', '', `进行中 ·${task.occupantHost === session.sessionHost ? '' : ` ${HOST_NAME[task.occupantHost]}`}`, el('span', 'mono', task.occupantShort))],
       orphaned: [el('span', 'is-warn', 'Orphaned')],
-      blocked: task.blockers.length > 0 ? [el('span', '', `被 ${task.blockers.map(number => `#${number}`).join(' ')} 阻塞`)] : [],
+      blocked:
+        blockers.length > 0 ? [el('span', '', `被 ${formatRefs(task, 'blockerKeys', 'blockers')} 阻塞`)]
+        : hasInvalidBlocker(task) ? [el('span', 'is-warn', '阻塞引用无效')]
+        : [],
       closed: [el('span', 'is-unlock', '已解锁')],
     })[state]
+  }
   // Blocked by no Task, a Task waits on the label that puts it there; else it
   // shows its first triage label.
-  const labelOf = (task, state) =>
-    state === 'blocked' && task.blockers.length === 0
-      ? task.labels.find(each => WAITING_LABELS.includes(each))
-      : task.labels.find(each => TRIAGE_LABELS.includes(each))
+  const labelOf = (task, state) => {
+    const labels = task?.labels ?? []
+    if (state === 'blocked' && blockerKeysOf(task).length === 0) {
+      const waiting = labels.find(each => WAITING_LABELS.includes(each.toLowerCase()))
+      if (waiting !== undefined) return waiting
+      if (!hasInvalidBlocker(task)) {
+        return labels.find(each => {
+          const lower = each.toLowerCase()
+          return !TRIAGE_LABELS.includes(lower) && lower !== 'claimed' && !lower.startsWith('wayfinder:')
+        })
+      }
+      return undefined
+    }
+    return labels.find(each => TRIAGE_LABELS.includes(each.toLowerCase()))
+  }
+  // Visible non-triage tags projected by local Markdown wayfinder tasks.
+  const extraTagsOf = task =>
+    (task?.labels ?? []).filter(each => {
+      const lower = each.toLowerCase()
+      return lower === 'claimed' || (lower.startsWith('wayfinder:') && lower !== 'wayfinder:map')
+    })
 
   // The actions of a Task as it is held: this Session's is released; another
   // Session's taken over, asked in the place `place`; an Orphaned one either.
-  const heldActions = (task, state, place) =>
-    state === 'running' ? [releaseButton(task.number, task.occupant)]
-    : state === 'other' ? [takeOverButton(task.number, place)]
-    : state === 'orphaned' ? [takeOverButton(task.number, place), releaseButton(task.number, task.occupant)]
-    : []
+  const heldActions = (task, state, place) => {
+    const key = taskKeyOf(task)
+    return state === 'running' ? [releaseButton(key, task.occupant)]
+      : state === 'other' ? [takeOverButton(key, place)]
+      : state === 'orphaned' ? [takeOverButton(key, place), releaseButton(key, task.occupant)]
+      : []
+  }
 
   // A row's or card's "详情", which enters the detail as `open` does; not a
   // click on the row or card it is in.
@@ -697,22 +870,27 @@ button.dk-row{color:inherit}
   }
 
   const taskRow = (task, group) => {
+    const key = taskKeyOf(task)
     const state = stateOf(task, group)
     // Asked to take it over, the row's place holds the asking.
     if (isAsked(task, state, 'tasks')) return el('li', '', takeOverAsk(task, state))
     const status = statusOf(task, state)
     if (state === 'closed' && task.hasEvidence) status.push(glyphed(el('span', 'is-pass', '验收证据'), CHECK))
     const label = labelOf(task, state)
-    const meta = [...status, ...(label === undefined ? [] : [el('span', 'dk-tag', label)])]
-    const actions = state === 'ready' ? [executeButton(task.number, '执行', 'dk-btn dk-btn--sm dk-btn--go')] : heldActions(task, state, 'tasks')
+    const tags = [...(label === undefined ? [] : [label]), ...extraTagsOf(task).filter(each => each !== label)]
+    const hints = []
+    if ((task.diagnostics ?? []).some(diag => diag.code === 'ambiguous-parent')) hints.push(el('span', 'is-warn', '归属不明'))
+    if (state === 'blocked' && blockerKeysOf(task).length > 0 && hasInvalidBlocker(task)) hints.push(el('span', 'is-warn', '存在无效阻塞'))
+    const meta = [...status, ...hints, ...tags.map(tag => el('span', 'dk-tag', tag))]
+    const actions = state === 'ready' ? [executeButton(key, '执行', 'dk-btn dk-btn--sm dk-btn--go')] : heldActions(task, state, 'tasks')
     const aside = [
-      ...(state === 'closed' && task.closedAt !== null ? [el('span', 'dk-row__aside caption', shortTime(task.closedAt))]
+      ...(state === 'closed' && task.closedAt != null ? [el('span', 'dk-row__aside caption', shortTime(task.closedAt))]
         : actions.length > 0 ? [el('span', 'dk-row__actions', ...actions)]
         : []),
-      el('span', 'dk-row__actions', detailsButton(() => openTask(task.number))),
+      el('span', 'dk-row__actions', detailsButton(() => openTask(key))),
     ]
     const element = row(task, state, '', [], [], meta, aside)
-    element.addEventListener('click', () => openTask(task.number))
+    element.addEventListener('click', () => openTask(key))
     return element
   }
 
@@ -723,7 +901,10 @@ button.dk-row{color:inherit}
     ...GROUPS.flatMap(group => list.groups[group].map(each => [each, group])),
   ]
   // A Spec's or Map's direct Child Tasks, each with the group it stands in.
-  const childrenOf = container => entries().filter(([child]) => child.parent === container.number)
+  const childrenOf = container => {
+    const key = taskKeyOf(container)
+    return entries().filter(([child]) => parentKeyOf(child) === key)
+  }
 
   // A Spec's or Map's glyph: by its direct Child Tasks in progress, else as
   // a Task's (docs/pane-layout.md).
@@ -740,7 +921,7 @@ button.dk-row{color:inherit}
 
   // A Spec or Map: its glyph, its progress, its Child Tasks by group, then
   // the actions given; clicked, its detail unless told otherwise.
-  const containerRow = (container, actions, onClick = () => openTask(container.number), tag = 'li') => {
+  const containerRow = (container, actions, onClick = () => openTask(taskKeyOf(container)), tag = 'li') => {
     const children = childrenOf(container)
     const inGroup = group => children.filter(([, each]) => each === group).map(([child]) => child)
     const state = containerState(container)
@@ -750,6 +931,7 @@ button.dk-row{color:inherit}
     const meta = container.isPendingCloseout
       ? [el('span', 'is-unlock', '待收尾核对')]
       : [el('span', '', ['ready', 'inProgress', 'blocked'].map(group => `${inGroup(group).length} ${GROUP_TITLE[group]}`).join(' · '))]
+    if ((container.diagnostics ?? []).length > 0) meta.push(el('span', 'is-warn', `诊断 ${container.diagnostics.length}`))
     const element = row(container, state, ' dk-row--container', [el('span', 'dk-kind label', container.kind === 'spec' ? 'Spec' : 'Map')], [ring], meta, actions, tag)
     if (tag === 'button') element.type = 'button'
     element.addEventListener('click', onClick)
@@ -760,6 +942,7 @@ button.dk-row{color:inherit}
   // then each group that has Tasks, past five rows its first five and a
   // button to the rest; one group alone, all of it.
   const showTasks = () => keepFocus($('tasks'), () => {
+    showDiagnosticsIn($('tasks-diagnostics'), list.diagnostics)
     for (const chip of $('filter').children) {
       const chosen = chip.dataset.filter
       chip.setAttribute('aria-pressed', String(chosen === filter))
@@ -770,14 +953,15 @@ button.dk-row{color:inherit}
     const containers = filter === 'all' ? list.containers.filter(container => container.isOpen) : []
     $('containers').replaceChildren(
       ...containers.map(container => {
+        const key = taskKeyOf(container)
         const open = smallButton('地图')
         // Its own: a click on it is no click on the row, which opens the detail.
         open.addEventListener('click', event => {
           event.stopPropagation()
-          openMap(container.number)
+          openMap(key)
         })
-        const closeout = container.isPendingCloseout ? [closeoutButton(container.number, closeoutOf(container.number), 'dk-btn dk-btn--sm dk-btn--unlock')] : []
-        return containerRow(container, [el('span', 'dk-row__actions', ...closeout, open), el('span', 'dk-row__actions', detailsButton(() => openTask(container.number)))])
+        const closeout = container.isPendingCloseout ? [closeoutButton(key, closeoutOf(key), 'dk-btn dk-btn--sm dk-btn--unlock')] : []
+        return containerRow(container, [el('span', 'dk-row__actions', ...closeout, open), el('span', 'dk-row__actions', detailsButton(() => openTask(key)))])
       }),
     )
     $('containers').hidden = containers.length === 0
@@ -807,7 +991,10 @@ button.dk-row{color:inherit}
     const isEmpty = containers.length === 0 && groups.length === 0
     $('tasks-empty').hidden = !isEmpty
     if (isEmpty) {
-      const [fact, where] = EMPTY[filter]
+      const [fact, where] =
+        filter === 'all' && taskSource?.type === 'local-markdown' && typeof taskSource.path === 'string'
+          ? ['Task Source 里还没有 Task。', `在 Session 里用 Matt skills 建立，或把任务文件放到 ${taskSource.path}。`]
+          : EMPTY[filter]
       $('tasks-empty').children[0].textContent = fact
       $('tasks-empty').children[1].textContent = where
     }
@@ -890,7 +1077,7 @@ button.dk-row{color:inherit}
   const showStep = step => {
     shownDrawn = step.drawn
     $('into-end').replaceChildren(...step.drawn.end)
-    const found = takeover?.place === 'detail' ? entries().find(([each]) => each.number === step.task) : undefined
+    const found = takeover?.place === 'detail' ? entries().find(([each]) => taskKeyOf(each) === step.task) : undefined
     const state = found && stateOf(...found)
     $('into-body').replaceChildren(...(found !== undefined && isAsked(found[0], state, 'detail') ? [takeOverAsk(found[0], state)] : []), ...step.drawn.body)
     // Drawn while another step was shown, its "执行" goes by the skills
@@ -941,17 +1128,20 @@ button.dk-row{color:inherit}
     showStep(step)
     if (action !== undefined) [...$('into-end').querySelectorAll('button')].find(each => (each.dataset.label ?? each.textContent) === action)?.focus({ preventScroll: true })
     if (kept !== undefined && !$('into-body').contains(document.activeElement)) {
-      const same = kept.startsWith('link:') ? links()[Number(kept.slice('link:'.length))] : $('into-body').querySelector(`[data-focus="${kept}"]`)
+      const same = kept.startsWith('link:') ? links()[Number(kept.slice('link:'.length))] : $('into-body').querySelector(`[data-focus="${CSS.escape(kept)}"]`)
       ;(same ?? $('back')).focus({ preventScroll: true })
     }
   }
 
-  // The detail of the Task `number`, entered from its row or from the detail
+  // The detail of the Task `taskKey`, entered from its row or from the detail
   // shown. What the list knows of it (its state, what blocks it) comes from
   // the list, the rest from its own read. Entered from a card on a wall,
   // `via` names the Map View it is on.
-  const openTask = (number, via) =>
-    enter({ crumb: `#${number}`, task: number, withTasks: true, draw: known => drawTask(number, known), drawn: { end: [], body: [el('p', 'dk-why', `正在读取 #${number}…`)] } }, via)
+  const openTask = (taskKey, via) => {
+    const key = normalizeKey(taskKey)
+    const shownKey = displayOf(key)
+    enter({ crumb: shownKey, task: key, withTasks: true, draw: known => drawTask(key, known), drawn: { end: [], body: [el('p', 'dk-why', `正在读取 ${shownKey}…`)] } }, via)
+  }
 
   // Asks the Host to open the address in the browser: the page holds no
   // link. Refused, the result notice says so; clicked again, it goes.
@@ -1097,84 +1287,109 @@ button.dk-row{color:inherit}
     return drawn
   }
 
-  const drawTask = async (number, known) => {
+  const drawTask = async (taskKey, known) => {
+    const key = normalizeKey(taskKey)
+    const shownKey = displayOf(key)
     let answer
     let failure
     try {
-      answer = await callTool('deck_task', { number })
-      if (!answer.ok) failure = FAILURE[answer.failure.kind](answer.failure.message)
+      answer = await callTool('deck_task', taskDetailArgs(key))
+      if (!answer.ok) failure = taskFailure(answer.failure)
     } catch (error) {
       failure = [`Deck 服务出错：${error.message}。点“刷新”重试。`]
     }
     if (failure !== undefined) {
-      const notice = failedNotice(`读取 #${number} 失败`, '')
+      const notice = failedNotice(`读取 ${shownKey} 失败`, '')
       notice.querySelector('.dk-notice__text').replaceChildren(...failure)
       return { end: [], failed: notice }
     }
     const { task, reports } = answer
-    const entryOf = wanted => entries().find(([each]) => each.number === wanted)
-    const [entry, group] = entryOf(number) ?? []
+    const entryOf = wanted => entries().find(([each]) => taskKeyOf(each) === wanted)
+    const [entry, group] = entryOf(key) ?? []
     // The Spec or Map it is under, as the list holds it; clicked, its Map View.
-    const parent = list.containers.find(container => container.number === entry?.parent)
+    const parent = list.containers.find(container => taskKeyOf(container) === parentKeyOf(entry))
+    const entryBlockers = blockerKeysOf(entry)
     // What it is drawn from: its own read, and what the list holds of it.
     // Read the same as it was last drawn from, it is not drawn again.
-    const key = JSON.stringify([answer, entry, group, (entry?.blockers ?? []).map(entryOf), parent, closeoutOf(number), session.session])
-    if (key === known) return { key }
+    const renderKey = JSON.stringify([answer, entry, group, entryBlockers.map(entryOf), parent, closeoutOf(key), session.session])
+    if (renderKey === known) return { key: renderKey }
     const state = entry && stateOf(entry, group)
     const status = state === undefined ? [] : statusOf(entry, state)
-    const label = labelOf({ blockers: [], ...entry, labels: task.labels }, state)
+    const diags = dedupeDiagnostics([...(task.diagnostics ?? []), ...(entry?.diagnostics ?? [])])
+    const label = labelOf({ ...entry, blockerKeys: entryBlockers, labels: task.labels, diagnostics: diags }, state)
+    const tags = [...(label === undefined ? [] : [label]), ...extraTagsOf(task).filter(each => each !== label)]
     const updated = new Date(task.updatedAt)
+    const timestamp = task.isOpen || task.closedAt == null ? `更新 ${pad(updated.getMonth() + 1)}-${pad(updated.getDate())}` : `关闭 ${shortTime(task.closedAt)}`
     const meta = el('div', 'dk-detail__meta caption',
       ...(status.length === 0 ? [] : [glyphed(el('span', `dk-badge caption is-${state}`, ...status), PLATE[state][1])]),
       ...(reports.some(report => report.evidence.length > 0) ? [glyphed(el('span', 'dk-badge caption is-evidence', '验收证据'), CHECK)] : []),
-      ...(label === undefined ? [] : [el('span', 'dk-tag', label)]),
+      ...tags.map(tag => el('span', 'dk-tag', tag)),
       el('span', '', task.assignees.join(', ') || '未指派'),
-      el('span', '', task.isOpen ? `更新 ${pad(updated.getMonth() + 1)}-${pad(updated.getDate())}` : `关闭 ${shortTime(task.closedAt)}`))
+      el('span', '', timestamp))
     const section = (head, ...content) => el('section', 'dk-section', el('header', 'dk-section__head label', ...head), ...content)
     const why = said => el('span', 'dk-why caption', said)
     // Each Task blocking it, drawn by its own state; clicked, the way goes on
     // into it.
-    const blockers = (entry?.blockers ?? []).map(entryOf).map(([blocker, its]) => {
+    const blockers = entryBlockers.map(entryOf).filter(found => found !== undefined).map(([blocker, its]) => {
+      const blockerKey = taskKeyOf(blocker)
       const itsState = stateOf(blocker, its)
       const glyph = glyphed(el('span', ''), PLATE[itsState][1])
       glyph.setAttribute('role', 'img')
       glyph.setAttribute('aria-label', PLATE[itsState][0])
-      const edge = el('button', `dk-edge is-${itsState}`, glyph, el('span', `dk-id is-${itsState}`, `#${blocker.number}`), el('span', '', blocker.title))
+      const edge = el('button', `dk-edge is-${itsState}`, glyph, el('span', `dk-id is-${itsState}`, displayOf(blocker)), el('span', '', blocker.title))
       edge.type = 'button'
-      edge.dataset.focus = `edge:${blocker.number}`
-      edge.addEventListener('click', () => openTask(blocker.number))
+      edge.dataset.focus = focusId('edge', blockerKey)
+      edge.addEventListener('click', () => openTask(blockerKey))
       return edge
     })
     // A report's Session: one of this Host by its cut-short id, this one
     // too, one of the other Host after the Host's name.
     const reporter = report => `${report.sessionHost === session.sessionHost ? 'Session' : HOST_NAME[report.sessionHost]} ${report.sessionShort}`
-    const open = el('button', 'dk-btn dk-btn--sm dk-btn--quiet', '在 GitHub 打开')
-    open.type = 'button'
-    open.addEventListener('click', () => openLink(task.url))
+    // Render location by typed TaskLocation: web URL opens via Host; local
+    // workspace-path hides "在 GitHub 打开" and shows selectable relative path.
+    const candidateUrl =
+      task.location?.kind === 'url'
+        ? task.location.url
+        : task.location === undefined && typeof task.url === 'string' && task.url !== ''
+          ? task.url
+          : null
+    const webLocation = candidateUrl !== null && WEB.test(candidateUrl) ? candidateUrl : null
+    const open = webLocation === null ? [] : [(() => {
+      const button = el('button', 'dk-btn dk-btn--sm dk-btn--quiet', '在 GitHub 打开')
+      button.type = 'button'
+      button.addEventListener('click', () => openLink(webLocation))
+      return button
+    })()]
+    const locationRow =
+      task.location?.kind === 'workspace-path'
+        ? [el('div', 'dk-detail__location caption', el('span', '', '路径'), el('code', 'dk-detail__path mono', task.location.path))]
+        : []
 
-    const closeout = entry?.isPendingCloseout ? [closeoutButton(number, closeoutOf(number), 'dk-btn dk-btn--sm dk-btn--unlock')] : []
-    const up = el('button', 'dk-parent__link', parent === undefined ? '' : `${parent.kind === 'spec' ? 'Spec' : 'Map'} #${parent.number} ${parent.title}`)
+    const closeout = entry?.isPendingCloseout ? [closeoutButton(key, closeoutOf(key), 'dk-btn dk-btn--sm dk-btn--unlock')] : []
+    const up = el('button', 'dk-parent__link', parent === undefined ? '' : `${parent.kind === 'spec' ? 'Spec' : 'Map'} ${displayOf(parent)} ${parent.title}`)
     up.type = 'button'
     up.dataset.focus = 'parent'
-    up.addEventListener('click', () => openMap(parent.number))
+    up.addEventListener('click', () => openMap(taskKeyOf(parent)))
     const belongs = parent === undefined ? [] : [el('div', 'dk-parent caption', el('span', '', '属于'), up)]
 
     return {
-      key,
+      key: renderKey,
       // The actions its row has, then the link: a ready Task is executed, a
       // held one released or taken over; a Spec or Map is neither, a Pending
       // Closeout one has its closeout.
       end: [
-        ...(entry?.kind !== undefined ? []
-          : state === 'ready' ? [executeButton(number, '执行', 'dk-btn dk-btn--sm dk-btn--go')]
+        ...(entry === undefined || isContainerItem(entry) ? []
+          : state === 'ready' ? [executeButton(key, '执行', 'dk-btn dk-btn--sm dk-btn--go')]
           : heldActions(entry, state, 'detail')),
         ...closeout,
-        open,
+        ...open,
       ],
       body: [el('div', 'dk-detail',
-        el('div', 'dk-detail__title title', el('span', `dk-id${state === undefined ? '' : ` is-${state}`}`, `#${task.number}`), el('span', '', task.title)),
+        el('div', 'dk-detail__title title', el('span', `dk-id${state === undefined ? '' : ` is-${state}`}`, displayOf(task)), el('span', '', task.title)),
         meta,
+        ...locationRow,
         ...belongs,
+        ...(diags.length === 0 ? [] : [section(['诊断', el('span', 'mono', String(diags.length))], diagnosticsNotice(`此 Task 有 ${diags.length} 条解析诊断`, diags))]),
         section(['描述'], task.description === '' ? why('没有描述。') : el('div', 'dk-prose', ...blocks(task.description))),
         // Each criterion is a line: what is in it, not a heading or a list.
         section(['验收条件'], task.acceptance.length === 0
@@ -1192,7 +1407,7 @@ button.dk-row{color:inherit}
   }
 
   // The Map Views the Deck service gave with the last list, open ones
-  // first; the one the "地图" tab shows, by number, else the first; whether
+  // first; the one the "地图" tab shows, by Task Key, else the first; whether
   // the tab lists them to switch to instead; whether the wall shows every
   // blocked Child Task. Kept here: each read draws the tab anew.
   let maps
@@ -1200,27 +1415,29 @@ button.dk-row{color:inherit}
   let isSwitching = false
   let isWallOpen = false
 
-  const refs = numbers => numbers.map(number => `#${number}`).join(' ')
+  const refs = keys => keys.map(each => displayOf(each)).join(' ')
 
-  // The closeout check of the Pending Closeout Spec `number`, as the list
+  // The closeout check of the Pending Closeout Spec `taskKey`, as the list
   // gives it; none for any other Task.
-  const closeoutOf = number => list.containers.find(container => container.number === number)?.closeoutPrompt ?? null
-  // "收尾核对" of the Pending Closeout Spec `number`, which puts its closeout
+  const closeoutOf = taskKey => list.containers.find(container => taskKeyOf(container) === normalizeKey(taskKey))?.closeoutPrompt ?? null
+  // "收尾核对" of the Pending Closeout Spec `taskKey`, which puts its closeout
   // check `prompt` in the prompt; on a row, it is no click on the row.
-  const closeoutButton = (number, prompt, className) => {
+  const closeoutButton = (taskKey, prompt, className) => {
+    const key = normalizeKey(taskKey)
     const button = el('button', className, '收尾核对')
     button.type = 'button'
-    return prefiller(button, `closeout:${number}`, () => prompt, () => false)
+    return prefiller(button, `closeout:${key}`, () => prompt, () => false)
   }
   const CARD_STATE = { ready: '可执行', running: '进行中', other: '进行中', orphaned: 'Orphaned', blocked: '阻塞', closed: '已解锁' }
   // The card's four counts: the group, its glyph, its name.
   const COUNTS = [['ready', 'ready', '可执行'], ['inProgress', 'running', '进行中'], ['blocked', 'blocked', '阻塞'], ['done', 'closed', '已解锁']]
 
-  // The card naming the Spec or Map: its kind and number, "切换" when there
+  // The card naming the Spec or Map: its kind and Task Key, "切换" when there
   // is another, its title and goal, its Child Tasks counted by group, and
   // its progress.
   const mapCard = map => {
-    const head = el('div', 'dk-spec__head', el('span', 'dk-kind label', map.kind === 'spec' ? 'Spec' : 'Map'), el('span', `dk-id is-${containerState(map)}`, `#${map.number}`),
+    const mapKey = taskKeyOf(map)
+    const head = el('div', 'dk-spec__head', el('span', 'dk-kind label', map.kind === 'spec' ? 'Spec' : 'Map'), el('span', `dk-id is-${containerState(map)}`, displayOf(map)),
       ...(map.isPendingCloseout ? [el('span', 'is-unlock caption', '待收尾核对')] : []))
     if (maps.length > 1) {
       const switching = smallButton('切换')
@@ -1253,59 +1470,75 @@ button.dk-row{color:inherit}
     return el('article', `dk-spec${map.isPendingCloseout ? ' is-closeout' : ''}`, head, el('span', 'dk-spec__title title', map.title),
       ...(map.goal === null ? [] : [el('span', 'dk-spec__goal', map.goal)]),
       el('div', 'dk-spec__stats', ...counts), progress,
-      ...(map.isPendingCloseout ? [el('div', 'dk-spec__foot caption', el('span', '', 'Child Task 已全部解锁，Spec 还没关闭。'), closeoutButton(map.number, map.closeoutPrompt, 'dk-btn dk-btn--unlock'))] : []))
+      ...(map.isPendingCloseout ? [el('div', 'dk-spec__foot caption', el('span', '', 'Child Task 已全部解锁，Spec 还没关闭。'), closeoutButton(mapKey, map.closeoutPrompt, 'dk-btn dk-btn--unlock'))] : []))
   }
 
-  // A Child Task's card: its glyph, number and state; its title; what blocks
+  // A Child Task's card: its glyph, Task Key and state; its title; what blocks
   // it, or the label it waits on, and what it blocks, else who holds it or
   // whether it has Acceptance Evidence, in a line that wraps; when it was
   // updated, or closed. Clicked, its detail, the way
   // going through the Map View `map`.
   const wallCard = (card, map) => {
+    const cardKey = taskKeyOf(card)
+    const mapDisplay = displayOf(map)
     const state = stateOf(card, card.group)
     // Asked to take it over, the card's place holds the asking.
     if (isAsked(card, state, 'map')) return takeOverAsk(card, state)
+    const blockers = blockerKeysOf(card)
+    const blocking = blockingKeysOf(card)
     // Blocked by no Task, a card in "阻塞" waits on the label its row shows.
-    const waiting = state === 'blocked' && card.blockers.length === 0 ? labelOf(card, state) : undefined
+    const waiting = state === 'blocked' && blockers.length === 0 ? labelOf(card, state) : undefined
     const edges = [
       ...(waiting !== undefined ? [el('span', 'dk-tag', waiting)] : []),
-      ...(card.blockers.length > 0 ? [`被 ${refs(card.blockers)} 阻塞`] : []),
-      ...(card.blocking.length > 0 ? [`挡着 ${refs(card.blocking)}`] : []),
+      ...(blockers.length > 0 ? [`被 ${formatRefs(card, 'blockerKeys', 'blockers')} 阻塞`]
+        : state === 'blocked' && hasInvalidBlocker(card) ? [el('span', 'is-warn', '阻塞引用无效')]
+        : []),
+      ...(state === 'blocked' && blockers.length > 0 && hasInvalidBlocker(card) ? [el('span', 'is-warn', '存在无效阻塞')] : []),
+      ...(blocking.length > 0 ? [`挡着 ${formatRefs(card, 'blockingKeys', 'blocking')}`] : []),
     ]
-    const relation = edges.length > 0 ? edges.map((each, index) => (index === 0 ? each : `· ${each}`))
+    const extraTags = extraTagsOf(card)
+    const relation = edges.length > 0 ? edges.flatMap((each, index) => (index === 0 ? [each] : ['·', each]))
       : state === 'other' ? [...(card.occupantHost === session.sessionHost ? [] : [HOST_NAME[card.occupantHost]]), el('span', 'mono', card.occupantShort)]
       : state === 'orphaned' ? ['Session 已结束']
       : state === 'closed' ? [card.hasEvidence ? glyphed(el('span', 'is-pass', '验收证据'), CHECK) : '没有验收证据']
+      : extraTags.length > 0 ? extraTags.map(tag => el('span', 'dk-tag', tag))
       : [' ']
     const glyph = plate(state)
     glyph.classList.add('dk-plate--sm')
+    const footTime = state === 'closed' && card.closedAt != null ? shortTime(card.closedAt) : `更新 ${shortTime(card.updatedAt).slice(0, 5)}`
     const element = el('article', `dk-card is-${state}`,
-      el('div', 'dk-card__head', glyph, el('span', `dk-id is-${state}`, `#${card.number}`), el('span', 'dk-card__state caption', CARD_STATE[state])),
+      el('div', 'dk-card__head', glyph, el('span', `dk-id is-${state}`, displayOf(card)), el('span', 'dk-card__state caption', CARD_STATE[state])),
       el('span', 'dk-card__title heading', card.title),
       el('span', 'dk-card__meta caption', ...relation),
-      el('div', 'dk-card__foot caption', el('span', '', state === 'closed' ? shortTime(card.closedAt) : `更新 ${shortTime(card.updatedAt).slice(0, 5)}`),
+      el('div', 'dk-card__foot caption', el('span', '', footTime),
         // The action its row in "任务" has, an Orphaned one's "接管" alone,
         // its "释放" in the detail: none for a Spec or Map.
-        ...(card.kind !== undefined ? []
-          : state === 'ready' ? [executeButton(card.number, '执行', 'dk-btn dk-btn--sm dk-btn--go')]
-          : state === 'orphaned' ? [takeOverButton(card.number, 'map')]
+        ...(isContainerItem(card) ? []
+          : state === 'ready' ? [executeButton(cardKey, '执行', 'dk-btn dk-btn--sm dk-btn--go')]
+          : state === 'orphaned' ? [takeOverButton(cardKey, 'map')]
           : heldActions(card, state, 'map')),
-        detailsButton(() => openTask(card.number, [`#${map.number}`]))))
+        detailsButton(() => openTask(cardKey, [mapDisplay]))))
     // It takes the focus, as a closed asking may leave it there.
     element.tabIndex = 0
-    element.dataset.focus = `card:${card.number}`
-    element.addEventListener('click', () => openTask(card.number, [`#${map.number}`]))
+    element.dataset.focus = focusId('card', cardKey)
+    element.addEventListener('click', () => openTask(cardKey, [mapDisplay]))
     return element
   }
 
   // The "地图" tab: the Map View shown, its blocked Child Tasks past three
   // behind a button, or the Specs and Maps to switch to.
   const showMap = () => keepFocus($('map'), () => {
-    const map = maps.find(each => each.number === mapShown) ?? maps[0]
+    const map = maps.find(each => taskKeyOf(each) === mapShown) ?? maps[0]
+    const nextShown = map === undefined ? undefined : taskKeyOf(map)
     // The one drawn is the one shown from now on, chosen or not; one gone
     // from the answer gives way to the first, its wall closed.
-    if (map?.number !== mapShown) isWallOpen = false
-    mapShown = map?.number
+    if (nextShown !== mapShown) isWallOpen = false
+    mapShown = nextShown
+    const mapDiags =
+      map === undefined
+        ? list?.diagnostics ?? []
+        : [...(map.diagnostics ?? []), ...map.wall.flatMap(card => card.diagnostics ?? [])]
+    showDiagnosticsIn($('map-diagnostics'), mapDiags)
     $('map-empty').hidden = map !== undefined
     if (map === undefined) {
       // With nothing to switch between, the list to switch to is closed.
@@ -1318,7 +1551,7 @@ button.dk-row{color:inherit}
         showMap()
       })
       const choices = maps.map(each => {
-        const choice = containerRow(each, [], () => openMap(each.number), 'button')
+        const choice = containerRow(each, [], () => openMap(taskKeyOf(each)), 'button')
         choice.classList.toggle('is-selected', each === map)
         return el('li', '', choice)
       })
@@ -1337,11 +1570,12 @@ button.dk-row{color:inherit}
   })
 
   // Into a Map View, from a row of "任务" or from the list to switch to: the
-  // "地图" tab shows the Spec or Map `number`. Back from it is the "任务" tab,
+  // "地图" tab shows the Spec or Map `taskKey`. Back from it is the "任务" tab,
   // its filter as it was.
-  const openMap = number => {
-    if (number !== mapShown) isWallOpen = false
-    mapShown = number
+  const openMap = taskKey => {
+    const key = normalizeKey(taskKey)
+    if (key !== mapShown) isWallOpen = false
+    mapShown = key
     showMap()
     selectTab('map')
   }
@@ -1353,9 +1587,10 @@ button.dk-row{color:inherit}
   // step shown: there it does nothing, as it does marking none.
   let occupied
   const showOccupied = () => {
-    occupied = $('tabs').hidden || list === undefined ? undefined : list.groups.inProgress.find(each => stateOf(each, 'inProgress') === 'running')?.number
+    const running = $('tabs').hidden || list === undefined ? undefined : list.groups.inProgress.find(each => stateOf(each, 'inProgress') === 'running')
+    occupied = running === undefined ? undefined : taskKeyOf(running)
     $('occupied').hidden = occupied === undefined
-    $('occupied').querySelector('b').textContent = occupied === undefined ? '' : `#${occupied}`
+    $('occupied').querySelector('b').textContent = running === undefined ? '' : displayOf(running)
   }
   $('occupied').addEventListener('click', () => {
     if (occupied !== undefined && into?.steps.at(-1).task !== occupied) openTask(occupied)
@@ -1376,10 +1611,10 @@ button.dk-row{color:inherit}
         ;({ maps, ...list } = answer)
         // The Task asked to be taken over is asked no more once no other
         // Session holds it: released, closed, gone, or this Session's by now.
-        const found = takeover === undefined ? undefined : entries().find(([each]) => each.number === takeover.number)
+        const found = takeover === undefined ? undefined : entries().find(([each]) => taskKeyOf(each) === takeover.task)
         if (found === undefined || !['other', 'orphaned'].includes(stateOf(...found))) takeover = undefined
       } else {
-        failure = FAILURE[answer.failure.kind](answer.failure.message)
+        failure = taskFailure(answer.failure)
       }
     } catch (error) {
       failure = [`Deck 服务出错：${error.message}。点“刷新”重试。`]
@@ -1466,6 +1701,7 @@ button.dk-row{color:inherit}
       const [config, named] = await Promise.all([callTool('deck_config'), callTool('deck_session')])
       if (!current()) return false
       session = named
+      taskSource = config.configured ? config.config?.taskSource : undefined
       // In a Configured Project, the page says Deck's hook may not run while
       // no call from it was received: Codex runs it only once the person
       // trusted it, and until then a sent $implement records no Occupancy.
@@ -1737,50 +1973,59 @@ button.dk-row{color:inherit}
   // "执行" is on only where Codex finds the Skill Source's own file.
   let implement
   // The Tasks whose Execute Prompt is being filled in, or was in the last 5
-  // seconds, `filled` then, by number: the execution under way. Every "执行"
-  // of theirs, drawn before or since, is off meanwhile, so no second copy
-  // goes in the prompt.
+  // seconds, `filled` then, by canonical Task Key: the execution under way.
+  // Every "执行" of theirs, drawn before or since, is off meanwhile, so no
+  // second copy goes in the prompt.
   const filling = new Map()
-  // The last execution of each Task, by number.
+  // The last execution of each Task, by canonical Task Key.
   const executed = new Map()
 
-  // A "执行" of the Task `number`, which the page draws again as "执行"
+  // A "执行" of the Task `taskKey`, which the page draws again as "执行"
   // stands: it fills in the Execute Prompt the Deck service gives, never
   // sends it, and occupies nothing; the hook does, once the person sends it.
   // A button whose click ends in that prompt another way, `onClick`, is
   // drawn as "执行" stands too.
-  const executeButton = (number, label, className, onClick = () => execute(number, {
-    refused: error => notFilled(error, label),
-    retry: `再点“${label}”重试。`,
-    slow: `回答到了会照常填入；不想等就再点“${label}”。`,
-    failed: failure => showResult('没有填入输入框', noPrompt(failure, '重跑配置之后恢复。', `再点“${label}”重试。`)),
-  })) => {
+  const executeButton = (taskKey, label, className, onClick) => {
+    const key = normalizeKey(taskKey)
+    const run = onClick ?? (() => execute(key, {
+      refused: error => notFilled(error, label),
+      retry: `再点“${label}”重试。`,
+      slow: `回答到了会照常填入；不想等就再点“${label}”。`,
+      failed: failure => showResult('没有填入输入框', noPrompt(failure, '重跑配置之后恢复。', `再点“${label}”重试。`)),
+    }))
     const button = el('button', className, label)
     button.type = 'button'
-    button.dataset.execute = String(number)
+    button.dataset.execute = key
     button.dataset.label = label
     drawExecute(button)
     // Not a click on the row it is in. The asking's "接管" places the focus
     // by its own rules.
     button.addEventListener('click', event => {
       event.stopPropagation()
-      if (button.dataset.takeover === undefined) press(button, () => filling.has(number))
-      onClick()
+      if (button.dataset.takeover === undefined) press(button, () => filling.has(key))
+      run()
     })
     return button
   }
   const drawExecute = button => {
-    const filled = filling.get(Number(button.dataset.execute))
+    const filled = filling.get(button.dataset.execute)
     button.disabled = filled !== undefined || implement?.copy !== 'same'
     button.textContent = filled?.filled ? '已填入' : button.dataset.label
   }
   // Why the Deck service gave no Execute Prompt, in the Pane's words, and how
   // to go on: `rerun` where the Skill Source wants configuring again, else
   // `retry`.
-  const noPrompt = ({ kind, message }, rerun, retry) =>
-    kind === 'unknown-skill' ? `Skill Source 里没有 implement。${rerun}`
-    : kind === 'missing' ? `找不到 Skill Source。${rerun}`
-    : `Deck 服务出错：${message}。${retry}`
+  const noPrompt = ({ kind, message }, rerun, retry) => {
+    if (kind === 'unknown-skill') return [`Skill Source 里没有 implement。${rerun}`]
+    if (kind === 'missing') return [`找不到 Skill Source。${rerun}`]
+    if (kind === 'not-open') return [`无法执行：${message}。`]
+    if (TASK_FAILURE_KINDS.has(kind) && kind !== 'failed') {
+      const said = taskFailure({ kind, message })
+      said.push(said.pop().replace(/点“刷新”重试。$/, retry))
+      return said
+    }
+    return [`Deck 服务出错：${message}。${retry}`]
+  }
   // `before` runs first, every "执行" of the Task off meanwhile; answering
   // false, nothing is filled in. Nor is a prompt the Deck service does not
   // give: `failed` says why, given its failure. A prompt the Host refuses is
@@ -1788,23 +2033,24 @@ button.dk-row{color:inherit}
   // `refused` says so, given the Host's error and the prompt. Not answered in
   // 10 seconds, "执行" is on again and the notice says so, with `retry`; an
   // answer after that counts while the Task has had no execution since.
-  const execute = async (number, { refused, retry, failed, slow }, before = async () => true) => {
+  const execute = async (taskKey, { refused, retry, failed, slow }, before = async () => true) => {
+    const key = normalizeKey(taskKey)
     closeResult()
     const execution = { filled: false }
-    executed.set(number, execution)
-    filling.set(number, execution)
+    executed.set(key, execution)
+    filling.set(key, execution)
     showExecutable()
     // Whether the Task has had no execution since this one.
-    const isLast = () => executed.get(number) === execution
+    const isLast = () => executed.get(key) === execution
     // "执行" on again while an answer is late, and off again as it comes.
     const pause = () => {
-      if (filling.get(number) === execution) filling.delete(number)
+      if (filling.get(key) === execution) filling.delete(key)
       showExecutable()
     }
     // Not the asking's "接管", which places the focus by its own rules.
-    const executes = `[data-execute="${number}"]:not([data-takeover])`
+    const executes = `[data-execute="${CSS.escape(key)}"]:not([data-takeover])`
     const resume = () => {
-      filling.set(number, execution)
+      filling.set(key, execution)
       showExecutable()
     }
     try {
@@ -1816,7 +2062,7 @@ button.dk-row{color:inherit}
       let answer
       let late
       try {
-        answer = await callAction('deck_execute', { task: number }, () => {
+        answer = await callAction('deck_execute', { task: toolTaskArg(key) }, () => {
           pause()
           late = showWarn(SLOW, slow)
         })
@@ -1825,7 +2071,7 @@ button.dk-row{color:inherit}
       }
       if (!isLast()) return
       if (late !== undefined) {
-        pressAgain(executes, () => filling.has(number))
+        pressAgain(executes, () => filling.has(key))
         closeUnanswered(late)
         resume()
       }
@@ -1840,32 +2086,32 @@ button.dk-row{color:inherit}
       let unanswered
       try {
         await fill(prompt, () => {
-          filling.delete(number)
+          filling.delete(key)
           showExecutable()
           unanswered = showUnanswered(retry)
         })
       } catch (error) {
-        if (executed.get(number) === execution) refused(error, prompt)
+        if (executed.get(key) === execution) refused(error, prompt)
         return
       }
-      if (executed.get(number) !== execution) return
-      if (unanswered !== undefined) pressAgain(executes, () => filling.has(number))
+      if (executed.get(key) !== execution) return
+      if (unanswered !== undefined) pressAgain(executes, () => filling.has(key))
       closeUnanswered(unanswered)
       execution.filled = true
-      filling.set(number, execution)
+      filling.set(key, execution)
       showExecutable()
       await new Promise(resolve => setTimeout(resolve, 5_000))
     } catch {
       // Not given, nothing is in the prompt: "执行" is on again to be
       // clicked once more.
     } finally {
-      if (filling.get(number) === execution) filling.delete(number)
+      if (filling.get(key) === execution) filling.delete(key)
       showExecutable()
     }
   }
 
   // Taking over and releasing (docs/codex-tab-layout.md, "接管确认"). The
-  // takeover the person is asked to confirm: the Task's number, the place it
+  // takeover the person is asked to confirm: the Task's key, the place it
   // was asked in ('tasks', 'map', 'detail', 'next'), why the last "接管"
   // moved nothing, if it did not, and which of its buttons has the focus,
   // 'confirm' or 'cancel', if one does. Kept here: each read draws the
@@ -1887,7 +2133,7 @@ button.dk-row{color:inherit}
     })
   })
   // Where the asking closed by the person, or by the takeover it asked for,
-  // leaves the focus: the Task's number, the place it was asked in, and the
+  // leaves the focus: the Task's key, the place it was asked in, and the
   // read of the Tasks it waits for, `until`, if any. The focus goes on the
   // button the place has for the Task now, once its Execute Prompt is no
   // longer being filled in; where it has none, or one off for another
@@ -1905,16 +2151,16 @@ button.dk-row{color:inherit}
       return
     }
     if (refocus.until !== undefined) return
-    const { number, place } = refocus
+    const { task: taskKey, place } = refocus
     const holder = place === 'tasks' || place === 'map'
-      ? [...document.querySelectorAll(place === 'tasks' ? '#tasks .dk-row' : '#map .dk-card')].find(each => each.querySelector('.dk-id')?.textContent === `#${number}`)
+      ? document.querySelector(`${place === 'tasks' ? '#tasks' : '#map'} [data-focus="${CSS.escape(focusId(place === 'map' ? 'card' : 'row', taskKey))}"]`)
       : undefined
     const actions = '[data-execute], [data-release]'
     const button =
-      place === 'detail' ? (into?.steps.at(-1).task === number ? $('into-end').querySelector(actions) : null)
-      : place === 'next' ? $('next').querySelector(`.dk-rec [data-execute="${number}"]`)
+      place === 'detail' ? (into?.steps.at(-1).task === taskKey ? $('into-end').querySelector(actions) : null)
+      : place === 'next' ? $('next').querySelector(`.dk-rec [data-execute="${CSS.escape(taskKey)}"]`)
       : holder?.querySelector(actions) ?? null
-    if (button?.disabled && filling.has(number)) return
+    if (button?.disabled && filling.has(taskKey)) return
     refocus = undefined
     ;(button?.disabled === false ? button : holder)?.focus()
   }
@@ -1931,7 +2177,7 @@ button.dk-row{color:inherit}
   // Whether the Task, in the state it is in, is asked to be taken over in
   // the place: only while another Session holds it, or it is Orphaned.
   const isAsked = (task, state, place) =>
-    takeover?.number === task.number && takeover.place === place && (state === 'other' || state === 'orphaned')
+    takeover?.task === taskKeyOf(task) && takeover.place === place && (state === 'other' || state === 'orphaned')
   // Every place the asking can be in, drawn as it now stands.
   const showTakeOver = () => {
     showTasks()
@@ -1940,8 +2186,8 @@ button.dk-row{color:inherit}
     if (into !== undefined) showStep(into.steps.at(-1))
     placeFocus()
   }
-  const askTakeOver = (number, place) => {
-    takeover = { number, place, focus: 'cancel' }
+  const askTakeOver = (taskKey, place) => {
+    takeover = { task: normalizeKey(taskKey), place, focus: 'cancel' }
     showTakeOver()
   }
   const closeTakeOver = () => {
@@ -1951,15 +2197,19 @@ button.dk-row{color:inherit}
   }
   // "接管": asks, in the place it is in, to take the Task over. Off as
   // "执行" is: the Execute Prompt follows the takeover.
-  const takeOverButton = (number, place) => executeButton(number, '接管', 'dk-btn dk-btn--sm', () => askTakeOver(number, place))
+  const takeOverButton = (taskKey, place) => {
+    const key = normalizeKey(taskKey)
+    return executeButton(key, '接管', 'dk-btn dk-btn--sm', () => askTakeOver(key, place))
+  }
   // "释放": releases the Occupancy the Session `holder` has of the Task, and
   // asks nothing.
-  const releaseButton = (number, holder) => {
+  const releaseButton = (taskKey, holder) => {
+    const key = normalizeKey(taskKey)
     const button = smallButton('释放')
-    button.dataset.release = String(number)
+    button.dataset.release = key
     button.addEventListener('click', event => {
       event.stopPropagation()
-      release(number, holder)
+      release(key, holder)
     })
     return button
   }
@@ -1968,16 +2218,18 @@ button.dk-row{color:inherit}
   // it, then "接管" and "取消". Just asked, the focus goes onto "取消"; drawn
   // anew, it stays on the button of the asking it was on.
   const takeOverAsk = (task, state) => {
+    const key = taskKeyOf(task)
+    const shownKey = displayOf(task)
     const glyph = plate(state)
     glyph.classList.add('dk-plate--sm')
     const title =
       state === 'orphaned'
-        ? [`#${task.number} 的 Session 已结束`]
-        : [`#${task.number} 正由 ${task.occupantHost === session.sessionHost ? 'Session' : HOST_NAME[task.occupantHost]}`, el('span', 'mono', task.occupantShort), '执行']
+        ? [`${shownKey} 的 Session 已结束`]
+        : [`${shownKey} 正由 ${task.occupantHost === session.sessionHost ? 'Session' : HOST_NAME[task.occupantHost]}`, el('span', 'mono', task.occupantShort), '执行']
     let said = ['接管会把 Occupancy 转给本 Session。']
     if (takeover.failure !== undefined) said = retried(takeover.failure, '接管')
     if (takeover.slow) said = [`${SLOW}${SLOW_TAKEOVER}`]
-    const confirm = executeButton(task.number, '接管', 'dk-btn', () => takeOver(task.number, task.occupant))
+    const confirm = executeButton(key, '接管', 'dk-btn', () => takeOver(key, task.occupant))
     const cancel = el('button', 'dk-btn dk-btn--quiet', '取消')
     cancel.type = 'button'
     // Off with "接管" while the Occupancy moves: closed then, it would move all
@@ -1986,8 +2238,8 @@ button.dk-row{color:inherit}
     cancel.addEventListener('click', () => {
       // Cancelled once the Deck service left the takeover unanswered for 10
       // seconds, it is given up: its answer coming after that does nothing.
-      if (takeover.slow) executed.delete(takeover.number)
-      refocus = { number: takeover.number, place: takeover.place }
+      if (takeover.slow) executed.delete(takeover.task)
+      refocus = { task: takeover.task, place: takeover.place }
       closeTakeOver()
     })
     confirm.dataset.takeover = 'confirm'
@@ -2012,12 +2264,12 @@ button.dk-row{color:inherit}
   // holds there: not "刷新", which moves nothing, but the button `label`
   // again.
   const retried = ({ kind, message }, label) => {
-    const said = FAILURE[kind]?.(message) ?? [`Deck 服务出错：${message}。点“刷新”重试。`]
+    const said = TASK_FAILURE_KINDS.has(kind) ? taskFailure({ kind, message }) : [`Deck 服务出错：${message}。点“刷新”重试。`]
     said.push(said.pop().replace(/点“刷新”重试。$/, `再点“${label}”重试。`))
     return said
   }
 
-  // Takes the Task `number` over from the Session `from`, as the person
+  // Takes the Task `taskKey` over from the Session `from`, as the person
   // confirmed: the Occupancy moves to this Session at once, the Tasks are
   // read again, and the Execute Prompt is filled in as "执行" fills it in.
   // Not moved, nothing is filled in: the asking says why, or closes where the
@@ -2026,10 +2278,12 @@ button.dk-row{color:inherit}
   // Occupancy stays this Session's: the result notice says why and how to go
   // on; refused by the Host, it gives the Execute Prompt as the Deck service
   // gave it.
-  const takeOver = (number, from) => {
-    const movedTitle = `#${number} 已转给本 Session，Execute Prompt 没有填入`
+  const takeOver = (taskKey, from) => {
+    const key = normalizeKey(taskKey)
+    const shownKey = displayOf(key)
+    const movedTitle = `${shownKey} 已转给本 Session，Execute Prompt 没有填入`
     // A button of an asking closed since, still in the page, does nothing.
-    return takeover === undefined ? undefined : execute(number, {
+    return takeover === undefined ? undefined : execute(key, {
       refused: (error, prompt) => showResult(
         movedTitle,
         `${refusal(error)}点“释放”之后再点“执行”，或者把下面这段 Execute Prompt 填进输入框自己发送。`,
@@ -2037,7 +2291,7 @@ button.dk-row{color:inherit}
       ),
       retry: '点“释放”之后再点“执行”重试。',
       failed: failure => showResult(movedTitle, noPrompt(failure, '重跑配置之后，点“释放”再点“执行”。', '点“释放”之后再点“执行”重试。')),
-      slow: `#${number} 已转给本 Session。回答到了会照常填入 Execute Prompt；不想等就点“释放”之后再点“执行”。`,
+      slow: `${shownKey} 已转给本 Session。回答到了会照常填入 Execute Prompt；不想等就点“释放”之后再点“执行”。`,
     }, async ({ isLast, pause, resume }) => {
       // Clicked again, it says what it said before until it is late again.
       takeover.moving = true
@@ -2051,10 +2305,10 @@ button.dk-row{color:inherit}
       let late
       let slow = false
       try {
-        answer = await callAction('deck_occupy', { session: session.session, task: number, takeOver: from }, () => {
+        answer = await callAction('deck_occupy', { session: session.session, task: toolTaskArg(key), takeOver: from }, () => {
           slow = true
           pause()
-          if (takeover?.number === number) {
+          if (takeover?.task === key) {
             // The focus the browser took off "接管" as it went off goes back
             // on it, unless the person moved it elsewhere meanwhile: in the
             // page, which `focusin` notes, or to the Host.
@@ -2075,7 +2329,7 @@ button.dk-row{color:inherit}
       // Drawn at once, why or closed, then as the Tasks are read again. Why
       // it moved nothing is said in the asking while it is open and the
       // reason holds; else in the result notice.
-      const asked = takeover?.number === number
+      const asked = takeover?.task === key
       const { place } = takeover ?? {}
       const why =
         answer.ok ? answer.occupied ? undefined : `已改由 ${answer.occupantHost === session.sessionHost ? 'Session' : HOST_NAME[answer.occupantHost]} ${answer.occupantShort} 执行。`
@@ -2087,14 +2341,14 @@ button.dk-row{color:inherit}
         takeover = closed ? undefined : { ...takeover, moving: false, slow: false, failure: answer.failure }
         showTakeOver()
       }
-      if (why !== undefined) showResult(`#${number} 没有接管`, why)
+      if (why !== undefined) showResult(`${shownKey} 没有接管`, why)
       // Not moved, "接管" is on again at once: the Tasks are read again
       // behind any read under way, which it does not wait for.
       const readAgain = read()
       // Closed by the takeover, the asking leaves the focus in its place as
       // the Tasks read again show it.
       if (closed) {
-        refocus = { number, place, until: readAgain }
+        refocus = { task: key, place, until: readAgain }
         readAgain.then(() => {
           if (refocus?.until !== readAgain) return
           refocus.until = undefined
@@ -2126,26 +2380,28 @@ button.dk-row{color:inherit}
     })
   }
 
-  // Releases the Occupancy the Session `holder` has of the Task `number`,
+  // Releases the Occupancy the Session `holder` has of the Task `taskKey`,
   // then reads the Tasks again, which show it in the group it is in now.
   // One that passed to another Session since stays with it. Not released,
   // the result notice says why. Not answered in 10 seconds, the notice in
   // the result notice's place says so; answered after that, it counts unless
   // the Task was released again once the notice was shown, by `released`,
-  // the releases of each Task by number not answered yet. Released again
+  // the releases of each Task by key not answered yet. Released again
   // before, both answers count.
   const released = new Map()
-  const release = async (number, holder) => {
+  const release = async (taskKey, holder) => {
+    const key = normalizeKey(taskKey)
+    const shownKey = displayOf(key)
     closeResult()
-    const out = released.get(number) ?? new Set()
+    const out = released.get(key) ?? new Set()
     for (const before of out) if (before.late) before.givenUp = true
     const releasing = {}
     out.add(releasing)
-    released.set(number, out)
+    released.set(key, out)
     let answer
     let late
     try {
-      answer = await callAction('deck_release', { task: number, session: holder }, () => {
+      answer = await callAction('deck_release', { task: toolTaskArg(key), session: holder }, () => {
         releasing.late = true
         late = showWarn(SLOW, '回答到了会照常释放；不想等就再点“释放”。')
       })
@@ -2155,8 +2411,8 @@ button.dk-row{color:inherit}
     out.delete(releasing)
     if (releasing.givenUp) return
     closeUnanswered(late)
-    if (!answer.ok) showResult(`#${number} 没有释放`, retried(answer.failure, '释放'))
-    else if (!answer.released) showResult(`#${number} 没有释放`, 'Occupancy 已转给别的 Session。')
+    if (!answer.ok) showResult(`${shownKey} 没有释放`, retried(answer.failure, '释放'))
+    else if (!answer.released) showResult(`${shownKey} 没有释放`, 'Occupancy 已转给别的 Session。')
     await read()
   }
 
@@ -2206,7 +2462,7 @@ button.dk-row{color:inherit}
     // be used, goes on its row or card, else on the first control of what
     // holds it: the browser would move it off onto the page. The asking's
     // "接管" places the focus by its own rules.
-    if (from?.dataset.execute !== undefined && from.disabled && from.dataset.takeover === undefined && !filling.has(Number(from.dataset.execute))) {
+    if (from?.dataset.execute !== undefined && from.disabled && from.dataset.takeover === undefined && !filling.has(from.dataset.execute)) {
       const holder = from.closest('[data-focus^="row:"], [data-focus^="card:"]')
       const layer = from.closest('#into, [data-panel]')
       ;(holder ?? [...layer.querySelectorAll('button, [data-focus]')].find(each => !each.disabled && each.closest('[hidden]') === null))?.focus({ preventScroll: true })
@@ -2564,35 +2820,41 @@ button.dk-row{color:inherit}
     }, 2_000))
   }
 
-  // Why the Task `number`, as the list holds it, if it does, cannot be
+  // Why the Task `taskKey`, as the list holds it, if it does, cannot be
   // executed: in the primary button's place; a Spec or Map with "地图" to its
   // Map View. With no list read yet, it says so.
-  const notExecutable = (number, listed) => {
+  const notExecutable = (taskKey, listed) => {
+    const key = normalizeKey(taskKey)
+    const shownKey = listed !== undefined ? displayOf(listed) : displayKey(key)
+    const blockers = blockerKeysOf(listed)
     const said =
       list === undefined ? '任务列表还没读到。'
-      : listed === undefined ? `任务列表里没有 #${number}。`
-      : listed.kind !== undefined ? `#${number} 是 ${listed.kind === 'spec' ? 'Spec' : 'Map'}，不能直接执行。`
-      : !listed.isOpen ? `#${number} 已关闭。`
-      : listed.blockers.length > 0 ? `#${number} 被 ${refs(listed.blockers)} 阻塞，现在不能执行。`
-      : `#${number} 在等 ${listed.labels.find(label => WAITING_LABELS.includes(label)) ?? '分诊'}，现在不能执行。`
+      : listed === undefined ? `任务列表里没有 ${shownKey}。`
+      : isContainerItem(listed) ? `${shownKey} 是 ${listed.kind === 'spec' ? 'Spec' : 'Map'}，不能直接执行。`
+      : !listed.isOpen ? `${shownKey} 已关闭。`
+      : blockers.length > 0 ? `${shownKey} 被 ${formatRefs(listed, 'blockerKeys', 'blockers')} 阻塞，现在不能执行。`
+      : hasInvalidBlocker(listed) ? `${shownKey} 的阻塞引用无效，现在不能执行。`
+      : `${shownKey} 在等 ${labelOf(listed, 'blocked') ?? '分诊'}，现在不能执行。`
     const line = el('div', 'dk-next__line', el('span', 'dk-rec__why dk-why', said))
-    if (listed?.kind !== undefined) {
+    if (isContainerItem(listed)) {
       const map = smallButton('地图')
-      map.addEventListener('click', () => openMap(number))
+      map.addEventListener('click', () => openMap(key))
       line.append(map)
     }
     return line
   }
 
-  // The Recommendation as the "下一个成就" card: the Task by its number, with
-  // its glyph and title where the list read holds it; "无" for a field with
-  // nothing in it.
+  // The Recommendation as the "下一个成就" card: the Task by its Task Key,
+  // with its glyph and title where the list read holds it; "无" for a field
+  // with nothing in it.
   const recommendationCard = ({ task, nextStep, skill, reason, blockers }) => {
-    const found = list === undefined ? undefined : entries().find(([each]) => each.number === task)
+    const taskKey = task === null ? null : normalizeKey(task)
+    const found = list === undefined || taskKey === null ? undefined : entries().find(([each]) => taskKeyOf(each) === taskKey)
     const state = found === undefined ? undefined : stateOf(...found)
     const glyph = found === undefined ? [] : [plate(state)]
     glyph.forEach(each => each.classList.add('dk-plate--lg'))
-    const title = found !== undefined ? found[0].title : task === null ? '无' : list === undefined ? '任务列表还没读到' : '任务列表里没有这个 Task'
+    const shownKey = taskKey === null ? '' : found !== undefined ? displayOf(found[0]) : displayKey(taskKey)
+    const title = found !== undefined ? found[0].title : taskKey === null ? '无' : list === undefined ? '任务列表还没读到' : '任务列表里没有这个 Task'
     const field = (name, value) => [el('dt', 'caption', name), el('dd', '', value === '' ? '无' : value)]
     return el(
       'article',
@@ -2602,7 +2864,7 @@ button.dk-row{color:inherit}
         'dk-rec__head',
         ...glyph,
         el('div', 'dk-rec__titles', el('span', 'dk-rec__overline label', '下一个成就'), el('span', 'dk-rec__title title', title)),
-        ...(task === null ? [] : [el('span', 'mono', `#${task}`)]),
+        ...(taskKey === null ? [] : [el('span', 'mono', shownKey)]),
       ),
       el(
         'dl',
@@ -2617,11 +2879,11 @@ button.dk-row{color:inherit}
       // the person confirms taking it over, asked in the button's place.
       // Not Executable, not in the list, or no list read yet, why in the
       // button's place.
-      ...(task === null ? []
-        : found === undefined || !found[0].isExecutable ? [notExecutable(task, found?.[0])]
+      ...(taskKey === null ? []
+        : found === undefined || !found[0].isExecutable ? [notExecutable(taskKey, found?.[0])]
         : isAsked(found[0], state, 'next') ? [takeOverAsk(found[0], state)]
-        : state === 'other' || state === 'orphaned' ? [executeButton(task, '执行这个 Task', 'dk-btn dk-btn--primary dk-btn--block', () => askTakeOver(task, 'next'))]
-        : [executeButton(task, '执行这个 Task', 'dk-btn dk-btn--primary dk-btn--block')]),
+        : state === 'other' || state === 'orphaned' ? [executeButton(taskKey, '执行这个 Task', 'dk-btn dk-btn--primary dk-btn--block', () => askTakeOver(taskKey, 'next'))]
+        : [executeButton(taskKey, '执行这个 Task', 'dk-btn dk-btn--primary dk-btn--block')]),
     )
   }
 
@@ -2657,7 +2919,7 @@ button.dk-row{color:inherit}
       } else if (slow) {
         shown.push(warnNotice(SLOW, `回答到了会照常填入；不想等就再点“${label}”。`))
       } else {
-        const reason = refused !== undefined ? [`${refusal(refused)}${again}`] : FAILURE[kind]?.(message) ?? [skillFailure({ kind, message })]
+        const reason = refused !== undefined ? [`${refusal(refused)}${again}`] : TASK_FAILURE_KINDS.has(kind) ? taskFailure({ kind, message }) : [skillFailure({ kind, message })]
         if (refused === undefined) reason.push(reason.pop().replace(/点“刷新”(?:重试|重新读取)。$/, again))
         const notice = failedNotice('没有填入推荐请求', '')
         notice.querySelector('.dk-notice__text').replaceChildren(...reason)
