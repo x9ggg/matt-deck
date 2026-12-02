@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/ && claude plugin test plugin",
+    "test": "node --test 'tests/*.test.ts' && claude plugin test plugin",
     "check": "./node_modules/.bin/tsc --noEmit --strict --skipLibCheck --module nodenext --target esnext --allowImportingTsExtensions --typeRoots ./node_modules/@types --types node plugin/server/main.ts plugin/cli/main.ts plugin/cli/end-session.ts plugin/cli/codex.ts tests/*.test.ts"
   },
   "devDependencies": {

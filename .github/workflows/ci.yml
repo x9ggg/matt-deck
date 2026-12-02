@@ -41,4 +41,4 @@ jobs:
       # `claude plugin test plugin` requires a local Claude Code CLI and stays
       # gated locally by `.githooks/pre-push` and `npm test`.
       - name: Run Node tests
-        run: node --test tests/
+        run: node --test 'tests/*.test.ts'
