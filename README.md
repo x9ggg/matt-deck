@@ -1,5 +1,8 @@
 # Matt Deck
 
+[![CI](https://github.com/x9ggg/matt-deck/actions/workflows/ci.yml/badge.svg)](https://github.com/x9ggg/matt-deck/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/x9ggg/matt-deck)](https://github.com/x9ggg/matt-deck/releases/latest)
+
 用 Matt skills 推进项目时，放在 Claude Code 或 Codex 桌面应用对话旁边的任务 Pane。
 
 ## 安装
