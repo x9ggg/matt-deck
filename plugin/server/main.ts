@@ -1115,7 +1115,7 @@ const handle = async (method: string, params: any): Promise<object> => {
       return {
         protocolVersion: params?.protocolVersion ?? '2025-06-18',
         capabilities: served.resources.length > 0 ? { tools: {}, resources: {} } : { tools: {} },
-        serverInfo: { name: 'matt-deck', title: 'Matt Deck', version: '0.1.0' },
+        serverInfo: { name: 'matt-deck', title: 'Matt Deck', version: '0.3.0' },
       }
     case 'ping':
       return {}

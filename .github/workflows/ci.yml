@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Type check & Node tests
+    # Runs on macOS because tests measure child-process CPU time via BSD `ps`
+    # centisecond precision, exercise macOS-only `chflags`/`sandbox-exec`
+    # failure guards in `tests/codex-install.test.ts`, and target macOS Hosts.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          # Node 24 LTS aligns with `@types/node` 24 and `jsdom` engine
+          # requirements while providing native TypeScript execution and
+          # `node:sqlite`.
+          node-version: '24'
+          cache: npm
+
+      - name: Install dev dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run check
+
+      # `claude plugin test plugin` requires a local Claude Code CLI and stays
+      # gated locally by `.githooks/pre-push` and `npm test`.
+      - name: Run Node tests
+        run: node --test tests/
