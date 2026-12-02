@@ -8455,50 +8455,63 @@ process.exitCode = answer.exitCode ?? 0
       .filter(line => line !== '')
       .map(line => JSON.parse(line))
 
-  // Call 1 (slow, gated) returns #3 OPEN; Call 2 (fast refresh) returns #3 CLOSED.
-  await writeFile(join(ghDir, 'wait-1'), '')
-  await writeFile(join(ghDir, 'answer-1.json'), JSON.stringify({ stdout: pageOf([issue({ number: 3 })]) }))
-  await writeFile(
-    join(ghDir, 'answer-2.json'),
-    JSON.stringify({ stdout: pageOf([issue({ number: 3, state: 'CLOSED', closedAt: '2026-11-12T09:00:00Z' })]) }),
-  )
-
   const clock = await fakeClock(1_000_000)
   const deck = startDeck(dir, { HOME: await home(), PATH: ghDir, FAKE_GH_DIR: ghDir, ...clock.env })
   t.after(deck.stop)
 
-  // Two concurrent non-refresh reads coalesce onto Call 1 (only one gh process).
+  // Scenario 1: two concurrent non-refresh reads coalesce onto Call 1 (one gh process).
+  await writeFile(join(ghDir, 'wait-1'), '')
+  await writeFile(join(ghDir, 'answer-1.json'), JSON.stringify({ stdout: pageOf([issue({ number: 3 })]) }))
+
   const slowA = deck.callTool('deck_tasks')
   await waitFor(join(ghDir, 'started-1'))
   const slowB = deck.callTool('deck_tasks')
+  // Wait a config round-trip while Call 1 is still gated so slowB enters readInternal without spawning a second gh.
+  await deck.callTool('deck_config')
+  assert.equal((await ghCalls()).length, 1)
 
-  // While Call 1 is still in flight, refresh: true starts Call 2 and settles the cache with #3 CLOSED.
-  const refreshed = await deck.callTool('deck_tasks', { refresh: true })
-  assert.deepEqual(numbers(refreshed.structuredContent.groups.done), [3])
-  assert.equal((await ghCalls()).length, 2)
-
-  // Now Call 1 finishes late with stale #3 OPEN; it must not poison the cache.
   await writeFile(join(ghDir, 'release-1'), '')
   const [resA, resB] = await Promise.all([slowA, slowB])
   assert.deepEqual(numbers(resA.structuredContent.groups.ready), [3])
   assert.deepEqual(numbers(resB.structuredContent.groups.ready), [3])
+  assert.equal((await ghCalls()).length, 1)
+
+  // Scenario 2: past cache expiry, while Call 2 is still in flight with stale #3 OPEN,
+  // refresh: true starts Call 3 and settles the cache with #3 CLOSED; late Call 2 must not poison it.
+  await clock.set(1_020_000)
+  await writeFile(join(ghDir, 'wait-2'), '')
+  await writeFile(join(ghDir, 'answer-2.json'), JSON.stringify({ stdout: pageOf([issue({ number: 3 })]) }))
+  await writeFile(
+    join(ghDir, 'answer-3.json'),
+    JSON.stringify({ stdout: pageOf([issue({ number: 3, state: 'CLOSED', closedAt: '2026-11-12T09:00:00Z' })]) }),
+  )
+
+  const slowStale = deck.callTool('deck_tasks')
+  await waitFor(join(ghDir, 'started-2'))
+  const refreshed = await deck.callTool('deck_tasks', { refresh: true })
+  assert.deepEqual(numbers(refreshed.structuredContent.groups.done), [3])
+  assert.equal((await ghCalls()).length, 3)
+
+  await writeFile(join(ghDir, 'release-2'), '')
+  const staleRes = await slowStale
+  assert.deepEqual(numbers(staleRes.structuredContent.groups.ready), [3])
 
   const cached = await deck.callTool('deck_tasks')
   assert.deepEqual(numbers(cached.structuredContent.groups.done), [3])
-  assert.equal((await ghCalls()).length, 2)
+  assert.equal((await ghCalls()).length, 3)
 
-  // Past cache expiry: a slower earlier read that FAILS after a newer refresh succeeds must not clear the cache.
-  await clock.set(1_020_000)
-  await writeFile(join(ghDir, 'wait-3'), '')
-  await writeFile(join(ghDir, 'answer-3.json'), JSON.stringify({ exitCode: 1, stderr: 'error connecting to api.github.com\n' }))
-  await writeFile(join(ghDir, 'answer-4.json'), JSON.stringify({ stdout: pageOf([issue({ number: 5 })]) }))
+  // Scenario 3: past cache expiry, a slower earlier read that FAILS after a newer refresh succeeds must not clear the cache.
+  await clock.set(1_040_000)
+  await writeFile(join(ghDir, 'wait-4'), '')
+  await writeFile(join(ghDir, 'answer-4.json'), JSON.stringify({ exitCode: 1, stderr: 'error connecting to api.github.com\n' }))
+  await writeFile(join(ghDir, 'answer-5.json'), JSON.stringify({ stdout: pageOf([issue({ number: 5 })]) }))
 
   const slowFail = deck.callTool('deck_tasks')
-  await waitFor(join(ghDir, 'started-3'))
+  await waitFor(join(ghDir, 'started-4'))
   const freshOk = await deck.callTool('deck_tasks', { refresh: true })
   assert.deepEqual(numbers(freshOk.structuredContent.groups.ready), [5])
 
-  await writeFile(join(ghDir, 'release-3'), '')
+  await writeFile(join(ghDir, 'release-4'), '')
   const failedResult = await slowFail
   assert.equal(failedResult.structuredContent.ok, false)
   assert.equal(failedResult.structuredContent.failure.kind, 'offline')
@@ -8506,7 +8519,7 @@ process.exitCode = answer.exitCode ?? 0
   const stillCached = await deck.callTool('deck_tasks')
   assert.equal(stillCached.structuredContent.ok, true)
   assert.deepEqual(numbers(stillCached.structuredContent.groups.ready), [5])
-  assert.equal((await ghCalls()).length, 4)
+  assert.equal((await ghCalls()).length, 5)
 })
 
 test('deck_tasks turns empty, null-repository, and invalid-JSON GraphQL answers into a failed Task Source answer', async t => {
