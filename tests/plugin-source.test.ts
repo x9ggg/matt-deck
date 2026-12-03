@@ -18,6 +18,7 @@ import {
   archiveFileName,
   auditArchiveEntries,
   auditTarVerboseListing,
+  listArchiveEntries,
   packagePlugin,
   parseSha256Sums,
   readPluginVersions,
@@ -519,4 +520,63 @@ test('archive and SHA256SUMS auditors reject tampered entries and malformed chec
   assert.throws(() => parseSha256Sums(`${'A'.repeat(64)}  ${archive}\n`, archive), /Invalid SHA256SUMS format/)
   assert.throws(() => parseSha256Sums(`${digest}  other.tar.gz\n`, archive), /SHA256SUMS targets/)
   assert.throws(() => parseSha256Sums(`${digest}  ${archive}\n${digest}  ${archive}\n`, archive), /exactly one/)
+})
+
+test('packagePlugin excludes Claude-generated .claude-plugin/types/ deterministically and auditors reject it', async t => {
+  const version = await verifyPluginVersion(PLUGIN)
+  const cleanFixture = await copyPluginFixture(t)
+  const dirtyFixture = await copyPluginFixture(t)
+
+  // Ensure the baseline copy has no `.claude-plugin/types/` even if `claude plugin test plugin`
+  // has already generated one in this working tree.
+  await rm(join(cleanFixture, '.claude-plugin', 'types'), { recursive: true, force: true })
+  await rm(join(dirtyFixture, '.claude-plugin', 'types'), { recursive: true, force: true })
+
+  // Recreate the generated `.claude-plugin/types/` tree produced by `claude plugin test plugin`.
+  const generatedTypesDir = join(dirtyFixture, '.claude-plugin', 'types')
+  await mkdir(join(generatedTypesDir, 'claude-code'), { recursive: true })
+  await writeFile(join(generatedTypesDir, '.gitignore'), '*\n', 'utf8')
+  await writeFile(join(generatedTypesDir, 'tsconfig.json'), '{"compilerOptions":{"noEmit":true}}\n', 'utf8')
+  await writeFile(join(generatedTypesDir, 'claude-code', 'index.d.ts'), 'export {}\n', 'utf8')
+
+  const cleanOutDir = await makeTempDir(t, 'deck-types-clean-out-')
+  const dirtyOutDir = await makeTempDir(t, 'deck-types-dirty-out-')
+
+  const cleanResult = await packagePlugin({ pluginDir: cleanFixture, outDir: cleanOutDir, tag: `v${version}`, verify: false })
+  const dirtyResult = await packagePlugin({ pluginDir: dirtyFixture, outDir: dirtyOutDir, tag: `v${version}`, verify: false })
+
+  assert.equal(dirtyResult.sha256, cleanResult.sha256)
+  assert.equal(dirtyResult.fileCount, cleanResult.fileCount)
+  const [cleanBytes, dirtyBytes, dirtyEntries] = await Promise.all([
+    readFile(cleanResult.archivePath),
+    readFile(dirtyResult.archivePath),
+    listArchiveEntries(dirtyResult.archivePath),
+  ])
+  assert.equal(dirtyBytes.equals(cleanBytes), true)
+  assert.ok(
+    !dirtyEntries.some(
+      entry =>
+        entry === `${ARCHIVE_ROOT_DIR}/.claude-plugin/types` ||
+        entry.startsWith(`${ARCHIVE_ROOT_DIR}/.claude-plugin/types/`),
+    ),
+    `unexpected .claude-plugin/types entry in archive: ${dirtyEntries.join(', ')}`,
+  )
+
+  const validEntries = REQUIRED_ENTRYPOINTS.map(entrypoint => `${ARCHIVE_ROOT_DIR}/${entrypoint}`)
+  assert.throws(
+    () => auditArchiveEntries([`${ARCHIVE_ROOT_DIR}/.claude-plugin/types/`, ...validEntries]),
+    /Forbidden generated types entry/,
+  )
+  assert.throws(
+    () => auditArchiveEntries([`${ARCHIVE_ROOT_DIR}/.claude-plugin/types/.gitignore`, ...validEntries]),
+    /Forbidden generated types entry/,
+  )
+  assert.throws(
+    () => auditArchiveEntries([`${ARCHIVE_ROOT_DIR}/.claude-plugin/types/tsconfig.json`, ...validEntries]),
+    /Forbidden generated types entry/,
+  )
+  assert.throws(
+    () => auditArchiveEntries([`${ARCHIVE_ROOT_DIR}/.claude-plugin/types/claude-code/index.d.ts`, ...validEntries]),
+    /Forbidden generated types entry/,
+  )
 })

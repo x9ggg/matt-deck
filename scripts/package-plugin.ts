@@ -56,6 +56,11 @@ const isTestFileName = (name: string): boolean => /\.(?:test|spec)\.[^./]+$/i.te
 
 const isTestDirName = (name: string): boolean => name === 'tests' || name === '__tests__'
 
+const CLAUDE_GENERATED_TYPES_DIR = '.claude-plugin/types'
+
+const isClaudeGeneratedTypesPath = (relPath: string): boolean =>
+  relPath === CLAUDE_GENERATED_TYPES_DIR || relPath.startsWith(`${CLAUDE_GENERATED_TYPES_DIR}/`)
+
 const isForbiddenSegment = (segment: string): boolean =>
   segment === 'node_modules' || segment === '.git' || segment === '.DS_Store' || segment.startsWith('._')
 
@@ -242,8 +247,9 @@ export const collectPluginFiles = async (
       }
 
       if (entryStat.isDirectory()) {
-        // Test directories are excluded from the runtime release archive.
-        if (isTestDirName(name)) {
+        // Test directories and Claude Code's generated `.claude-plugin/types/` directory
+        // (created by `claude plugin test plugin`) are excluded from the runtime release archive.
+        if (isTestDirName(name) || relPath === CLAUDE_GENERATED_TYPES_DIR) {
           continue
         }
         await walk(fullPath, relPath)
@@ -470,6 +476,10 @@ const auditArchiveEntry = (entry: string): string | undefined => {
       throw new Error(`Forbidden path segment "${seg}" in archive: ${entry}`)
     }
   }
+  const innerRelPath = inner.join('/')
+  if (isClaudeGeneratedTypesPath(innerRelPath)) {
+    throw new Error(`Forbidden generated types entry in archive: ${entry}`)
+  }
   if (isDirEntry || inner.length === 0) {
     return undefined
   }
@@ -477,7 +487,7 @@ const auditArchiveEntry = (entry: string): string | undefined => {
   if (isTestFileName(fileName)) {
     throw new Error(`Forbidden test file in archive: ${entry}`)
   }
-  return inner.join('/')
+  return innerRelPath
 }
 
 export const auditArchiveEntries = (entries: readonly string[]): string[] => {
@@ -517,7 +527,11 @@ const auditExtractedPluginDir = async (pluginDir: string): Promise<string[]> => 
       const relPath = relDir === '' ? name : `${relDir}/${name}`
       const entryStat = await lstat(fullPath)
       assertSafeEntryStat(entryStat, relPath, 'extracted archive')
-      if (isForbiddenSegment(name) || (entryStat.isDirectory() && isTestDirName(name))) {
+      if (
+        isForbiddenSegment(name) ||
+        (entryStat.isDirectory() && isTestDirName(name)) ||
+        isClaudeGeneratedTypesPath(relPath)
+      ) {
         throw new Error(`Forbidden entry in extracted archive: ${relPath}`)
       }
       if (entryStat.isDirectory()) {
