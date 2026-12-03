@@ -64,11 +64,15 @@ test('a test whose answer fails fails with that error, and node --test exits by 
   // A run of its own, not a child of this one, in a single process, so that
   // the timeout ends all of it when the run hangs.
   const { NODE_TEST_CONTEXT, ...env } = process.env
+  // Node 22 exposes --experimental-test-isolation before --test-isolation was unflagged.
+  const isolationFlag = process.allowedNodeEnvironmentFlags.has('--test-isolation')
+    ? '--test-isolation=none'
+    : '--experimental-test-isolation=none'
 
   const run = await new Promise<{ error: any; stdout: string }>(resolve =>
     execFile(
       process.execPath,
-      ['--test', '--test-isolation=none', '--test-reporter=tap', file],
+      ['--test', isolationFlag, '--test-reporter=tap', file],
       { env, timeout: 15_000 },
       (error, stdout) => resolve({ error, stdout }),
     ),
