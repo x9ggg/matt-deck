@@ -1901,6 +1901,14 @@ test('the CLI prints the same inspection from a repository subdirectory and repo
   })
 })
 
+// Node 22 warns on stderr whenever a child process loads `node:sqlite`. Strip
+// only that warning and its immediately following trace hint so any other
+// stderr output still fails the assertion.
+const SQLITE_EXPERIMENTAL_WARNING =
+  /^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time(?:\r?\n\(Use `[^\s`]+ --trace-warnings \.\.\.` to show where the warning was created\))?(?:\r?\n|$)/gm
+
+const withoutSqliteExperimentalWarning = (stderr: string) => stderr.replace(SQLITE_EXPERIMENTAL_WARNING, '')
+
 test('the one-shot run a Session exits with records its end: its Occupancies show Orphaned at once', async t => {
   const user = await home()
   const gh = await fakeGh()
@@ -1916,7 +1924,7 @@ test('the one-shot run a Session exits with records its end: its Occupancies sho
 
   const ran = await exec(process.execPath, [END_SESSION, 'exiting'], { env })
 
-  assert.deepEqual([ran.stdout, ran.stderr], ['', ''])
+  assert.deepEqual([ran.stdout, withoutSqliteExperimentalWarning(ran.stderr)], ['', ''])
   assert.deepEqual((await deck.callTool('deck_inspect')).structuredContent.occupancies, [
     { task: 3, session: 'exiting', sessionHost: 'claude-code', sessionShort: 'exiting', isOrphaned: true },
   ])
@@ -1931,6 +1939,37 @@ test('the one-shot end of a Session takes exactly its id', async () => {
       return true
     })
   }
+})
+
+test('Node 22 SQLite warning stripping tolerates only that warning and keeps real stderr errors', async () => {
+  const sqliteWarning =
+    '(node:48123) ExperimentalWarning: SQLite is an experimental feature and might change at any time\n'
+  const traceHint = '(Use `node --trace-warnings ...` to show where the warning was created)\n'
+
+  assert.equal(withoutSqliteExperimentalWarning(''), '')
+  assert.equal(withoutSqliteExperimentalWarning(`${sqliteWarning}${traceHint}`), '')
+  assert.equal(withoutSqliteExperimentalWarning(sqliteWarning), '')
+  assert.equal(
+    withoutSqliteExperimentalWarning(`${sqliteWarning}${traceHint}Error: database is locked\n`),
+    'Error: database is locked\n',
+  )
+  assert.equal(withoutSqliteExperimentalWarning(`Error: failed\n${sqliteWarning}${traceHint}`), 'Error: failed\n')
+
+  const otherWarning = `(node:48123) ExperimentalWarning: Fetch API is an experimental feature and might change at any time\n${traceHint}`
+  assert.equal(withoutSqliteExperimentalWarning(otherWarning), otherWarning)
+  assert.equal(withoutSqliteExperimentalWarning(traceHint), traceHint)
+
+  const user = await home()
+  await mkdir(join(user, '.matt-deck'))
+  await writeFile(join(user, '.matt-deck', 'deck.sqlite'), 'not a SQLite database')
+  await assert.rejects(
+    exec(process.execPath, [END_SESSION, 'exiting'], { env: { ...process.env, HOME: user } }),
+    (error: any) => {
+      assert.equal(error.code, 1)
+      assert.match(withoutSqliteExperimentalWarning(error.stderr), /not a database/)
+      return true
+    },
+  )
 })
 
 test('the CLI explains unconfigured and malformed projects and validates arguments before reading', async () => {

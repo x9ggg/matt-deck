@@ -22,7 +22,7 @@ claude plugin install matt-deck --marketplace x9ggg/matt-deck
 
 ### 前置条件
 
-- Node 22.18 或更高（23.x 需 23.6 或更高）。Deck 服务直接用 Node 运行 TypeScript 源码。
+- Node 22.18 或更高（23.x 需 23.6 或更高）。Deck 服务直接用 Node 运行 TypeScript 源码。本地开发与测试还需仓库根目录的开发依赖（`jsdom` 要求 Node 22.x 为 22.22.2+、24.x 为 24.15+ 或 26+；CI 覆盖 Node 22 / 24 / 26）。
 - **使用 GitHub Issues 作为 Task Source 时**：`gh` 已安装并已登录（`gh auth status`），且 Workspace 具备指向 GitHub 的 git remote。使用本地 Markdown 作为 Task Source 时，运行期不需要 `gh`、GitHub remote 或网络连接。
 - 首次通过 `claude plugin` 拉取插件源或从 GitHub 克隆本仓库时，本机需能访问 GitHub；安装完成后，本地 Markdown 项目可完全离线使用。
 
