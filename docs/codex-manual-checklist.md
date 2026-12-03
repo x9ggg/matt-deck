@@ -4,7 +4,7 @@ Deck 在 Codex 桌面应用上的有些行为，两个测试接缝（Deck 服务
 
 每一条是“做”和“应看到”（2.2、3.7 除外，它们只指向 1.5 里做过的地方）；一条里有几个“做”的，每个“做”后面都跟着它的“应看到”。一条“应看到”里，从 **要核对** 起到这条的末尾，都是还没有在真实的桌面应用里看到过的结果：照做之后写下实际看到的，不符时开 Task。排在标记前面的（整条没有标记的就是整条），是探针记录（`docs/research/probes`）或某张 Task 的关闭评论里已经看到过的，再走一遍是为了发现宿主升级后的变化，出处写在括号里。Pane 自己画的字（按钮、提示的措辞）以假宿主下的页面测试为准，install 和 uninstall 的输出与写出的文件不经过宿主，以 `tests/codex-install.test.ts` 为准，不标 **要核对**、不写出处（1.1、1.6 和第 10 节里的就是）；清单只在它们和宿主有关时才写出来。收拾和换回原样的步骤（第 5 节最后、第 9 节第一步、8.9、第 10 节最后几步、第 11 节），“应看到”只确认收拾好了，也不标、不写出处，第 11 节里宿主的信任记录除外。
 
-两次探针用的是桌面版 26.1117.41037，自带 `codex-cli 0.171.0-alpha.13`（规格 #64 的 Further Notes）；#68 用的是同一个桌面版（#68 的关闭评论）。每次走清单先记下桌面应用的版本、Deck 检出的提交号，再逐条写结果：成立、不成立（写看到了什么）、没做（写为什么）。
+两次探针用的是桌面版 26.1117.41037，自带 `codex-cli 0.171.0-alpha.13`（规格 #64 的 Further Notes）；#68 用的是同一个桌面版（#68 的关闭评论）。每次走清单先记下桌面应用的版本、Deck 检出的提交号，再逐条写结果：成立、不成立（写看到了什么）、没做（写为什么）。`v0.4.0` 托管分发、CI 矩阵与就地升级的独立手动验收清单位于文末第 12 节。
 
 ## 准备
 
@@ -280,3 +280,305 @@ Deck 在 Codex 桌面应用上的有些行为，两个测试接缝（Deck 服务
 
 - 做：删掉准备里新建、1.5 配置过的那个目录，它的 `.matt-deck/config.json` 跟着删掉。在桌面应用里归档各节新建的测试会话。走完之后，本机状态里测试项目大约留下十来个 Orphaned 的 Occupancy（各节登记过、会话已结束的），它们不会自己回到“可执行”，两个宿主的 Pane 会一直把它们显示在“进行中”里，标着 Orphaned：等归档的会话占用的也都标着 Orphaned（没写下结束记录的要过 3 分钟，之前动作只有“接管”），在 Codex 或 Claude Code 的 Pane 里对它们逐个点“释放”（见 8.5；第 10 节最后卸载了 Deck 的话，用 Claude Code 的）；也可以留着，只是之后在这个项目里它们一直占着“进行中”，不在“可执行”里。`implement` 触发之后，agent 在被停下之前可能已经在测试项目里动过东西：在 Configured Project 里运行 `git status`、`git branch`，在测试仓库里看有没有新开的 issue、分支或 PR，再决定要不要收拾。
 - 应看到：那个目录已不在；测试会话不在会话列表里；释放了的话，Pane 的“进行中”里不再有这些 Orphaned 的 Task；测试项目和测试仓库里没有留下不想要的改动。**要核对**：宿主把对这个新目录的信任记在哪里（1.5 第一次打开时信任的），删掉目录后那条记录留不留，没有记录看过；可以在 `~/.codex/config.toml` 里找带这个目录路径的那一段（如 `[projects."<路径>"]`），找到了、确认是它的话可以手工删掉。
+
+---
+
+## 12. v0.4.0 托管分发、CI 矩阵与就地升级验收清单
+
+对应 [ADR-0008](adr/0008-codex-managed-plugin-distribution.md)（GitHub Release 零依赖发布归档、`~/.matt-deck/plugin` 托管目录、`scripts/install-codex.sh` 一键安装、`codex.ts status`/`update`/`uninstall`）以及 GitHub Actions Node `22 / 24 / 26` CI 矩阵。本节可独立于第 1–11 节按顺序执行。
+
+> **安全边界（严格遵循 `AGENTS.md`）**
+> 1. **演练一律使用隔离 `HOME`**：第 12.2 与 12.3 节所有手工运行 `scripts/install-codex.sh`、`plugin/cli/codex.ts`、`plugin/cli/main.ts` 或 `plugin/server/main.ts` 的命令，必须绑定临时目录 `HOME="$(mktemp -d)"`，**绝不触碰**本机真实的 `~/.matt-deck`（尤其是 `~/.matt-deck/deck.sqlite`）、`~/.codex`、`~/.agents` 与 `~/.claude`。
+> 2. **真实宿主验证先记基线、只动测试项目**：第 12.4 节在真实 `ChatGPT.app` 与 Claude Code 中实测前，先记录当前 `codex.ts status` 与 `~/.codex/hooks.json` 的 SHA-256；演练仅使用测试用的 Configured Project，结束后释放测试 Occupancy 并按需恢复原配置。
+> 3. **只按精确 PID 停进程**：本节中手工启动的本机回环 mock HTTP 服务或任何 Deck 服务进程，退出时一律只执行 `kill "<pid>"`，**严禁**使用宽泛的 `pkill -f "server/main.ts"` 等模式，以免误杀其他会话或测试进程。
+> 4. **清理临时目录**：演练结束后删除所有 `mktemp -d` 建出的目录。
+
+### 12.1 远端 CI 矩阵（Node `22 / 24 / 26`）与必需门禁核对
+
+- **做**：
+  1. 在目标发版分支或 `main` 提交上核对 GitHub Actions `CI` workflow（`.github/workflows/ci.yml`）运行结果，并在本机跑完包含 Claude Code 插件测试的完整门禁：
+     ```sh
+     gh run list --workflow ci.yml --limit 5
+     gh run view <run-id>
+     npm run check && npm test
+     ```
+  2. 在 PR checks 或仓库分支保护规则中核对必需检查项名称。
+- **应看到**：
+  - `CI` 的三个 macOS 矩阵任务 `Node 22`、`Node 24`、`Node 26` 全部通过（各自完成 `npm ci`、`npm run check`、`node --test 'tests/*.test.ts'`）。
+  - 聚合门禁任务 `Type check & Node tests` 通过，且与 `Protect main` 分支保护规则要求的状态名一致。
+  - 本机 `npm run check && npm test`（覆盖类型检查、全部 Node 测试、私有路径规则与 `claude plugin test plugin`）全部通过。
+
+### 12.2 Release 归档（`matt-deck-plugin-v<version>.tar.gz` + `SHA256SUMS`）校验与裸副本验证
+
+- **做**：
+  1. 在仓库根目录执行发版前本机打包预演（场景 A），或发版后直接下载已发布的 GitHub Release 资产（场景 B）：
+     ```sh
+     STAGE_ROOT="$(mktemp -d)"
+     STAGE_DIST="$STAGE_ROOT/dist"
+     mkdir -p "$STAGE_DIST"
+     RELEASE_TAG="v0.4.0"
+
+     # 场景 A（发版前，当前检出的三处版本号已对齐 0.4.0）：本机打包并执行内置 --verify
+     node scripts/package-plugin.ts --out "$STAGE_DIST" --tag "$RELEASE_TAG" --verify
+
+     # 场景 B（发版后，替代上面一行）：直接从 GitHub Release 下载两个资产
+     # gh release download "$RELEASE_TAG" --dir "$STAGE_DIST" \
+     #   -p "matt-deck-plugin-${RELEASE_TAG}.tar.gz" -p "SHA256SUMS"
+     ```
+  2. 核对 `SHA256SUMS`、归档条目卫生，并在仓库外独立目录 + 隔离 `HOME` 下运行裸副本冒烟：
+     ```sh
+     ARCHIVE="matt-deck-plugin-${RELEASE_TAG}.tar.gz"
+     (cd "$STAGE_DIST" && shasum -a 256 -c SHA256SUMS)
+     cat "$STAGE_DIST/SHA256SUMS"
+
+     # 校验仅含普通文件与目录（- / d），不含符号链接、硬链接、node_modules、.git、._* 或测试文件
+     tar -tvzf "$STAGE_DIST/$ARCHIVE" | awk 'substr($1,1,1) != "-" && substr($1,1,1) != "d" { print; err=1 } END { exit err }'
+     tar -tzf "$STAGE_DIST/$ARCHIVE" | grep -E '(^|/)(node_modules|\.git|tests|__tests__|\.DS_Store|\._[^/]+)(/|$)|\.(test|spec)\.[^./]+$' \
+       && echo "FAIL: forbidden entry" || echo "OK: archive entries clean"
+
+     # 解压到独立目录，在无仓库外层 node_modules 的隔离 HOME 中执行只读冒烟
+     EXTRACT_DIR="$STAGE_ROOT/extract"
+     ISO_HOME="$STAGE_ROOT/home"
+     EMPTY_WS="$STAGE_ROOT/workspace"
+     mkdir -p "$EXTRACT_DIR" "$ISO_HOME" "$EMPTY_WS"
+     tar -xzf "$STAGE_DIST/$ARCHIVE" -C "$EXTRACT_DIR"
+     BARE_PLUGIN="$EXTRACT_DIR/matt-deck-plugin"
+
+     HOME="$ISO_HOME" node "$BARE_PLUGIN/cli/codex.ts" status ; echo "status_exit=$?"
+     (cd "$EMPTY_WS" && HOME="$ISO_HOME" node "$BARE_PLUGIN/cli/main.ts") ; echo "inspect_exit=$?"
+     ls -la "$ISO_HOME"
+
+     rm -rf "$STAGE_ROOT"
+     ```
+- **应看到**：
+  - `plugin/.claude-plugin/plugin.json`、`plugin/server/main.ts`（`serverInfo.version`）、`plugin/codex/pane.html`（`appInfo.version`）与 Release 标签 `v<version>` 四处完全一致；若走场景 B，另确认 GitHub Actions `Release` workflow（`.github/workflows/release.yml`）已成功上传且仅含 `matt-deck-plugin-v<version>.tar.gz` 与 `SHA256SUMS` 两个资产。
+  - `shasum -a 256 -c SHA256SUMS` 输出 `matt-deck-plugin-v<version>.tar.gz: OK` 且退出码为 `0`；`SHA256SUMS` 仅含一行标准两空格格式记录。
+  - `tar` 审计显示唯一顶层目录 `matt-deck-plugin/`，全部条目为普通文件或目录，无 `node_modules`、`.git`、测试文件、符号链接或本机私有路径。
+  - 裸副本下 `cli/codex.ts status` 退出码为 `1`（`安装模式：unregistered`，`原因码：unregistered`），`cli/main.ts` 退出码为 `1`（输出合法 JSON `"configured": false`），且 `$ISO_HOME` 中**未创建** `.matt-deck` 或 `deck.sqlite`。
+
+### 12.3 隔离 `HOME=$(mktemp -d)` 生命周期演练（一键安装 → `status` → `update` 零宿主写入 → `uninstall`）
+
+> 全程在临时目录 `$ISO_HOME` 中进行，**绝不触碰**本机真实 `~`。下面提供发版前可用的本机回环 mock HTTP 演练（方式 A）与发版后直连 GitHub Release 的演练（方式 B）。
+
+- **做（方式 A：本机回环 mock HTTP 演练 `v0.3.9` → `v0.4.0` 完整升级链路）**：
+  1. 在仓库根目录构建两版临时归档并启动本机 `127.0.0.1` mock HTTP 服务（记下精确 `$MOCK_PID`）：
+     ```sh
+     REHEARSE_ROOT="$(mktemp -d)"
+     ISO_HOME="$REHEARSE_ROOT/home"
+     DIST_OLD="$REHEARSE_ROOT/dist-old"
+     DIST_NEW="$REHEARSE_ROOT/dist-new"
+     SRC_OLD="$REHEARSE_ROOT/plugin-old"
+     SRC_NEW="$REHEARSE_ROOT/plugin-new"
+     MOCK_PORT_FILE="$REHEARSE_ROOT/mock.port"
+     mkdir -p "$ISO_HOME" "$DIST_OLD" "$DIST_NEW"
+
+     cp -R plugin "$SRC_OLD"
+     cp -R plugin "$SRC_NEW"
+     REHEARSE_SRC_OLD="$SRC_OLD" REHEARSE_SRC_NEW="$SRC_NEW" node --input-type=module -e '
+       import fs from "node:fs";
+       import path from "node:path";
+       const stamp = (dir, ver) => {
+         const mf = path.join(dir, ".claude-plugin", "plugin.json");
+         const j = JSON.parse(fs.readFileSync(mf, "utf8"));
+         j.version = ver;
+         fs.writeFileSync(mf, JSON.stringify(j, null, 2) + "\n");
+         const sv = path.join(dir, "server", "main.ts");
+         fs.writeFileSync(sv, fs.readFileSync(sv, "utf8").replace(/(\bserverInfo\s*:\s*\{[^{}]*?\bversion\s*:\s*)(["\x27])[^"\x27]+\2/, (_, p, q) => p + q + ver + q));
+         const pn = path.join(dir, "codex", "pane.html");
+         fs.writeFileSync(pn, fs.readFileSync(pn, "utf8").replace(/(\bappInfo\s*:\s*\{[^{}]*?\bversion\s*:\s*)(["\x27])[^"\x27]+\2/, (_, p, q) => p + q + ver + q));
+       };
+       stamp(process.env.REHEARSE_SRC_OLD, "0.3.9");
+       stamp(process.env.REHEARSE_SRC_NEW, "0.4.0");
+     '
+
+     SRC_OLD="$SRC_OLD" DIST_OLD="$DIST_OLD" SRC_NEW="$SRC_NEW" DIST_NEW="$DIST_NEW" \
+     node --input-type=module -e '
+       import { packagePlugin } from "./scripts/package-plugin.ts";
+       await packagePlugin({ pluginDir: process.env.SRC_OLD, outDir: process.env.DIST_OLD, tag: "v0.3.9", verify: false });
+       await packagePlugin({ pluginDir: process.env.SRC_NEW, outDir: process.env.DIST_NEW, tag: "v0.4.0", verify: false });
+     '
+
+     REHEARSE_DIST_OLD="$DIST_OLD" REHEARSE_DIST_NEW="$DIST_NEW" MOCK_PORT_FILE="$MOCK_PORT_FILE" \
+     node --input-type=module -e '
+       import http from "node:http";
+       import fs from "node:fs";
+       import path from "node:path";
+       const dirs = { "0.3.9": process.env.REHEARSE_DIST_OLD, "0.4.0": process.env.REHEARSE_DIST_NEW };
+       const server = http.createServer((req, res) => {
+         if (req.url === "/releases/latest") {
+           res.writeHead(302, { Location: "/releases/tag/v0.4.0" });
+           return res.end();
+         }
+         const m = /^\/releases\/download\/v(0\.3\.9|0\.4\.0)\/(matt-deck-plugin-v\1\.tar\.gz|SHA256SUMS)$/.exec(req.url || "");
+         if (m) {
+           res.writeHead(200);
+           return res.end(fs.readFileSync(path.join(dirs[m[1]], m[2])));
+         }
+         res.writeHead(404);
+         res.end("not found");
+       });
+       server.listen(0, "127.0.0.1", () => {
+         fs.writeFileSync(process.env.MOCK_PORT_FILE, String(server.address().port));
+       });
+     ' &
+     MOCK_PID=$!
+     for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$MOCK_PORT_FILE" ] && break; sleep 0.2; done
+     MOCK_BASE="http://127.0.0.1:$(cat "$MOCK_PORT_FILE")"
+     echo "MOCK_PID=$MOCK_PID MOCK_BASE=$MOCK_BASE"
+     ```
+  2. 依次验证一键安装（钉选 `v0.3.9`）、`status`、升级前 `shasum -a 256` 快照、`update` 升至 `v0.4.0` 与幂等复跑、零宿主写入比对、手动检出护栏、`uninstall` 与收尾清理：
+     ```sh
+     # 1) 一键安装旧版 v0.3.9（隔离 HOME，清除代理变量直连本机回环）
+     env -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy -u ALL_PROXY -u all_proxy \
+       HOME="$ISO_HOME" NO_PROXY=127.0.0.1,localhost,::1 \
+       MATT_DECK_RELEASE_BASE_URL="$MOCK_BASE" MATT_DECK_VERSION="v0.3.9" \
+       sh scripts/install-codex.sh
+
+     # 2) 只读 status 检查（应退出码 0，managed，v0.3.9）
+     HOME="$ISO_HOME" node "$ISO_HOME/.matt-deck/plugin/cli/codex.ts" status ; echo "status_before_exit=$?"
+
+     # 3) 放入占位 deck.sqlite，并记录升级前宿主文件与状态文件的 SHA-256
+     printf 'sentinel-sqlite-state\n' > "$ISO_HOME/.matt-deck/deck.sqlite"
+     shasum -a 256 \
+       "$ISO_HOME/.codex/hooks.json" \
+       "$ISO_HOME/.codex/config.toml" \
+       "$ISO_HOME/.agents/skills/matt-deck-configure/SKILL.md" \
+       "$ISO_HOME/.agents/skills/matt-deck-configure/agents/openai.yaml" \
+       "$ISO_HOME/.matt-deck/deck.sqlite" > "$REHEARSE_ROOT/before.sha256"
+
+     # 4) 执行就地原子升级到 latest（v0.4.0），再复跑一次确认已是最新零下载
+     env -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy -u ALL_PROXY -u all_proxy \
+       HOME="$ISO_HOME" NO_PROXY=127.0.0.1,localhost,::1 \
+       MATT_DECK_RELEASE_BASE_URL="$MOCK_BASE" \
+       node "$ISO_HOME/.matt-deck/plugin/cli/codex.ts" update
+     env -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy -u ALL_PROXY -u all_proxy \
+       HOME="$ISO_HOME" NO_PROXY=127.0.0.1,localhost,::1 \
+       MATT_DECK_RELEASE_BASE_URL="$MOCK_BASE" \
+       node "$ISO_HOME/.matt-deck/plugin/cli/codex.ts" update
+
+     # 5) 验证 hooks.json 等全部宿主文件与 deck.sqlite 逐字节未改动，且无锁/备份残留
+     shasum -a 256 -c "$REHEARSE_ROOT/before.sha256"
+     HOME="$ISO_HOME" node "$ISO_HOME/.matt-deck/plugin/cli/codex.ts" status ; echo "status_after_exit=$?"
+     ls -la "$ISO_HOME/.matt-deck"
+
+     # 6) 验证从手动源码检出调用 update 在联网前即被拒（退出码 1）
+     HOME="$ISO_HOME" node plugin/cli/codex.ts update ; echo "manual_update_exit=$?"
+
+     # 7) 验证 uninstall 保留 ~/.matt-deck/plugin 且不触碰 deck.sqlite
+     HOME="$ISO_HOME" node "$ISO_HOME/.matt-deck/plugin/cli/codex.ts" uninstall
+     test -d "$ISO_HOME/.matt-deck/plugin" && echo "OK: managed plugin preserved"
+     shasum -a 256 "$ISO_HOME/.matt-deck/deck.sqlite"
+     HOME="$ISO_HOME" node "$ISO_HOME/.matt-deck/plugin/cli/codex.ts" status ; echo "status_after_uninstall_exit=$?"
+
+     # 8) 仅按精确 PID 停止 mock HTTP 服务，再删除临时目录
+     kill "$MOCK_PID" 2>/dev/null || true
+     wait "$MOCK_PID" 2>/dev/null || true
+     rm -rf "$REHEARSE_ROOT"
+     ```
+- **做（方式 B：发版后基于真实 GitHub Release 的隔离 `HOME` 演练）**：
+  ```sh
+  ISO_HOME="$(mktemp -d)"
+  curl -fsSL https://raw.githubusercontent.com/x9ggg/matt-deck/main/scripts/install-codex.sh | HOME="$ISO_HOME" sh
+  HOME="$ISO_HOME" node "$ISO_HOME/.matt-deck/plugin/cli/codex.ts" status ; echo "status_exit=$?"
+  printf 'sentinel-sqlite-state\n' > "$ISO_HOME/.matt-deck/deck.sqlite"
+  shasum -a 256 \
+    "$ISO_HOME/.codex/hooks.json" \
+    "$ISO_HOME/.codex/config.toml" \
+    "$ISO_HOME/.agents/skills/matt-deck-configure/SKILL.md" \
+    "$ISO_HOME/.agents/skills/matt-deck-configure/agents/openai.yaml" \
+    "$ISO_HOME/.matt-deck/deck.sqlite" > "$ISO_HOME/before.sha256"
+  # 若代理环境使用 HTTPS_PROXY，可附加 NODE_USE_ENV_PROXY=1；已有两版 Release 时可先钉选旧版再 update 升级
+  HOME="$ISO_HOME" node "$ISO_HOME/.matt-deck/plugin/cli/codex.ts" update
+  shasum -a 256 -c "$ISO_HOME/before.sha256"
+  HOME="$ISO_HOME" node "$ISO_HOME/.matt-deck/plugin/cli/codex.ts" uninstall
+  test -d "$ISO_HOME/.matt-deck/plugin" && echo "OK: managed plugin preserved"
+  HOME="$ISO_HOME" node "$ISO_HOME/.matt-deck/plugin/cli/codex.ts" status ; echo "after_uninstall_exit=$?"
+  rm -rf "$ISO_HOME"
+  ```
+- **应看到**：
+  - 一键安装两步均成功（步骤 1/2 部署到 `$ISO_HOME/.matt-deck/plugin`，步骤 2/2 完成 Codex 注册、配置技能与钩子写入）。
+  - 安装后 `status` 退出码 `0`、`安装模式：managed`、`原因码：none`，显示对应版本且末尾包含宿主运行态说明。
+  - `update` 升级成功并提示无需重新信任钩子；再次运行输出 `已是最新版本 v0.4.0，无需更新。` 并以退出码 `0` 结束；`shasum -a 256 -c` 核验 `hooks.json`、`config.toml`、`SKILL.md`、`agents/openai.yaml` 与 `deck.sqlite` 全部 `OK`（**逐字节未改动**）；`$ISO_HOME/.matt-deck` 下无 `.plugin.lock`、`.plugin.prev` 或 `.plugin.staging.*` 残留；`status` 退出码 `0` 并显示新版本。
+  - 手动源码检出调用 `update` 退出码 `1`，联网前即拒绝并给出 `git pull` + `install` 指引。
+  - `uninstall` 退出码 `0`，移除 `[mcp_servers.matt_deck]`、Deck 生成的配置技能/策略与 Deck 钩子，输出明确提示托管副本保留在 `$ISO_HOME/.matt-deck/plugin` 且不影响 `deck.sqlite`；托管副本仍在、`deck.sqlite` 校验和不变；随后 `status` 退出码 `1`，显示 `状态：未注册（托管副本已保留）`、`安装模式：unregistered`、`原因码：unregistered`。
+
+### 12.4 真实 Codex 桌面应用（`ChatGPT.app`）托管安装、就地升级与零回归验证
+
+- **准备与基线记录**：
+  1. 退出 `ChatGPT.app`，记录环境基线与当前安装快照（只读）：
+     ```sh
+     defaults read /Applications/ChatGPT.app/Contents/Info.plist CFBundleShortVersionString
+     defaults read /Applications/ChatGPT.app/Contents/Info.plist CFBundleVersion
+     codex --version
+     claude --version
+     node -v
+     node ~/.matt-deck/plugin/cli/codex.ts status 2>/dev/null || true
+     test -f ~/.codex/hooks.json && shasum -a 256 ~/.codex/hooks.json
+     ```
+  2. 备好一个 GitHub Issues Configured Project 与一个本地 Markdown Configured Project（可按 `docs/local-markdown-manual-checklist.md` 第 0.2 节建在 `mktemp -d` 下的临时本地仓库）。
+
+- **12.4.1 托管模式一键安装与首次运行**
+  - **做**：
+    1. 执行免 `git clone` 一键安装（若要顺带实测两个真实 Release 间的就地升级，可先用 `MATT_DECK_VERSION=v<旧版本>` 安装，再到 12.4.2 升至最新；否则直接安装目标发布版）：
+       ```sh
+       curl -fsSL https://raw.githubusercontent.com/x9ggg/matt-deck/main/scripts/install-codex.sh | sh
+       node ~/.matt-deck/plugin/cli/codex.ts status
+       ```
+    2. 如本机此前未在同一位置信任过 Deck 钩子，在终端运行一次 `codex` 并在 Hooks need review 中信任 Deck 的 `UserPromptSubmit` 钩子；随后打开 `ChatGPT.app`。
+    3. 在 Configured Project 新建 Session，发一条普通消息，从标签页菜单打开 Matt Deck，再对“可执行”分组里的一个 Task 预填并发送 `$implement`（触发后停下回合），刷新 Pane；并在项目目录运行托管路径命令行排查 `node ~/.matt-deck/plugin/cli/main.ts`。
+  - **应看到**：
+    - `codex.ts status` 退出码 `0`（`安装模式：managed`、`原因码：none`）。
+    - `ChatGPT.app` 能正常打开 Matt Deck Pane 且无橙色“钩子未生效”提示；`$implement` 正常登记 Occupancy 为“进行中 · 本 Session”；`node ~/.matt-deck/plugin/cli/main.ts` 正常输出 JSON。
+
+- **12.4.2 就地升级（`update`）后免重新信任钩子并加载新版**
+  - **做**：
+    1. 记录升级前 `~/.codex/hooks.json` 与 `~/.codex/config.toml` 的 SHA-256，执行 `update`，再次核对 SHA-256 与 `status`：
+       ```sh
+       shasum -a 256 ~/.codex/hooks.json ~/.codex/config.toml
+       node ~/.matt-deck/plugin/cli/codex.ts update
+       shasum -a 256 ~/.codex/hooks.json ~/.codex/config.toml
+       node ~/.matt-deck/plugin/cli/codex.ts status
+       ```
+       （注：代理环境需经 `HTTPS_PROXY` 访问时在 Node 22.21+/24.5+/26+ 附加 `NODE_USE_ENV_PROXY=1`；若只有单个已发布 Release，可用 `--version` 在两个可用标签间验证，或结合 12.3 的本地 mock 升级并在真实环境验证 `update` 零写入与幂等。）
+    2. **不要**进终端运行 `codex` 重新信任钩子；直接退出并重新打开 `ChatGPT.app`。
+    3. 在 Configured Project 的 Session 中打开 Matt Deck 标签页，确认新版已加载；再对“可执行”分组里的另一个 Task 发送 `$implement`（触发后停下回合），在 Pane 点“刷新”。
+  - **应看到**：
+    - `hooks.json` 与 `config.toml` 的 SHA-256 在 `update` 前后**逐字节完全一致**，`codex.ts status` 退出码 `0` 并显示升级后的目标版本，既有 `~/.matt-deck/deck.sqlite` 状态无损。
+    - **要核对**：不经终端重新信任钩子、仅重启 `ChatGPT.app` 后，桌面应用加载新版 Deck 服务与 Pane 页面，Pane 顶部不出现橙色“钩子未生效”提示，新发出的 `$implement` 照常触发钩子并登记 Occupancy；另在终端运行一次 `codex` 也不会要求重新审查 Deck 钩子。
+
+- **12.4.3 Claude Code 与双 Task Source 零回归**
+  - **做**：
+    1. 在 **GitHub Issues Configured Project** 中分别打开 Claude Code Pane 与 Codex 标签页 Pane，核对任务列表、`#<编号>`、详情页“在 GitHub 打开”、执行与跨宿主 Occupancy 同步；在项目目录运行 `node ~/.matt-deck/plugin/cli/main.ts`。
+    2. 在 **本地 Markdown Configured Project** 中分别打开 Claude Code Pane 与 Codex 标签页 Pane，核对 `<feature>/<NN>` Task Key、详情页 Workspace 相对路径（无“在 GitHub 打开”）、`/implement` 与 `$implement` 登记 Occupancy 及跨宿主可见性；在项目目录运行 `node ~/.matt-deck/plugin/cli/main.ts`。
+  - **应看到**：
+    - Claude Code 插件运行、Pane 展示、`/implement` 钩子与 `deck_report` 无回归。
+    - GitHub Issues 与本地 Markdown 两种 Task Source 在双宿主及托管 CLI 排查下均正常，双宿主经同一份 `~/.matt-deck/deck.sqlite` 共享 Occupancy 无异常。
+
+- **12.4.4 验收后清理与恢复**
+  - **做**：
+    1. 在测试项目的 Pane 中释放本节登记的测试 Occupancy，归档或删除临时测试会话，清理临时测试仓库。
+    2. 若日常使用本地源码检出开发，运行 `node <平常的检出>/plugin/cli/codex.ts install` 切回手动检出并重启 `ChatGPT.app`（`hooks.json` 已有 Deck 钩子时不改写，不影响信任）；如不再保留托管副本，可手动单独删除 `~/.matt-deck/plugin`（绝不删除 `~/.matt-deck/deck.sqlite`）。
+  - **应看到**：`codex.ts status` 返回期望模式（`managed` 或 `manual`，退出码 `0`），真实 `~/.matt-deck/deck.sqlite` 未丢失既有数据，无临时目录或后台 mock 进程残留。
+
+### 12.5 `v0.4.0` 验收记录模板（直接复制填写）
+
+```markdown
+已完成 `v0.4.0`（Codex 托管分发与 CI 矩阵）手动验收（对照 `docs/codex-manual-checklist.md` 第 12 节）。
+
+- Release 标签 / 提交号：`v0.4.0` / `<sha>`
+- Node 版本（本机）：`<版本>`
+- Codex 桌面应用版本：`ChatGPT.app <版本号> (<构建号>)`
+- `codex-cli` 版本：`<版本>`
+- Claude Code 版本：`<版本>`
+- 测试日期：`<YYYY-MM-DD>`
+
+| 节号 | 验收项 | 结果 | 实测说明 / 证据 |
+| --- | --- | --- | --- |
+| 12.1 | 远端 CI Node `22 / 24 / 26` + `Type check & Node tests` 门禁 + 本机 `npm test` | 成立 / 不成立 / 没做 | |
+| 12.2 | Release 归档 `SHA256SUMS`、条目卫生与独立裸副本冒烟 | 成立 / 不成立 / 没做 | |
+| 12.3 | 隔离 `HOME=$(mktemp -d)` 一键安装、`status`、`update`（`hooks.json` 逐字节不变）与 `uninstall`（保留托管副本与 `deck.sqlite`） | 成立 / 不成立 / 没做 | |
+| 12.4.1 | 真实 `ChatGPT.app` 托管一键安装、Pane 打开与 `$implement` 登记 Occupancy | 成立 / 不成立 / 没做 | |
+| 12.4.2 | 真实 `ChatGPT.app` 就地 `update` 免重信钩子、重启加载新版且 `$implement` 照常登记 | 成立 / 不成立 / 没做 | |
+| 12.4.3 | Claude Code 与 GitHub Issues / 本地 Markdown 双 Task Source 零回归 | 成立 / 不成立 / 没做 | |
+| 12.4.4 | 测试 Occupancy 释放、临时目录与 mock PID 清理、本机环境恢复 | 成立 / 不成立 / 没做 | |
+```

@@ -24,7 +24,9 @@ claude plugin install matt-deck --marketplace x9ggg/matt-deck
 
 - Node 22.18 或更高（23.x 需 23.6 或更高）。Deck 服务直接用 Node 运行 TypeScript 源码。本地开发与测试还需仓库根目录的开发依赖（`jsdom` 要求 Node 22.x 为 22.22.2+、24.x 为 24.15+ 或 26+；CI 覆盖 Node 22 / 24 / 26）。
 - **使用 GitHub Issues 作为 Task Source 时**：`gh` 已安装并已登录（`gh auth status`），且 Workspace 具备指向 GitHub 的 git remote。使用本地 Markdown 作为 Task Source 时，运行期不需要 `gh`、GitHub remote 或网络连接。
-- 首次通过 `claude plugin` 拉取插件源或从 GitHub 克隆本仓库时，本机需能访问 GitHub；安装完成后，本地 Markdown 项目可完全离线使用。
+- 首次通过 `claude plugin` 拉取插件源、从 GitHub 克隆本仓库，或使用 Codex 一键安装脚本与 `codex.ts update` 时，本机需能访问 GitHub（安装完成后，本地 Markdown 项目可完全离线使用）：
+  - Codex 一键安装脚本（`scripts/install-codex.sh`）依赖系统自带的 `curl`、`tar`、`awk` 与 `shasum`（或 `sha256sum`），通过 `curl` 下载并**自动遵循** `HTTPS_PROXY`、`ALL_PROXY` 等代理环境变量。
+  - `codex.ts update` 使用 Node 内置 `fetch`（需系统有 `tar`），在代理环境下需在 Node 22.21+ / 24.5+ / 26+ 设置 `NODE_USE_ENV_PROXY=1` 才会读取 `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`，且不支持 `ALL_PROXY`（如 SOCKS5）；使用 `ALL_PROXY` 时可直接重跑一键安装脚本完成升级。
 
 ## 首次配置一个项目
 
@@ -136,35 +138,56 @@ Codex 桌面应用（`ChatGPT.app`）里，Pane 在 Codex 的标签页里打开�
 
 ### 安装
 
-安装每个用户做一次。取一份本仓库的检出，运行：
+安装每个用户做一次。推荐使用免 `git clone` 的一键安装（架构决策见 [ADR-0008](docs/adr/0008-codex-managed-plugin-distribution.md)）：
 
 ```sh
-git clone https://github.com/x9ggg/matt-deck.git
-node matt-deck/plugin/cli/codex.ts install
+curl -fsSL https://raw.githubusercontent.com/x9ggg/matt-deck/main/scripts/install-codex.sh | sh
 ```
 
-它最多改四个用户全局的文件（Deck 的钩子已经在 `hooks.json` 里时不改它），另在改 `hooks.json` 之前写一份它的备份（见下面第四项），每改一个都在输出里说一句；真把钩子写进 `hooks.json` 时，还会忘掉本机状态里记下的钩子调用（见下面“钩子未生效的提示”）：
+脚本分两步执行，不需要克隆仓库、`npm install` 或构建：
 
-- `~/.codex/config.toml`：追加 `[mcp_servers.matt_deck]`，把 Deck 服务注册进 Codex，原有内容保留。注册写的是运行 install 的那个 `node` 的绝对路径，和这份检出里 `plugin/server/main.ts` 的路径。`node` 写哪个路径，看 `PATH`：
+1. **下载校验并原子部署托管副本**：请求 `/releases/latest` 的重定向解析最新 Release 标签（不触碰 GitHub REST API 速率限制），从固定标签地址下载 `matt-deck-plugin-v<version>.tar.gz` 与 `SHA256SUMS`，核验整包 SHA-256、归档条目完整性（仅允许 `matt-deck-plugin/` 下的普通文件与目录，拒绝符号链接、硬链接、路径穿越、`node_modules` 与测试文件）及 `plugin.json`、`server/main.ts`、`codex/pane.html` 三处版本号一致，再在目录锁 `~/.matt-deck/.plugin.lock` 保护下原子部署到 `~/.matt-deck/plugin`（写入托管归属标记 `.matt-deck-managed`，支持失败回滚与跨入口崩溃恢复）。`~/.matt-deck/plugin` 仅存放只读托管副本，与本机状态 `~/.matt-deck/deck.sqlite` 彻底分离（请勿在 `~/.matt-deck/plugin` 内保存私人文件，升级会整树替换该目录）。
+2. **接入 Codex 宿主**：释放目录锁后运行 `node ~/.matt-deck/plugin/cli/codex.ts install`。若步骤 1/2 已部署成功但步骤 2/2 失败（例如 `~/.codex/config.toml` 不可写或存在手写注册写法），脚本会分步报告结果，修复原因后直接重跑 `node ~/.matt-deck/plugin/cli/codex.ts install` 即可。
+
+脚本通过 `curl` 请求，自动遵循 `HTTPS_PROXY` / `ALL_PROXY`；可用 `MATT_DECK_VERSION` 显式钉选版本（支持 `v<semver>` 或 `<semver>`），也可用 `MATT_DECK_RELEASE_BASE_URL` 覆盖发布源基址（默认 `https://github.com/x9ggg/matt-deck`，除本机回环测试外拒绝非 HTTPS）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/x9ggg/matt-deck/main/scripts/install-codex.sh | MATT_DECK_VERSION=v0.4.0 sh
+```
+
+`codex.ts install` 最多改四个用户全局的文件（Deck 的钩子已经在 `hooks.json` 里时不改它），另在改 `hooks.json` 之前写一份它的备份（见下面第四项），每改一个都在输出里说一句；真把钩子写进 `hooks.json` 时，还会忘掉本机状态里记下的钩子调用（见下面“钩子未生效的提示”）：
+
+- `~/.codex/config.toml`：追加 `[mcp_servers.matt_deck]`，把 Deck 服务注册进 Codex，原有内容保留。注册写的是运行 install 的那个 `node` 的绝对路径，和当前这一份插件里 `server/main.ts` 的路径（托管安装为 `~/.matt-deck/plugin/server/main.ts`，源码检出为 `<检出>/plugin/server/main.ts`）。`node` 写哪个路径，看 `PATH`：
   - 写的是 `PATH` 里第一个绝对路径的、解开链接后就是这个 `node` 的条目，通常是指向它的链接，例如 Homebrew 的 `bin` 目录里的那个。
   - 真实路径所在的目录排在链接前面时，第一个这样的条目就是真实路径，写的是真实路径。
   - `PATH` 里没有哪个绝对路径的条目解开链接后是它时，也写真实路径，即 `process.execPath`。
   - fnm 这类版本管理器给每个 shell 一个 `PATH` 目录、经一个目录链接指到版本目录时，写的是经过这个目录链接的路径。
 
   install 的输出里“注册里的 node 是 …”那一句写明是哪个路径，和 `config.toml` 里的 `command` 一字不差。
-- `~/.agents/skills/matt-deck-configure/SKILL.md`：生成配置技能 `matt-deck-configure`，内容只有一句，让 agent 照这份检出里的配置技能做。这个位置已有一份不是 Deck 生成的同名技能时，install 什么都不改，以退出码 1 结束。它带一行 Deck 的标记，Deck 认出它是自己生成的，Skill Source 里有它时也不把它当成 Skill Source 的技能：Pane 的技能列表里没有它，`deck_skills` 不列，`deck_skill` 说没有这个技能，两个宿主都一样（#87）。
+- `~/.agents/skills/matt-deck-configure/SKILL.md`：生成配置技能 `matt-deck-configure`，内容只有一句，让 agent 照当前这一份插件里的配置技能（`skills/configure/SKILL.md`）做。这个位置已有一份不是 Deck 生成的同名技能时，install 什么都不改，以退出码 1 结束。它带一行 Deck 的标记，Deck 认出它是自己生成的，Skill Source 里有它时也不把它当成 Skill Source 的技能：Pane 的技能列表里没有它，`deck_skills` 不列，`deck_skill` 说没有这个技能，两个宿主都一样（#87）。
 - `~/.agents/skills/matt-deck-configure/agents/openai.yaml`：写上 `policy.allow_implicit_invocation: false`，Codex 只在你发 `$matt-deck-configure` 时用配置技能，不自己挑它来用；Codex 不认技能文件里的 `disable-model-invocation`。这里已有一份不是 Deck 写的（没有 Deck 那行注释）时，install 不改它，照常装好别的，在输出里说一句；这时 Codex 照那份文件决定什么时候用这个技能。早先装过、这里还没有这份文件的，重跑一次 install 就补上。
 - `~/.codex/hooks.json`：在 `UserPromptSubmit` 上加 Deck 的钩子，排在原有的钩子后面。改之前把原文件备份成 `~/.codex/hooks.json.before-matt-deck`，权限不比原文件宽；原来没有这个文件就不备份。
 
 注册是用户全局的，Matt Deck 的入口出现在这个用户的所有项目里；在未配置的项目里打开，Pane 只提示此项目未配置。项目自己的 `.codex/config.toml` 不能用来注册，见 [ADR-0006](docs/adr/0006-codex-via-mcp-app-thread-tab.md)。
 
-再运行一次 install，注册和配置技能重写一遍，已经在的钩子不动。下面几种情况要重跑：
+再运行一次 `install`（托管模式为 `node ~/.matt-deck/plugin/cli/codex.ts install`），注册和配置技能重写一遍，已经在的钩子不动。托管模式的日常升级直接用下面“升级（`update`）”一节，不需要重跑 `install`；下面几种情况仍要重跑 `install`：
 
-- 这份检出挪了位置或更新了。注册和配置技能指向的是运行 install 的那一份，输出里“注册和配置技能指向的是 …”那一句写明是哪一份。
+- 手动源码检出挪了位置或更新了，或者要在托管副本与手动检出之间切换全局注册。注册和配置技能指向的是运行 install 的那一份，输出里“注册和配置技能指向的是 …”那一句写明是哪一份。
 - 注册里的 `node` 路径没了，例如用 nvm 这类版本管理器装的 node 换了版本，或者注册经过的是 fnm 这类每个 shell 一份的目录链接、这个链接被清掉了。这时 Codex 起不来 Deck 服务，Pane 打不开。
-- 早先装过、`~/.agents/skills` 里还没有 `matt-deck-configure` 的。
+- 早先装过、`~/.agents/skills` 里还没有 `matt-deck-configure`（或 `agents/openai.yaml`）的，或一键安装步骤 2/2 失败并修好原因后。
 
 更新 Deck 之后还要重启桌面应用：宿主在一次运行里缓存 Pane 的页面，不重启拿到的仍是旧的。
+
+#### 从源码检出安装（开发或离线环境）
+
+在开发修改或离线环境里，仍可直接从源码检出安装（作为一等路径长期保留，与托管目录 `~/.matt-deck/plugin` 相互独立）：
+
+```sh
+git clone https://github.com/x9ggg/matt-deck.git
+node matt-deck/plugin/cli/codex.ts install
+```
+
+手动检出更新时，在仓库内执行 `git pull` 后重新运行 `node matt-deck/plugin/cli/codex.ts install`，再重启 Codex 桌面应用。
 
 ### 信任钩子，再重启
 
@@ -202,11 +225,51 @@ Codex 在自己的技能目录（`~/.agents/skills`、`~/.codex/skills`，以及
 - **卸载再装之后又出现**：install 把钩子写回去时提示通常会重新出现（那时本机状态正被写着、install 忘不掉之前收到的调用的话，就不出现），要在任一已配置的项目里发一条消息才消失，哪怕 Codex 的信任记录还认。
 - **钩子没跑时提示也可能不在**：你手改了 `hooks.json` 让 Deck 的钩子换了位置，或在桌面应用开着时卸载再装，提示都可能不出现，而钩子可能要重新信任才跑。这两种情况照上面重新信任一次。
 
+### 升级（`update`）
+
+托管安装原地升级到最新 Release：
+
+```sh
+node ~/.matt-deck/plugin/cli/codex.ts update
+```
+
+也可通过 `--version v<version>`（或环境变量 `MATT_DECK_VERSION`，命令行参数优先）显式钉选目标版本：
+
+```sh
+node ~/.matt-deck/plugin/cli/codex.ts update --version v0.4.0
+```
+
+- **零宿主写入，无需重新信任钩子**：`update` 只原子替换 `~/.matt-deck/plugin`，绝不写入 `~/.codex/config.toml`、`~/.codex/hooks.json`（及备份）、`~/.agents/skills/matt-deck-configure`（及 `agents/openai.yaml`）或 `~/.matt-deck/deck.sqlite`，也不忘掉已记下的钩子调用。因托管路径固定且 `hooks.json` 逐字节未改动，原有钩子信任保持有效，升级后直接**重启 Codex 桌面应用**即可加载新版 Deck 服务与 Pane 页面。
+- **校验、原子切换与回滚**：若当前已是目标版本，输出 `已是最新版本 v<version>，无需更新。` 并以退出码 `0` 结束（零下载、零写入）。需要升级时，先下载目标版本的归档与 `SHA256SUMS`，核验整包 SHA-256、归档条目完整性与三处版本号一致，再在互斥目录锁 `~/.matt-deck/.plugin.lock` 保护下执行两阶段原子切换（`plugin` → `.plugin.prev`，暂存目录 → `plugin`，校验必需入口后清理 `.plugin.prev`）；切换或切后校验失败时自动回滚到原版本，回滚也失败时保留磁盘现场并打印精确路径。若进程在极短切换间隙被强杀导致 `plugin` 暂时缺席，重跑一键安装脚本 `scripts/install-codex.sh` 会自动从有效的 `.plugin.prev` 恢复。
+- **联网前前置护栏**（均在发起任何 HTTP 请求前执行，失败时以退出码 `1` 退出且不改动磁盘）：
+  - 从手动源码检出调用 `update`：拒绝执行，指引改用 `git pull` + `node <检出>/plugin/cli/codex.ts install`，或运行一键安装脚本切换到托管模式。
+  - `~/.codex/config.toml` 缺少 `[mcp_servers.matt_deck]` 注册、配置无效、注册的 `server/main.ts` 指向另一份副本（例如手动检出），或注册的 `node` 路径缺失/不可执行：拒绝执行并说明原因，需先修复并重新运行 `node ~/.matt-deck/plugin/cli/codex.ts install`（当前注册指向手动检出时会明确提醒该命令将把全局注册切离手动检出）。
+  - `~/.matt-deck/.plugin.lock` 已存在（永不按 PID 或超时自动破锁）：拒绝执行并打印锁路径，请先确认无并发安装/更新进程再手动删除锁目录后重试。
+- **代理与下载源**：默认从 `https://github.com/x9ggg/matt-deck` 下载（可用 `MATT_DECK_RELEASE_BASE_URL` 覆盖，除本机回环测试外拒绝非 HTTPS）。因 `update` 使用 Node 内置 `fetch`，需经 HTTP/HTTPS 代理时请在 Node 22.21+ / 24.5+ / 26+ 设置 `NODE_USE_ENV_PROXY=1`（配合 `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`）；若需走 `ALL_PROXY`（如 SOCKS5），可直接重跑一键安装脚本完成升级（`hooks.json` 中已有 Deck 钩子时同样不会改写钩子文件）。
+- **退出码**：`0`（更新成功或已是最新）、`1`（前置检查、锁冲突、网络、校验或切换失败）、`2`（参数错误）。
+
+### 状态排查（`status`）
+
+```sh
+node ~/.matt-deck/plugin/cli/codex.ts status
+```
+
+手动源码检出也可运行 `node matt-deck/plugin/cli/codex.ts status`。
+
+- **严格只读**：不创建、不修改、不加锁、不迁移任何文件或目录，不打开 `~/.matt-deck/deck.sqlite`，不执行注册里的 `node`，不启动 Deck 服务，不联网。
+- **报告内容**：安装模式（`managed` / `manual` / `unregistered`）、稳定英文原因码、当前 CLI 路径与版本、托管副本 `~/.matt-deck/plugin` 的存在性/归属标记与版本、`~/.codex/config.toml` 中注册的 `node`（存在性与可执行性）与 `server/main.ts`（存在性与可读性）、配置技能 `SKILL.md` 及 `agents/openai.yaml` 的归属标记与指向一致性、`~/.codex/hooks.json` 中 Deck 钩子的存在性，以及 `~/.matt-deck/.plugin.lock` / `~/.matt-deck/.plugin.prev` 切换残留。
+- **宿主运行态说明**：`status` 只做静态核查，输出中会明确注明 Codex 钩子信任状态与桌面应用当前实际已加载的版本均属宿主运行态，无法通过静态检查核实。
+- **退出码**：`0` 表示处于健康激活的 `managed` 或 `manual` 状态且全部静态检查通过；`1` 表示未注册（含正常执行 `uninstall` 后保留托管副本的状态，原因码 `unregistered`）或存在任意检查失败、目标漂移或切换残留（原因码包括 `config-invalid`、`node-missing`、`plugin-missing`、`registration-drift`、`skill-missing`、`skill-drift`、`hook-missing`、`hooks-invalid`、`swap-incomplete`、`lock-present`）；`2` 表示参数错误。
+
 ### 卸载
 
 ```sh
-node matt-deck/plugin/cli/codex.ts uninstall
+node ~/.matt-deck/plugin/cli/codex.ts uninstall
 ```
+
+从源码检出安装时，也可运行 `node matt-deck/plugin/cli/codex.ts uninstall`。
+
+- **本机状态与托管副本**：`uninstall` 绝不触碰 `~/.matt-deck/deck.sqlite`，并默认**保留**托管副本 `~/.matt-deck/plugin`（输出会打印其路径，方便之后直接重跑 `install`）。如需彻底清理托管副本，可手动单独删除 `~/.matt-deck/plugin`（例如 `rm -rf ~/.matt-deck/plugin`），不会影响 `~/.matt-deck/deck.sqlite`。
 
 - `config.toml`：只移除 `[mcp_servers.matt_deck]` 和它下面的子表，别的内容不动。install 写这张表、隔开它的空行和原文件结尾补的换行时，跟着 Deck 的注册以外的第一个换行用 CRLF 或 LF，CRLF 和 LF 混用的也只看它；文件不存在、为空或 Deck 的注册以外没有换行时用 LF（#113）。Deck 的表在文件末尾时，隔开它的空行一起移除，文件逐字节还原，只是原文件结尾没有换行时，卸载后结尾多一个换行（#66）；表后面还有内容时，这行空行留下，成了和下一张表之间的空行，因为 Deck 分不清后来加的内容自带没带空行。
 - 配置技能：只删 Deck 生成的那个 `SKILL.md` 和 Deck 写的 `agents/openai.yaml`，`agents` 目录和技能目录空了才删；不是 Deck 生成或写的，不动。这两个位置有一个是目录的，也不是 Deck 写的：不动它，输出说它是一个目录、没有动它，别的（注册、钩子、Deck 写的另一个文件）照常卸掉（#126）。
@@ -257,13 +320,17 @@ install 和 uninstall 动手之前，先查一遍这一次要写、要新建或�
 
 ## 命令行排查
 
-不打开 Claude Code，也可以在要排查的项目目录或其子目录运行：
+不打开 Claude Code 或 Codex 桌面应用，也可以在要排查的项目目录或其子目录运行：
 
 ```sh
+# Codex 托管安装
+node ~/.matt-deck/plugin/cli/main.ts
+
+# 从源码检出运行
 node /path/to/matt-deck/plugin/cli/main.ts
 ```
 
-把路径换成本仓库检出的实际位置。已安装的插件也包含 `cli/main.ts`，可直接用 Node 运行，无需安装依赖或构建；Node 的前置条件同上，排查 GitHub Issues 项目时还需已登录的 `gh`，排查本地 Markdown 项目时无需 `gh`。
+从源码检出运行时，把 `/path/to/matt-deck` 换成本仓库检出的实际位置。托管副本与已安装的插件均直接包含 `cli/main.ts`，可直接用 Node 运行，无需安装依赖或构建；Node 的前置条件同上，排查 GitHub Issues 项目时还需已登录的 `gh`，排查本地 Markdown 项目时无需 `gh`。
 
 命令输出格式化 JSON，包含：
 
