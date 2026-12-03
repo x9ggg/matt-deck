@@ -26,6 +26,11 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
+if ! command -v awk >/dev/null 2>&1; then
+  printf '缺少必需命令：awk\n' >&2
+  exit 1
+fi
+
 NODE_RAW=$(node -v 2>/dev/null || printf '')
 NODE_STRIPPED="${NODE_RAW#v}"
 NODE_MAJOR=$(printf '%s' "$NODE_STRIPPED" | awk -F. '{print $1}')
@@ -55,7 +60,7 @@ if [ "$NODE_OK" != "1" ]; then
   exit 1
 fi
 
-for REQ_CMD in curl tar awk; do
+for REQ_CMD in curl tar; do
   if ! command -v "$REQ_CMD" >/dev/null 2>&1; then
     printf '缺少必需命令：%s\n' "$REQ_CMD" >&2
     exit 1
@@ -244,7 +249,44 @@ verify_managed_dir() {
   '
 }
 
-# 5. Under lock: ADR-0008 crash recovery & ownership checks before network calls.
+# Helper: verify a directory and every subdirectory inside it are readable,
+# traversable, and writable so recursive removal during recovery/swap cannot fail mid-way.
+check_dir_tree_writable() {
+  DECK_ARG_DIR="$1" node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const root = process.env.DECK_ARG_DIR;
+    const fail = msg => { console.error(msg); process.exit(1); };
+    const st = fs.lstatSync(root);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      fail(root + " 是符号链接或非目录，已拒绝安装且未改动任何文件。");
+    }
+    const walk = dir => {
+      try {
+        fs.accessSync(dir, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+      } catch {
+        fail(dir + " 不可写，已拒绝安装且未改动任何文件。");
+      }
+      let names;
+      try {
+        names = fs.readdirSync(dir).sort();
+      } catch {
+        fail(dir + " 不可读，已拒绝安装且未改动任何文件。");
+      }
+      for (const name of names) {
+        const child = path.join(dir, name);
+        let childStat;
+        try { childStat = fs.lstatSync(child); } catch { fail("无法检查目录项：" + child); }
+        if (!childStat.isSymbolicLink() && childStat.isDirectory()) {
+          walk(child);
+        }
+      }
+    };
+    walk(root);
+  '
+}
+
+# 5. Under lock: ADR-0008 shape, writability, crash recovery & ownership checks before network calls.
 if [ -L "$MANAGED_DIR" ] || { [ -e "$MANAGED_DIR" ] && [ ! -d "$MANAGED_DIR" ]; }; then
   printf '%s 是符号链接或非目录，已拒绝安装且未改动任何文件。\n' "$MANAGED_DIR" >&2
   exit 1
@@ -252,6 +294,12 @@ fi
 if [ -L "$PREV_DIR" ] || { [ -e "$PREV_DIR" ] && [ ! -d "$PREV_DIR" ]; }; then
   printf '%s 是符号链接或非目录，已拒绝安装且未改动任何文件。\n' "$PREV_DIR" >&2
   exit 1
+fi
+if [ -d "$MANAGED_DIR" ]; then
+  check_dir_tree_writable "$MANAGED_DIR"
+fi
+if [ -d "$PREV_DIR" ]; then
+  check_dir_tree_writable "$PREV_DIR"
 fi
 
 HAD_PLUGIN=0
@@ -549,8 +597,13 @@ else
   fi
   if ! verify_managed_dir "$MANAGED_DIR" 1; then
     FAILED_SWAP="$STAGING_DIR/failed-swap"
-    if mv "$MANAGED_DIR" "$FAILED_SWAP" 2>/dev/null && mv "$PREV_DIR" "$MANAGED_DIR" 2>/dev/null; then
-      printf '切换后校验失败，已自动回滚到原版本：%s\n' "$MANAGED_DIR" >&2
+    if mv "$MANAGED_DIR" "$FAILED_SWAP" 2>/dev/null; then
+      if mv "$PREV_DIR" "$MANAGED_DIR" 2>/dev/null; then
+        printf '切换后校验失败，已自动回滚到原版本：%s\n' "$MANAGED_DIR" >&2
+      else
+        PRESERVE_DISK=1
+        printf '切换后校验失败且回滚失败，已保留磁盘现场：\n  plugin: %s\n  prev: %s\n  failed-swap: %s\n' "$MANAGED_DIR" "$PREV_DIR" "$FAILED_SWAP" >&2
+      fi
     else
       PRESERVE_DISK=1
       printf '切换后校验失败且回滚失败，已保留磁盘现场：\n  plugin: %s\n  prev: %s\n' "$MANAGED_DIR" "$PREV_DIR" >&2

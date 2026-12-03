@@ -3,9 +3,6 @@ name: Release
 on:
   release:
     types: [published]
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -17,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 jobs:
@@ -32,16 +29,12 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_EVENT_TAG: ${{ github.event.release.tag_name }}
-          PUSH_REF_NAME: ${{ github.ref_name }}
           DISPATCH_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           case "$EVENT_NAME" in
             release)
               TAG="$RELEASE_EVENT_TAG"
-              ;;
-            push)
-              TAG="$PUSH_REF_NAME"
               ;;
             workflow_dispatch)
               TAG="$DISPATCH_TAG"
@@ -83,7 +76,7 @@ jobs:
           rm -rf dist
           node scripts/package-plugin.ts --out dist --tag "$RELEASE_TAG" --verify
 
-      - name: Verify SHA256SUMS and bare extracted execution
+      - name: Verify SHA256SUMS and extracted archive hygiene
         env:
           RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag }}
         run: |
@@ -92,9 +85,7 @@ jobs:
           (cd dist && shasum -a 256 -c SHA256SUMS)
 
           EXTRACT_DIR="$(mktemp -d)"
-          HOME_DIR="$(mktemp -d)"
-          WORKSPACE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$EXTRACT_DIR" "$HOME_DIR" "$WORKSPACE_DIR"' EXIT
+          trap 'rm -rf "$EXTRACT_DIR"' EXIT
 
           tar -xzf "dist/${ARCHIVE}" -C "$EXTRACT_DIR"
           BARE_PLUGIN="${EXTRACT_DIR}/matt-deck-plugin"
@@ -108,102 +99,6 @@ jobs:
             echo "Found forbidden symlink in extracted archive" >&2
             exit 1
           fi
-
-          SMOKE_SCRIPT="${EXTRACT_DIR}/verify-bare.mjs"
-          cat <<'EOF' > "$SMOKE_SCRIPT"
-          import assert from 'node:assert/strict'
-          import { execFile, spawn } from 'node:child_process'
-          import { realpath } from 'node:fs/promises'
-          import { join } from 'node:path'
-          import { promisify } from 'node:util'
-
-          const pluginDir = process.env.BARE_PLUGIN
-          const homeDir = await realpath(process.env.HOME)
-          const workspace = await realpath(process.env.WORKSPACE_DIR)
-          const expectedVersion = process.env.RELEASE_TAG.slice(1)
-
-          const queryServer = async (host, requests) => {
-            const child = spawn(process.execPath, [join(pluginDir, 'server', 'main.ts'), '--host', host], {
-              cwd: workspace,
-              env: { ...process.env, HOME: homeDir },
-              stdio: ['pipe', 'pipe', 'pipe'],
-            })
-            let stderr = ''
-            child.stderr.setEncoding('utf8').on('data', chunk => {
-              stderr += chunk
-            })
-            let unread = ''
-            const replies = new Map()
-            child.stdout.setEncoding('utf8').on('data', chunk => {
-              const lines = (unread + chunk).split('\n')
-              unread = lines.pop()
-              for (const line of lines) {
-                if (line === '') continue
-                const msg = JSON.parse(line)
-                const resolver = replies.get(msg.id)
-                if (resolver) {
-                  replies.delete(msg.id)
-                  resolver(msg)
-                }
-              }
-            })
-            const exited = new Promise((_, reject) => {
-              child.on('error', reject)
-              child.on('exit', (code, signal) =>
-                reject(new Error(`Deck service (${host}) exited (${code}${signal ? `, ${signal}` : ''}): ${stderr}`)),
-              )
-            })
-            exited.catch(() => undefined)
-            try {
-              const results = []
-              for (let i = 0; i < requests.length; i += 1) {
-                const id = i + 1
-                const response = await Promise.race([
-                  new Promise(resolve => {
-                    replies.set(id, resolve)
-                    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, ...requests[i] })}\n`)
-                  }),
-                  exited,
-                ])
-                results.push(response)
-              }
-              return results
-            } finally {
-              child.kill('SIGKILL')
-            }
-          }
-
-          const [codexInit, codexTools] = await queryServer('codex', [
-            { method: 'initialize', params: {} },
-            { method: 'tools/list', params: {} },
-          ])
-          assert.equal(codexInit.result.serverInfo.version, expectedVersion)
-          assert.ok(codexTools.result.tools.some(tool => tool.name === 'deck_pane'))
-
-          const [claudeInit, claudeConfig] = await queryServer('claude-code', [
-            { method: 'initialize', params: {} },
-            { method: 'tools/call', params: { name: 'deck_config', arguments: {} } },
-          ])
-          assert.equal(claudeInit.result.serverInfo.version, expectedVersion)
-          assert.deepEqual(claudeConfig.result.structuredContent, { configured: false, workspace })
-
-          await assert.rejects(
-            promisify(execFile)(process.execPath, [join(pluginDir, 'cli', 'main.ts')], {
-              cwd: workspace,
-              env: { ...process.env, HOME: homeDir },
-            }),
-            error => {
-              assert.equal(error.code, 1)
-              const inspection = JSON.parse(error.stdout)
-              assert.equal(inspection.configured, false)
-              assert.equal(inspection.workspace, workspace)
-              assert.match(inspection.failure.message, /not a Configured Project/)
-              return true
-            },
-          )
-          EOF
-
-          HOME="$HOME_DIR" BARE_PLUGIN="$BARE_PLUGIN" WORKSPACE_DIR="$WORKSPACE_DIR" RELEASE_TAG="$RELEASE_TAG" node "$SMOKE_SCRIPT"
 
       - name: Upload release assets
         env:

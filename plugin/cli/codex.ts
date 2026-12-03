@@ -14,9 +14,11 @@ import { GENERATED_MARK } from '../kernel/skills.ts'
 import { scan } from '../kernel/toml-lines.ts'
 import { CODEX_CONFIGURE_SKILL, CODEX_HOOK_TOOL } from '../server/hosts.ts'
 import {
+  formatCliError,
   handWritten,
   holdsDeckHook,
   hooksIn,
+  inspectManagedDir,
   isDeckHook,
   parseCodexArgs,
   POLICY_MARK,
@@ -139,7 +141,7 @@ if (parsed.command === 'invalid') {
     process.stdout.write(result.output)
     process.exitCode = result.exitCode
   } catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+    process.stderr.write(`${formatCliError(error)}\n`)
     process.exitCode = 1
   }
 } else if (parsed.command === 'update') {
@@ -156,7 +158,7 @@ if (parsed.command === 'invalid') {
     }
     process.exitCode = result.exitCode
   } catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+    process.stderr.write(`${formatCliError(error)}\n`)
     process.exitCode = 1
   }
 } else {
@@ -401,16 +403,18 @@ if (parsed.command === 'invalid') {
         process.stdout.write(`安装前的钩子文件备份留在 ${backup}，没有删。\n`)
       }
       // Managed copy is preserved by default; uninstall never removes it or
-      // `~/.matt-deck/deck.sqlite` (ADR-0008).
+      // `~/.matt-deck/deck.sqlite` (ADR-0008). Only claim it is Deck's managed
+      // copy when ownership inspection validates it.
       const managedDir = join(homedir(), '.matt-deck', 'plugin')
-      if ((await lstat(managedDir).catch(() => undefined)) !== undefined) {
+      const managedInfo = await inspectManagedDir(managedDir)
+      if (managedInfo.state === 'valid') {
         process.stdout.write(
           `托管副本保留在 ${managedDir}，没有删除；如需清理可手动删除该目录，且不会影响本机状态 ${join(homedir(), '.matt-deck', 'deck.sqlite')}。\n`,
         )
       }
     }
   } catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+    process.stderr.write(`${formatCliError(error)}\n`)
     process.exitCode = 1
   }
 }

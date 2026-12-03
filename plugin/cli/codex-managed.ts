@@ -100,6 +100,46 @@ const errorCode = (error: unknown): string | undefined =>
     ? (error as { code: string }).code
     : undefined
 
+// Error whose `.message` is English (for programs/logs) and whose `.display`
+// is Chinese (for human-facing CLI stderr), per CODING_STANDARDS.md.
+export class CliError extends Error {
+  readonly display: string
+
+  constructor(message: string, display: string) {
+    super(message)
+    this.name = 'CliError'
+    this.display = display
+  }
+}
+
+export const formatCliError = (error: unknown): string =>
+  error instanceof CliError ? error.display : error instanceof Error ? error.message : String(error)
+
+// Parse a single TOML table or array-of-tables header line outside multi-line
+// values via `keyAt`, so quoted table keys containing `]` (such as
+// `[projects."/a[1]/repo"]`) are recognized accurately.
+const parseTomlHeader = (line: string): { isArray: boolean; rawKey: string; parts: string[] } | undefined => {
+  const open = line.match(/^[ \t]*(\[\[?)([^\r\n]*)\r?\n?$/)
+  if (open === null) {
+    return undefined
+  }
+  const isArray = open[1] === '[['
+  const key = keyAt(open[2]!)
+  if (key === undefined) {
+    return undefined
+  }
+  const close = isArray ? ']]' : ']'
+  if (!key.rest.startsWith(close)) {
+    return undefined
+  }
+  const trailing = key.rest.slice(close.length)
+  if (!/^[ \t]*(?:#.*)?$/.test(trailing)) {
+    return undefined
+  }
+  const rawKey = open[2]!.slice(0, open[2]!.length - key.rest.length).trim()
+  return { isArray, rawKey, parts: key.parts }
+}
+
 // What a file holds, or undefined when it is not there, or a directory is.
 export const readIfThere = async (path: string): Promise<Buffer | undefined> => {
   try {
@@ -125,9 +165,9 @@ export const unregistered = (text: string): string => {
   const lines = text.split(/(?<=\n)/)
   const { inside } = scan(lines)
   for (const [n, line] of lines.entries()) {
-    const header = inside.has(n) ? null : line.match(/^\s*\[\[?\s*([^\]]*?)\s*\]\]?\s*(?:#.*)?\r?\n?$/)
-    if (header !== null) {
-      const isOurs = header[1] === TABLE || header[1]!.startsWith(`${TABLE}.`)
+    const header = inside.has(n) ? undefined : parseTomlHeader(line)
+    if (header !== undefined) {
+      const isOurs = header.rawKey === TABLE || header.rawKey.startsWith(`${TABLE}.`)
       if (ours && !isOurs) {
         kept.push(...above)
       }
@@ -136,7 +176,7 @@ export const unregistered = (text: string): string => {
     }
     if (!ours) {
       kept.push(line)
-    } else if (header === null) {
+    } else if (header === undefined) {
       above = /^\s*#/.test(line) && !inside.has(n) ? [...above, line] : []
     }
   }
@@ -446,10 +486,10 @@ export const inspectCodexConfig = async (configPath: string): Promise<CodexConfi
       continue
     }
     const line = lines[n]!
-    const header = line.match(/^\s*(\[\[?)\s*([^\]]*?)\s*(\]\]?)\s*(?:#.*)?$/)
-    if (header !== null && header[1]!.length === header[3]!.length) {
-      if (header[2] === TABLE) {
-        if (header[1] === '[[') {
+    const header = parseTomlHeader(line)
+    if (header !== undefined) {
+      if (header.rawKey === TABLE) {
+        if (header.isArray) {
           return { kind: 'invalid', detail: `${configPath} 中的 ${TABLE} 写成了表数组而非表` }
         }
         deckTableCount += 1
@@ -526,7 +566,7 @@ export const inspectCodexConfig = async (configPath: string): Promise<CodexConfi
 export const normalizeVersionTag = (raw: string): string => {
   const version = raw.startsWith('v') ? raw.slice(1) : raw
   if (!SEMVER_PATTERN.test(version)) {
-    throw new Error(`Invalid SemVer version: ${JSON.stringify(raw)}`)
+    throw new CliError(`Invalid SemVer version: ${JSON.stringify(raw)}`, `无效的版本号（需要 v<semver> 或 <semver>）：${raw}`)
   }
   return version
 }
@@ -539,10 +579,13 @@ export const validateReleaseBaseUrl = (rawUrl: string): { baseUrl: string; isLoo
   try {
     parsed = new URL(rawUrl)
   } catch {
-    throw new Error(`Invalid MATT_DECK_RELEASE_BASE_URL: ${JSON.stringify(rawUrl)}`)
+    throw new CliError(`Invalid MATT_DECK_RELEASE_BASE_URL: ${JSON.stringify(rawUrl)}`, `无效的 MATT_DECK_RELEASE_BASE_URL：${rawUrl}`)
   }
   if (parsed.username !== '' || parsed.password !== '' || parsed.search !== '' || parsed.hash !== '') {
-    throw new Error(`MATT_DECK_RELEASE_BASE_URL must not contain credentials, query, or fragment: ${rawUrl}`)
+    throw new CliError(
+      `MATT_DECK_RELEASE_BASE_URL must not contain credentials, query, or fragment: ${rawUrl}`,
+      `MATT_DECK_RELEASE_BASE_URL 不允许包含凭据、查询参数或片段：${rawUrl}`,
+    )
   }
   if (parsed.protocol === 'https:') {
     return { baseUrl: parsed.toString().replace(/\/+$/, ''), isLoopbackHttp: false }
@@ -550,7 +593,10 @@ export const validateReleaseBaseUrl = (rawUrl: string): { baseUrl: string; isLoo
   if (parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)) {
     return { baseUrl: parsed.toString().replace(/\/+$/, ''), isLoopbackHttp: true }
   }
-  throw new Error(`Refusing non-HTTPS release base URL (only loopback HTTP is allowed for local tests): ${rawUrl}`)
+  throw new CliError(
+    `Refusing non-HTTPS release base URL (only loopback HTTP is allowed for local tests): ${rawUrl}`,
+    `拒绝非 HTTPS 发布源（仅本机回环测试允许 HTTP）：${rawUrl}`,
+  )
 }
 
 const assertSafeFetchUrl = (rawUrl: string, allowLoopbackHttp: boolean): void => {
@@ -558,7 +604,7 @@ const assertSafeFetchUrl = (rawUrl: string, allowLoopbackHttp: boolean): void =>
   try {
     parsed = new URL(rawUrl)
   } catch {
-    throw new Error(`Invalid URL: ${rawUrl}`)
+    throw new CliError(`Invalid URL: ${rawUrl}`, `无效的下载地址：${rawUrl}`)
   }
   if (parsed.protocol === 'https:') {
     return
@@ -566,7 +612,7 @@ const assertSafeFetchUrl = (rawUrl: string, allowLoopbackHttp: boolean): void =>
   if (allowLoopbackHttp && parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)) {
     return
   }
-  throw new Error(`Refusing non-HTTPS URL: ${rawUrl}`)
+  throw new CliError(`Refusing non-HTTPS URL: ${rawUrl}`, `拒绝非 HTTPS 下载地址：${rawUrl}`)
 }
 
 export const extractVersionFromRedirectLocation = (location: string, requestUrl: string): string => {
@@ -574,11 +620,14 @@ export const extractVersionFromRedirectLocation = (location: string, requestUrl:
   try {
     resolved = new URL(location, requestUrl)
   } catch {
-    throw new Error(`Invalid redirect Location header: ${location}`)
+    throw new CliError(`Invalid redirect Location header: ${location}`, `解析最新版本失败：重定向 Location 无效：${location}`)
   }
   const match = /\/releases\/tag\/v([^/]+)$/.exec(resolved.pathname)
   if (match === null || !SEMVER_PATTERN.test(match[1]!)) {
-    throw new Error(`Redirect target does not end in /releases/tag/v<semver>: ${location}`)
+    throw new CliError(
+      `Redirect target does not end in /releases/tag/v<semver>: ${location}`,
+      `解析最新版本失败：重定向目标不是 /releases/tag/v<semver>：${location}`,
+    )
   }
   return match[1]!
 }
@@ -590,14 +639,17 @@ const sha256Hex = (bytes: Buffer): string => createHash('sha256').update(bytes).
 export const parseSha256Sums = (content: string, expectedArchiveName: string): string => {
   const trimmed = content.endsWith('\n') ? content.slice(0, -1) : content
   if (trimmed.length === 0 || trimmed.includes('\n') || trimmed.includes('\r')) {
-    throw new Error('SHA256SUMS must contain exactly one checksum line')
+    throw new CliError('SHA256SUMS must contain exactly one checksum line', 'SHA256SUMS 必须仅包含一行校验记录')
   }
   const match = /^([0-9a-f]{64})  ([^\s/]+)$/.exec(trimmed)
   if (match === null) {
-    throw new Error(`Invalid SHA256SUMS format: ${trimmed}`)
+    throw new CliError(`Invalid SHA256SUMS format: ${trimmed}`, `SHA256SUMS 格式无效：${trimmed}`)
   }
   if (match[2] !== expectedArchiveName) {
-    throw new Error(`SHA256SUMS targets "${match[2]}", expected "${expectedArchiveName}"`)
+    throw new CliError(
+      `SHA256SUMS targets "${match[2]}", expected "${expectedArchiveName}"`,
+      `SHA256SUMS 文件名不匹配：期望 ${expectedArchiveName}，实际 ${match[2]}`,
+    )
   }
   return match[1]!
 }
@@ -615,45 +667,45 @@ const splitOutputLines = (stdout: string): string[] =>
 
 const auditTarVerboseListing = (lines: readonly string[]): void => {
   if (lines.length === 0) {
-    throw new Error('Archive verbose listing is empty')
+    throw new CliError('Archive verbose listing is empty', '归档内容为空')
   }
   for (const line of lines) {
     const modeChar = line[0]
     if (modeChar !== '-' && modeChar !== 'd') {
-      throw new Error(`Forbidden non-regular tar entry (${modeChar ?? ''}): ${line}`)
+      throw new CliError(`Forbidden non-regular tar entry (${modeChar ?? ''}): ${line}`, `归档包含非法非普通文件条目（${modeChar ?? ''}）：${line}`)
     }
   }
 }
 
 const auditArchiveEntry = (entry: string): string | undefined => {
   if (entry.length === 0 || entry.includes('\0') || entry.includes('\\')) {
-    throw new Error(`Invalid archive entry path: ${JSON.stringify(entry)}`)
+    throw new CliError(`Invalid archive entry path: ${JSON.stringify(entry)}`, `非法归档路径：${entry}`)
   }
   if (entry.startsWith('/')) {
-    throw new Error(`Forbidden absolute path in archive: ${entry}`)
+    throw new CliError(`Forbidden absolute path in archive: ${entry}`, `归档包含绝对路径：${entry}`)
   }
   if (entry === '.' || entry === './' || entry.startsWith('./')) {
-    throw new Error(`Forbidden leading dot path in archive: ${entry}`)
+    throw new CliError(`Forbidden leading dot path in archive: ${entry}`, `归档包含非法相对路径前缀：${entry}`)
   }
   const isDirEntry = entry.endsWith('/')
   const normalized = isDirEntry ? entry.slice(0, -1) : entry
   if (normalized.length === 0 || normalized.endsWith('/')) {
-    throw new Error(`Forbidden empty path segment in archive: ${entry}`)
+    throw new CliError(`Forbidden empty path segment in archive: ${entry}`, `归档包含空路径段：${entry}`)
   }
   const segments = normalized.split('/')
   if (segments.some(seg => seg.length === 0)) {
-    throw new Error(`Forbidden empty path segment in archive: ${entry}`)
+    throw new CliError(`Forbidden empty path segment in archive: ${entry}`, `归档包含空路径段：${entry}`)
   }
   if (segments.some(seg => seg === '.' || seg === '..')) {
-    throw new Error(`Forbidden path traversal in archive: ${entry}`)
+    throw new CliError(`Forbidden path traversal in archive: ${entry}`, `归档包含路径穿越：${entry}`)
   }
   if (segments[0] !== ARCHIVE_ROOT_DIR) {
-    throw new Error(`Archive entry must live under ${ARCHIVE_ROOT_DIR}/: ${entry}`)
+    throw new CliError(`Archive entry must live under ${ARCHIVE_ROOT_DIR}/: ${entry}`, `归档条目不在 ${ARCHIVE_ROOT_DIR}/ 下：${entry}`)
   }
   const inner = segments.slice(1)
   for (const seg of inner) {
     if (isForbiddenSegment(seg) || isTestDirName(seg)) {
-      throw new Error(`Forbidden path segment "${seg}" in archive: ${entry}`)
+      throw new CliError(`Forbidden path segment "${seg}" in archive: ${entry}`, `归档包含禁止路径段 "${seg}"：${entry}`)
     }
   }
   if (isDirEntry || inner.length === 0) {
@@ -661,14 +713,14 @@ const auditArchiveEntry = (entry: string): string | undefined => {
   }
   const fileName = inner[inner.length - 1]!
   if (isTestFileName(fileName)) {
-    throw new Error(`Forbidden test file in archive: ${entry}`)
+    throw new CliError(`Forbidden test file in archive: ${entry}`, `归档包含禁止测试文件：${entry}`)
   }
   return inner.join('/')
 }
 
 const auditArchiveEntries = (entries: readonly string[]): void => {
   if (entries.length === 0) {
-    throw new Error('Archive contains no entries')
+    throw new CliError('Archive contains no entries', '归档条目列表为空')
   }
   const seenFiles = new Set<string>()
   for (const entry of entries) {
@@ -677,20 +729,23 @@ const auditArchiveEntries = (entries: readonly string[]): void => {
       continue
     }
     if (seenFiles.has(relPath)) {
-      throw new Error(`Duplicate archive entry: ${entry}`)
+      throw new CliError(`Duplicate archive entry: ${entry}`, `归档包含重复条目：${entry}`)
     }
     seenFiles.add(relPath)
   }
   const missing = REQUIRED_ENTRYPOINTS.filter(entrypoint => !seenFiles.has(entrypoint))
   if (missing.length > 0) {
-    throw new Error(`Archive is missing required entrypoint(s): ${missing.join(', ')}`)
+    throw new CliError(
+      `Archive is missing required entrypoint(s): ${missing.join(', ')}`,
+      `归档缺少必需入口文件：${missing.join(', ')}`,
+    )
   }
 }
 
 const extractSingleVersion = (text: string, patternSource: string, label: string): string => {
   const matches = Array.from(text.matchAll(new RegExp(patternSource, 'g')))
   if (matches.length !== 1 || !matches[0]?.[2]) {
-    throw new Error(`Could not extract unique ${label}`)
+    throw new CliError(`Could not extract unique ${label}`, `无法提取唯一的 ${label}`)
   }
   return matches[0][2]
 }
@@ -699,11 +754,11 @@ const readManifestVersion = async (pluginDir: string): Promise<{ name: string; v
   const manifestPath = join(pluginDir, '.claude-plugin', 'plugin.json')
   const st = await lstat(manifestPath)
   if (st.isSymbolicLink() || !st.isFile()) {
-    throw new Error(`Plugin manifest must be a regular file: ${manifestPath}`)
+    throw new CliError(`Plugin manifest must be a regular file: ${manifestPath}`, `插件清单不是普通文件：${manifestPath}`)
   }
   const parsed = JSON.parse(await readFile(manifestPath, 'utf8')) as unknown
   if (!isObject(parsed) || typeof parsed.name !== 'string' || typeof parsed.version !== 'string') {
-    throw new Error(`Invalid plugin manifest: ${manifestPath}`)
+    throw new CliError(`Invalid plugin manifest: ${manifestPath}`, `插件清单内容无效：${manifestPath}`)
   }
   return { name: parsed.name, version: parsed.version }
 }
@@ -711,7 +766,10 @@ const readManifestVersion = async (pluginDir: string): Promise<{ name: string; v
 const verifyThreeWayVersion = async (pluginDir: string, expectedVersion: string): Promise<void> => {
   const manifest = await readManifestVersion(pluginDir)
   if (manifest.name !== 'matt-deck') {
-    throw new Error(`Unexpected plugin name "${manifest.name}" in .claude-plugin/plugin.json`)
+    throw new CliError(
+      `Unexpected plugin name "${manifest.name}" in .claude-plugin/plugin.json`,
+      `.claude-plugin/plugin.json 的 name 不是 matt-deck（实际为 ${JSON.stringify(manifest.name)}）`,
+    )
   }
   const [serverMainText, codexPaneText] = await Promise.all([
     readFile(join(pluginDir, 'server', 'main.ts'), 'utf8'),
@@ -720,8 +778,9 @@ const verifyThreeWayVersion = async (pluginDir: string, expectedVersion: string)
   const serverVersion = extractSingleVersion(serverMainText, SERVER_INFO_VERSION_SOURCE, 'serverInfo.version in server/main.ts')
   const paneVersion = extractSingleVersion(codexPaneText, APP_INFO_VERSION_SOURCE, 'appInfo.version in codex/pane.html')
   if (manifest.version !== expectedVersion || serverVersion !== expectedVersion || paneVersion !== expectedVersion) {
-    throw new Error(
+    throw new CliError(
       `Version mismatch (expected ${expectedVersion}): plugin.json=${manifest.version}, server/main.ts=${serverVersion}, codex/pane.html=${paneVersion}`,
+      `三处版本号与目标版本 v${expectedVersion} 不一致：plugin.json=${manifest.version}，server/main.ts=${serverVersion}，codex/pane.html=${paneVersion}`,
     )
   }
 }
@@ -746,7 +805,7 @@ const verifyRequiredEntrypoints = async (pluginDir: string): Promise<string[]> =
 const auditExtractedPluginDir = async (pluginDir: string): Promise<void> => {
   const rootStat = await lstat(pluginDir)
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new Error(`Extracted plugin root must be a real directory: ${pluginDir}`)
+    throw new CliError(`Extracted plugin root must be a real directory: ${pluginDir}`, `解压目录不是真实目录：${pluginDir}`)
   }
   const seenFiles = new Set<string>()
   const walk = async (currentDir: string, relDir: string): Promise<void> => {
@@ -756,22 +815,25 @@ const auditExtractedPluginDir = async (pluginDir: string): Promise<void> => {
       const relPath = relDir === '' ? name : `${relDir}/${name}`
       const st = await lstat(fullPath)
       if (st.isSymbolicLink()) {
-        throw new Error(`Forbidden symlink in extracted archive: ${relPath}`)
+        throw new CliError(`Forbidden symlink in extracted archive: ${relPath}`, `解压树包含符号链接：${relPath}`)
       }
       if (!st.isFile() && !st.isDirectory()) {
-        throw new Error(`Forbidden non-regular file in extracted archive: ${relPath}`)
+        throw new CliError(`Forbidden non-regular file in extracted archive: ${relPath}`, `解压树包含非普通文件：${relPath}`)
       }
       if (st.isFile() && st.nlink > 1) {
-        throw new Error(`Forbidden hardlink in extracted archive (nlink=${st.nlink}): ${relPath}`)
+        throw new CliError(
+          `Forbidden hardlink in extracted archive (nlink=${st.nlink}): ${relPath}`,
+          `解压树包含硬链接（nlink=${st.nlink}）：${relPath}`,
+        )
       }
       if (isForbiddenSegment(name) || (st.isDirectory() && isTestDirName(name))) {
-        throw new Error(`Forbidden entry in extracted archive: ${relPath}`)
+        throw new CliError(`Forbidden entry in extracted archive: ${relPath}`, `解压树包含禁止条目：${relPath}`)
       }
       if (st.isDirectory()) {
         await walk(fullPath, relPath)
       } else {
         if (isTestFileName(name)) {
-          throw new Error(`Forbidden test file in extracted archive: ${relPath}`)
+          throw new CliError(`Forbidden test file in extracted archive: ${relPath}`, `解压树包含禁止测试文件：${relPath}`)
         }
         seenFiles.add(relPath)
       }
@@ -780,16 +842,19 @@ const auditExtractedPluginDir = async (pluginDir: string): Promise<void> => {
   await walk(pluginDir, '')
   const missing = REQUIRED_ENTRYPOINTS.filter(entrypoint => !seenFiles.has(entrypoint))
   if (missing.length > 0) {
-    throw new Error(`Extracted archive is missing required entrypoint(s): ${missing.join(', ')}`)
+    throw new CliError(
+      `Extracted archive is missing required entrypoint(s): ${missing.join(', ')}`,
+      `解压后缺少必需入口文件：${missing.join(', ')}`,
+    )
   }
 }
 
-type ManagedDirInspection =
+export type ManagedDirInspection =
   | { state: 'absent' }
   | { state: 'invalid'; detail: string; version?: string }
   | { state: 'valid'; version: string; realPath: string }
 
-const inspectManagedDir = async (dirPath: string): Promise<ManagedDirInspection> => {
+export const inspectManagedDir = async (dirPath: string): Promise<ManagedDirInspection> => {
   const st = await lstat(dirPath).catch(() => undefined)
   if (st === undefined) {
     return { state: 'absent' }
@@ -880,18 +945,22 @@ const pathsReferToSameTarget = async (pathA: string, pathB: string): Promise<boo
 
 // --- Strictly Read-Only `status` ---
 
+type InspectionSummary = {
+  summary: string
+  reasons: StatusReasonCode[]
+}
+
 const inspectConfiguredSkill = async (
   skillFile: string,
   registeredPluginDir: string | undefined,
   isRegistered: boolean,
-  reasons: Set<StatusReasonCode>,
-): Promise<string> => {
+): Promise<InspectionSummary> => {
   const skillStat = await stat(skillFile).catch(() => undefined)
   if (skillStat?.isDirectory() === true) {
     if (isRegistered) {
-      reasons.add('skill-drift')
+      return { summary: `${skillFile} 是一个目录 [skill-drift]`, reasons: ['skill-drift'] }
     }
-    return `${skillFile} 是一个目录 [skill-drift]`
+    return { summary: `${skillFile} 是一个目录`, reasons: [] }
   }
   const skillText = await readFile(skillFile, 'utf8').catch((error: unknown) => {
     const code = errorCode(error)
@@ -899,49 +968,44 @@ const inspectConfiguredSkill = async (
   })
   if (skillText === null) {
     if (isRegistered) {
-      reasons.add('skill-missing')
-      return `未找到 ${skillFile} [skill-missing]`
+      return { summary: `未找到 ${skillFile} [skill-missing]`, reasons: ['skill-missing'] }
     }
-    return `未找到 ${skillFile}`
+    return { summary: `未找到 ${skillFile}`, reasons: [] }
   }
   if (skillText === undefined) {
     if (isRegistered) {
-      reasons.add('skill-drift')
-      return `无法读取 ${skillFile} [skill-drift]`
+      return { summary: `无法读取 ${skillFile} [skill-drift]`, reasons: ['skill-drift'] }
     }
-    return `无法读取 ${skillFile}`
+    return { summary: `无法读取 ${skillFile}`, reasons: [] }
   }
   if (!skillText.includes(GENERATED_MARK)) {
     if (isRegistered) {
-      reasons.add('skill-drift')
-      return `${skillFile} 存在但非 Deck 生成 [skill-drift]`
+      return { summary: `${skillFile} 存在但非 Deck 生成 [skill-drift]`, reasons: ['skill-drift'] }
     }
-    return `${skillFile} 存在但非 Deck 生成`
+    return { summary: `${skillFile} 存在但非 Deck 生成`, reasons: [] }
   }
   if (registeredPluginDir === undefined) {
-    return `${skillFile}（Deck 生成）`
+    return { summary: `${skillFile}（Deck 生成）`, reasons: [] }
   }
   const actualTarget = /读\s*`([^`]+)`/.exec(skillText)?.[1]
   const expectedTarget = join(registeredPluginDir, 'skills', 'configure', 'SKILL.md')
   const matchesTarget = actualTarget !== undefined && (await pathsReferToSameTarget(actualTarget, expectedTarget))
   if (!matchesTarget) {
-    reasons.add('skill-drift')
-    return `${skillFile} 指向 ${actualTarget ?? '(缺失)'}，与当前注册插件不一致 [skill-drift]`
+    return {
+      summary: `${skillFile} 指向 ${actualTarget ?? '(缺失)'}，与当前注册插件不一致 [skill-drift]`,
+      reasons: ['skill-drift'],
+    }
   }
-  return `${skillFile}（Deck 生成，指向与当前注册一致）`
+  return { summary: `${skillFile}（Deck 生成，指向与当前注册一致）`, reasons: [] }
 }
 
-const inspectSkillPolicy = async (
-  policyFile: string,
-  isRegistered: boolean,
-  reasons: Set<StatusReasonCode>,
-): Promise<string> => {
+const inspectSkillPolicy = async (policyFile: string, isRegistered: boolean): Promise<InspectionSummary> => {
   const policyStat = await stat(policyFile).catch(() => undefined)
   if (policyStat?.isDirectory() === true) {
     if (isRegistered) {
-      reasons.add('skill-drift')
+      return { summary: `${policyFile} 是一个目录 [skill-drift]`, reasons: ['skill-drift'] }
     }
-    return `${policyFile} 是一个目录 [skill-drift]`
+    return { summary: `${policyFile} 是一个目录`, reasons: [] }
   }
   const policyText = await readFile(policyFile, 'utf8').catch((error: unknown) => {
     const code = errorCode(error)
@@ -949,39 +1013,32 @@ const inspectSkillPolicy = async (
   })
   if (policyText === null) {
     if (isRegistered) {
-      reasons.add('skill-missing')
-      return `未找到 ${policyFile} [skill-missing]`
+      return { summary: `未找到 ${policyFile} [skill-missing]`, reasons: ['skill-missing'] }
     }
-    return `未找到 ${policyFile}`
+    return { summary: `未找到 ${policyFile}`, reasons: [] }
   }
   if (policyText === undefined) {
     if (isRegistered) {
-      reasons.add('skill-drift')
-      return `无法读取 ${policyFile} [skill-drift]`
+      return { summary: `无法读取 ${policyFile} [skill-drift]`, reasons: ['skill-drift'] }
     }
-    return `无法读取 ${policyFile}`
+    return { summary: `无法读取 ${policyFile}`, reasons: [] }
   }
   if (!policyText.includes(POLICY_MARK)) {
-    return `${policyFile}（非 Deck 生成，保留用户自定义）`
+    return { summary: `${policyFile}（非 Deck 生成，保留用户自定义）`, reasons: [] }
   }
   if (!/allow_implicit_invocation:\s*false\b/.test(policyText)) {
     if (isRegistered) {
-      reasons.add('skill-drift')
+      return { summary: `${policyFile}（Deck 生成但策略内容已漂移 [skill-drift]）`, reasons: ['skill-drift'] }
     }
-    return `${policyFile}（Deck 生成但策略内容已漂移 [skill-drift]）`
+    return { summary: `${policyFile}（Deck 生成但策略内容已漂移）`, reasons: [] }
   }
-  return `${policyFile}（Deck 生成）`
+  return { summary: `${policyFile}（Deck 生成）`, reasons: [] }
 }
 
-const inspectCodexHooks = async (
-  hooksPath: string,
-  isRegistered: boolean,
-  reasons: Set<StatusReasonCode>,
-): Promise<string> => {
+const inspectCodexHooks = async (hooksPath: string, isRegistered: boolean): Promise<InspectionSummary> => {
   const hooksStat = await stat(hooksPath).catch(() => undefined)
   if (hooksStat?.isDirectory() === true) {
-    reasons.add('hooks-invalid')
-    return `${hooksPath} 是一个目录 [hooks-invalid]`
+    return { summary: `${hooksPath} 是一个目录 [hooks-invalid]`, reasons: ['hooks-invalid'] }
   }
   let hooksBytes: Buffer | undefined
   try {
@@ -989,30 +1046,26 @@ const inspectCodexHooks = async (
   } catch (error: unknown) {
     const code = errorCode(error)
     if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-      reasons.add('hooks-invalid')
-      return `无法读取 ${hooksPath}（${code ?? String(error)}）[hooks-invalid]`
+      return { summary: `无法读取 ${hooksPath}（${code ?? String(error)}）[hooks-invalid]`, reasons: ['hooks-invalid'] }
     }
   }
   if (hooksBytes === undefined) {
     if (isRegistered) {
-      reasons.add('hook-missing')
-      return `未找到 ${hooksPath} [hook-missing]`
+      return { summary: `未找到 ${hooksPath} [hook-missing]`, reasons: ['hook-missing'] }
     }
-    return `未找到 ${hooksPath}`
+    return { summary: `未找到 ${hooksPath}`, reasons: [] }
   }
   const parsedHooks = hooksIn(hooksBytes)
   if (typeof parsedHooks === 'string') {
-    reasons.add('hooks-invalid')
-    return `${hooksPath} 格式无效（${parsedHooks}）[hooks-invalid]`
+    return { summary: `${hooksPath} 格式无效（${parsedHooks}）[hooks-invalid]`, reasons: ['hooks-invalid'] }
   }
   if (parsedHooks.hooks?.UserPromptSubmit?.some(holdsDeckHook) === true) {
-    return `${hooksPath}（已配置 Deck 钩子）`
+    return { summary: `${hooksPath}（已配置 Deck 钩子）`, reasons: [] }
   }
   if (isRegistered) {
-    reasons.add('hook-missing')
-    return `${hooksPath}（未配置 Deck 钩子）[hook-missing]`
+    return { summary: `${hooksPath}（未配置 Deck 钩子）[hook-missing]`, reasons: ['hook-missing'] }
   }
-  return `${hooksPath}（未配置 Deck 钩子）`
+  return { summary: `${hooksPath}（未配置 Deck 钩子）`, reasons: [] }
 }
 
 const inspectRegistrationRuntime = async (
@@ -1020,29 +1073,43 @@ const inspectRegistrationRuntime = async (
   managedDir: string,
   managedInfo: ManagedDirInspection,
   pluginDir: string,
-  reasons: Set<StatusReasonCode>,
-): Promise<{ mode: InstallMode; registeredPluginDir: string | undefined; nodeSummary: string; serverSummary: string }> => {
+): Promise<{
+  mode: InstallMode
+  registeredPluginDir: string | undefined
+  nodeSummary: string
+  serverSummary: string
+  missingEntrypoints: string[]
+  reasons: StatusReasonCode[]
+}> => {
   if (configInfo.kind === 'unregistered') {
-    reasons.add('unregistered')
-    return { mode: 'unregistered', registeredPluginDir: undefined, nodeSummary: '未检查（未注册）', serverSummary: '未检查（未注册）' }
+    return {
+      mode: 'unregistered',
+      registeredPluginDir: undefined,
+      nodeSummary: '未检查（未注册）',
+      serverSummary: '未检查（未注册）',
+      missingEntrypoints: [],
+      reasons: ['unregistered'],
+    }
   }
   if (configInfo.kind === 'invalid') {
-    reasons.add('config-invalid')
     return {
       mode: 'unregistered',
       registeredPluginDir: undefined,
       nodeSummary: `无效（${configInfo.detail}）`,
       serverSummary: `无效（${configInfo.detail}）`,
+      missingEntrypoints: [],
+      reasons: ['config-invalid'],
     }
   }
 
+  const reasons: StatusReasonCode[] = []
   const registeredPluginDir = configInfo.registeredPluginDir
   const targetsManaged = await pathsReferToSameTarget(configInfo.serverMainPath, join(managedDir, 'server', 'main.ts'))
   const mode: InstallMode = targetsManaged ? 'managed' : 'manual'
 
   const nodeOk = await checkRegisteredCommand(configInfo.command)
   if (!nodeOk) {
-    reasons.add('node-missing')
+    reasons.push('node-missing')
   }
   const nodeSummary = `${configInfo.command}（${nodeOk ? '存在且可执行' : '缺失或不可执行 [node-missing]'}）`
 
@@ -1050,28 +1117,32 @@ const inspectRegistrationRuntime = async (
   const serverReadable =
     serverStat?.isFile() === true && (await access(configInfo.serverMainPath, constants.R_OK).then(() => true, () => false))
   if (!serverReadable) {
-    reasons.add('plugin-missing')
+    reasons.push('plugin-missing')
   }
   const serverSummary = `${configInfo.serverMainPath} --host codex（${serverReadable ? '存在且可读' : '缺失或不可读 [plugin-missing]'}）`
 
+  let missingEntrypoints: string[] = []
   if (mode === 'managed') {
     if (managedInfo.state === 'absent') {
-      reasons.add('plugin-missing')
+      reasons.push('plugin-missing')
     } else if (managedInfo.state === 'invalid') {
-      reasons.add('registration-drift')
-    } else if ((await verifyRequiredEntrypoints(managedDir)).length > 0) {
-      reasons.add('plugin-missing')
+      reasons.push('registration-drift')
+    } else {
+      missingEntrypoints = await verifyRequiredEntrypoints(managedDir)
+      if (missingEntrypoints.length > 0) {
+        reasons.push('plugin-missing')
+      }
     }
   }
 
   if (!(await pathsReferToSameTarget(pluginDir, registeredPluginDir))) {
     const regDirExists = (await stat(registeredPluginDir).catch(() => undefined)) !== undefined
     if (regDirExists || resolve(pluginDir) !== resolve(registeredPluginDir)) {
-      reasons.add('registration-drift')
+      reasons.push('registration-drift')
     }
   }
 
-  return { mode, registeredPluginDir, nodeSummary, serverSummary }
+  return { mode, registeredPluginDir, nodeSummary, serverSummary, missingEntrypoints, reasons }
 }
 
 export const runCodexStatus = async (pluginDir: string, home = homedir()): Promise<{ exitCode: 0 | 1; output: string }> => {
@@ -1085,7 +1156,6 @@ export const runCodexStatus = async (pluginDir: string, home = homedir()): Promi
   const skillFile = join(skillDir, 'SKILL.md')
   const policyFile = join(skillDir, 'agents', 'openai.yaml')
 
-  const reasons = new Set<StatusReasonCode>()
   const currentVersion = await readManifestVersion(pluginDir).then(m => m.version, () => 'unknown')
   const [managedInfo, configInfo, lockStat, prevStat] = await Promise.all([
     inspectManagedDir(managedDir),
@@ -1094,32 +1164,27 @@ export const runCodexStatus = async (pluginDir: string, home = homedir()): Promi
     lstat(prevPath).catch(() => undefined),
   ])
 
-  if (lockStat !== undefined) {
-    reasons.add('lock-present')
-  }
-  if (prevStat !== undefined) {
-    reasons.add('swap-incomplete')
-  }
-
   const isRegistered = configInfo.kind === 'registered'
-  const { mode, registeredPluginDir, nodeSummary, serverSummary } = await inspectRegistrationRuntime(
-    configInfo,
-    managedDir,
-    managedInfo,
-    pluginDir,
-    reasons,
-  )
-  const [skillSummary, policySummary, hooksSummary] = await Promise.all([
-    inspectConfiguredSkill(skillFile, registeredPluginDir, isRegistered, reasons),
-    inspectSkillPolicy(policyFile, isRegistered, reasons),
-    inspectCodexHooks(hooksPath, isRegistered, reasons),
+  const registration = await inspectRegistrationRuntime(configInfo, managedDir, managedInfo, pluginDir)
+  const [skillResult, policyResult, hooksResult] = await Promise.all([
+    inspectConfiguredSkill(skillFile, registration.registeredPluginDir, isRegistered),
+    inspectSkillPolicy(policyFile, isRegistered),
+    inspectCodexHooks(hooksPath, isRegistered),
   ])
 
+  const reasons = new Set<StatusReasonCode>([
+    ...(lockStat !== undefined ? (['lock-present'] as const) : []),
+    ...(prevStat !== undefined ? (['swap-incomplete'] as const) : []),
+    ...registration.reasons,
+    ...skillResult.reasons,
+    ...policyResult.reasons,
+    ...hooksResult.reasons,
+  ])
   const reasonList = Array.from(reasons)
   const healthy = reasonList.length === 0
   const statusLabel = healthy
     ? '正常'
-    : mode === 'unregistered' && reasonList.length === 1 && reasonList[0] === 'unregistered'
+    : registration.mode === 'unregistered' && reasonList.length === 1 && reasonList[0] === 'unregistered'
       ? managedInfo.state === 'valid'
         ? '未注册（托管副本已保留）'
         : '未注册'
@@ -1129,21 +1194,23 @@ export const runCodexStatus = async (pluginDir: string, home = homedir()): Promi
     managedInfo.state === 'absent'
       ? `${managedDir}（不存在）`
       : managedInfo.state === 'valid'
-        ? `${managedDir}（有效托管副本，归属标记已核验，v${managedInfo.version}）`
+        ? registration.missingEntrypoints.length > 0
+          ? `${managedDir}（有效托管副本，归属标记已核验，v${managedInfo.version}；缺少必需入口：${registration.missingEntrypoints.join(', ')} [plugin-missing]）`
+          : `${managedDir}（有效托管副本，归属标记已核验，v${managedInfo.version}）`
         : `${managedDir}（异常：${managedInfo.detail}${managedInfo.version ? `，v${managedInfo.version}` : ''}）`
 
   const lines = [
     `状态：${statusLabel}`,
-    `安装模式：${mode}`,
+    `安装模式：${registration.mode}`,
     `原因码：${reasonList.length === 0 ? 'none' : reasonList.join(', ')}`,
     `当前 CLI：${pluginDir}（v${currentVersion}）`,
     `托管目录：${managedSummary}`,
     `Codex 注册（${configPath}）：${configInfo.kind === 'registered' ? '已注册' : configInfo.kind === 'unregistered' ? '未注册' : `无效（${configInfo.detail}）`}`,
-    `  node（command）：${nodeSummary}`,
-    `  入口（args）：${serverSummary}`,
-    `配置技能：${skillSummary}`,
-    `技能策略：${policySummary}`,
-    `Codex 钩子：${hooksSummary}`,
+    `  node（command）：${registration.nodeSummary}`,
+    `  入口（args）：${registration.serverSummary}`,
+    `配置技能：${skillResult.summary}`,
+    `技能策略：${policyResult.summary}`,
+    `Codex 钩子：${hooksResult.summary}`,
     `切换状态：锁=${lockStat !== undefined ? `${lockPath}（存在 [lock-present]）` : '无'}，旧版本备份=${prevStat !== undefined ? `${prevPath}（存在 [swap-incomplete]）` : '无'}`,
     '宿主运行态说明：Codex 钩子信任状态与桌面应用当前已加载版本均属宿主运行态，无法通过静态检查核实。',
   ]
@@ -1164,15 +1231,22 @@ const resolveLatestVersion = async (baseUrl: string, allowLoopbackHttp: boolean)
       signal: AbortSignal.timeout(30_000),
     })
   } catch (error: unknown) {
-    throw new Error(`无法连接发布源 ${latestUrl}：${error instanceof Error ? error.message : String(error)}`)
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new CliError(`Failed to reach release source ${latestUrl}: ${detail}`, `无法连接发布源 ${latestUrl}：${detail}`)
   }
   await response.body?.cancel().catch(() => undefined)
   if (![301, 302, 303, 307, 308].includes(response.status)) {
-    throw new Error(`解析最新版本失败：${latestUrl} 返回 HTTP ${response.status}（期望重定向到 /releases/tag/v<version>）`)
+    throw new CliError(
+      `Failed to resolve latest version: ${latestUrl} returned HTTP ${response.status} (expected 3xx redirect to /releases/tag/v<version>)`,
+      `解析最新版本失败：${latestUrl} 返回 HTTP ${response.status}（期望重定向到 /releases/tag/v<version>）`,
+    )
   }
   const location = response.headers.get('location')
   if (!location) {
-    throw new Error(`解析最新版本失败：${latestUrl} 缺少 Location 响应头`)
+    throw new CliError(
+      `Failed to resolve latest version: ${latestUrl} missing Location header`,
+      `解析最新版本失败：${latestUrl} 缺少 Location 响应头`,
+    )
   }
   return extractVersionFromRedirectLocation(location, latestUrl)
 }
@@ -1189,27 +1263,66 @@ const fetchBytesChecked = async (startUrl: string, allowLoopbackHttp: boolean): 
         signal: AbortSignal.timeout(60_000),
       })
     } catch (error: unknown) {
-      throw new Error(`下载失败 ${currentUrl}：${error instanceof Error ? error.message : String(error)}`)
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new CliError(`Download failed for ${currentUrl}: ${detail}`, `下载失败 ${currentUrl}：${detail}`)
     }
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get('location')
       await response.body?.cancel().catch(() => undefined)
       if (!location) {
-        throw new Error(`下载重定向缺少 Location：${currentUrl}`)
+        throw new CliError(`Download redirect missing Location header: ${currentUrl}`, `下载重定向缺少 Location：${currentUrl}`)
       }
       currentUrl = new URL(location, currentUrl).toString()
       continue
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined)
-      throw new Error(`下载失败 ${currentUrl}：HTTP ${response.status}`)
+      throw new CliError(`Download failed for ${currentUrl}: HTTP ${response.status}`, `下载失败 ${currentUrl}：HTTP ${response.status}`)
     }
     return Buffer.from(await response.arrayBuffer())
   }
-  throw new Error(`下载重定向次数超过上限（${MAX_REDIRECTS}）：${startUrl}`)
+  throw new CliError(
+    `Download exceeded maximum redirects (${MAX_REDIRECTS}): ${startUrl}`,
+    `下载重定向次数超过上限（${MAX_REDIRECTS}）：${startUrl}`,
+  )
 }
 
 // --- Zero-Host-Write Atomic `update` ---
+
+// Returns the first directory in `rootDir` (inclusive) that cannot be listed,
+// traversed, and modified (required for POSIX recursive `rm` during recovery
+// and swap), or undefined when `rootDir` does not exist or every directory is
+// writable. Does not follow symlinks.
+const findUnwritableDir = async (rootDir: string): Promise<string | undefined> => {
+  const rootStat = await lstat(rootDir).catch(() => undefined)
+  if (rootStat === undefined || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return undefined
+  }
+  const walk = async (dirPath: string): Promise<string | undefined> => {
+    const ok = await access(dirPath, constants.R_OK | constants.W_OK | constants.X_OK).then(() => true, () => false)
+    if (!ok) {
+      return dirPath
+    }
+    let names: string[]
+    try {
+      names = (await readdir(dirPath)).sort()
+    } catch {
+      return dirPath
+    }
+    for (const name of names) {
+      const childPath = join(dirPath, name)
+      const st = await lstat(childPath).catch(() => undefined)
+      if (st !== undefined && !st.isSymbolicLink() && st.isDirectory()) {
+        const blocked = await walk(childPath)
+        if (blocked !== undefined) {
+          return blocked
+        }
+      }
+    }
+    return undefined
+  }
+  return walk(rootDir)
+}
 
 export type UpdateOptions = {
   pluginDir: string
@@ -1303,7 +1416,7 @@ const validateUpdatePreconditions = async (
     baseUrl = validated.baseUrl
     isLoopbackHttp = validated.isLoopbackHttp
   } catch (error: unknown) {
-    return { ok: false, message: error instanceof Error ? error.message : String(error) }
+    return { ok: false, message: formatCliError(error) }
   }
 
   const rawPinned = versionFlag ?? (env.MATT_DECK_VERSION ? env.MATT_DECK_VERSION : undefined)
@@ -1312,14 +1425,29 @@ const validateUpdatePreconditions = async (
     try {
       pinnedVersion = normalizeVersionTag(rawPinned)
     } catch (error: unknown) {
-      return { ok: false, message: error instanceof Error ? error.message : String(error) }
+      return { ok: false, message: formatCliError(error) }
     }
   }
 
-  // Guard 4: ~/.matt-deck writability.
+  // Guard 4: ~/.matt-deck, ~/.matt-deck/plugin, and ~/.matt-deck/.plugin.prev
+  // shape & recursive directory writability (ADR-0008).
   const deckWritable = await access(deckHome, constants.W_OK | constants.X_OK).then(() => true, () => false)
   if (!deckWritable) {
     return { ok: false, message: `${deckHome} 不可写，已拒绝执行 update，未改动任何文件。` }
+  }
+  const unwritableManaged = await findUnwritableDir(managedDir)
+  if (unwritableManaged !== undefined) {
+    return { ok: false, message: `${unwritableManaged} 不可写，已拒绝执行 update，未改动任何文件。` }
+  }
+  const prevStat = await lstat(prevPath).catch(() => undefined)
+  if (prevStat !== undefined) {
+    if (prevStat.isSymbolicLink() || !prevStat.isDirectory()) {
+      return { ok: false, message: `${prevPath} 是符号链接或非目录，已拒绝执行 update，未改动任何文件。` }
+    }
+    const unwritablePrev = await findUnwritableDir(prevPath)
+    if (unwritablePrev !== undefined) {
+      return { ok: false, message: `${unwritablePrev} 不可写，已拒绝执行 update，未改动任何文件。` }
+    }
   }
 
   return {
@@ -1329,19 +1457,41 @@ const validateUpdatePreconditions = async (
 }
 
 const recoverLeftoverPrev = async (managedDir: string, prevPath: string): Promise<void> => {
+  const unwritableManaged = await findUnwritableDir(managedDir)
+  if (unwritableManaged !== undefined) {
+    throw new CliError(
+      `Managed plugin directory tree is not writable: ${unwritableManaged}`,
+      `${unwritableManaged} 不可写，已拒绝执行 update，未改动任何文件。`,
+    )
+  }
   const prevStat = await lstat(prevPath).catch(() => undefined)
   if (prevStat === undefined) {
     return
   }
+  if (prevStat.isSymbolicLink() || !prevStat.isDirectory()) {
+    throw new CliError(
+      `Leftover backup path is not a real directory: ${prevPath}`,
+      `${prevPath} 是符号链接或非目录，已停止 update 且未删除任何文件。`,
+    )
+  }
+  const unwritablePrev = await findUnwritableDir(prevPath)
+  if (unwritablePrev !== undefined) {
+    throw new CliError(
+      `Leftover backup directory tree is not writable: ${unwritablePrev}`,
+      `${unwritablePrev} 不可写，已拒绝执行 update，未改动任何文件。`,
+    )
+  }
   const prevInfo = await inspectManagedDir(prevPath)
   if (prevInfo.state !== 'valid') {
-    throw new Error(
+    throw new CliError(
+      `Invalid leftover backup directory ${prevPath}; aborting update without deleting files`,
       `检测到无效的切换残留 ${prevPath}（${prevInfo.state === 'invalid' ? prevInfo.detail : '不存在'}），已停止 update 且未删除任何文件。`,
     )
   }
   const missingInCurrent = await verifyRequiredEntrypoints(managedDir)
   if (missingInCurrent.length > 0) {
-    throw new Error(
+    throw new CliError(
+      `Current managed copy ${managedDir} is missing required entrypoints (${missingInCurrent.join(', ')}) while ${prevPath} is present; aborting update without deleting files`,
       `当前托管副本 ${managedDir} 缺少关键入口（${missingInCurrent.join(', ')}），且存在 ${prevPath}，已停止 update 且未删除任何文件。`,
     )
   }
@@ -1370,12 +1520,15 @@ const downloadVerifyAndStage = async (
     fetchBytesChecked(`${downloadBase}/SHA256SUMS`, isLoopbackHttp),
   ])
   if (!isUtf8(checksumsBytes)) {
-    throw new Error('SHA256SUMS is not valid UTF-8')
+    throw new CliError('SHA256SUMS is not valid UTF-8', 'SHA256SUMS 不是有效的 UTF-8')
   }
   const expectedDigest = parseSha256Sums(checksumsBytes.toString('utf8'), archiveName)
   const actualDigest = sha256Hex(archiveBytes)
   if (actualDigest !== expectedDigest) {
-    throw new Error(`SHA-256 校验失败（${archiveName}）：期望 ${expectedDigest}，实际 ${actualDigest}`)
+    throw new CliError(
+      `SHA-256 mismatch for ${archiveName}: expected ${expectedDigest}, got ${actualDigest}`,
+      `SHA-256 校验失败（${archiveName}）：期望 ${expectedDigest}，实际 ${actualDigest}`,
+    )
   }
 
   const downloadDir = join(stagingDir, 'download')
@@ -1396,7 +1549,10 @@ const downloadVerifyAndStage = async (
   await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir], { env: TAR_ENV })
   const topEntries = await readdir(extractDir)
   if (topEntries.length !== 1 || topEntries[0] !== ARCHIVE_ROOT_DIR) {
-    throw new Error(`归档解压顶层目录必须仅为 ${ARCHIVE_ROOT_DIR}，实际为 ${JSON.stringify(topEntries)}`)
+    throw new CliError(
+      `Extracted archive must contain only top-level directory "${ARCHIVE_ROOT_DIR}", got ${JSON.stringify(topEntries)}`,
+      `归档解压顶层目录必须仅为 ${ARCHIVE_ROOT_DIR}，实际为 ${JSON.stringify(topEntries)}`,
+    )
   }
   const stagedPluginDir = join(extractDir, ARCHIVE_ROOT_DIR)
   await auditExtractedPluginDir(stagedPluginDir)
@@ -1406,7 +1562,10 @@ const downloadVerifyAndStage = async (
   await writeFile(markerPath, `${JSON.stringify({ managed: true, version: targetVersion })}\n`, { mode: 0o644 })
   const stagedCheck = await inspectManagedDir(stagedPluginDir)
   if (stagedCheck.state !== 'valid' || stagedCheck.version !== targetVersion) {
-    throw new Error('暂存目录托管归属标记核验失败')
+    throw new CliError(
+      `Managed ownership marker verification failed in staging directory: ${stagedPluginDir}`,
+      `暂存目录托管归属标记核验失败：${stagedPluginDir}`,
+    )
   }
   return stagedPluginDir
 }
@@ -1424,35 +1583,58 @@ const atomicSwapManagedDir = async (
   try {
     await rename(stagedPluginDir, managedDir)
   } catch (swapError: unknown) {
+    const swapMsg = swapError instanceof Error ? swapError.message : String(swapError)
     try {
       await rename(prevPath, managedDir)
     } catch (rollbackError: unknown) {
       markPreserveDisk()
-      throw new Error(
-        `原子切换失败且回滚失败，已保留现场未删除目录：plugin=${managedDir}，prev=${prevPath}，staging=${stagedPluginDir}；切换错误=${swapError instanceof Error ? swapError.message : String(swapError)}；回滚错误=${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+      const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+      throw new CliError(
+        `Atomic swap and rollback both failed; preserved disk state (plugin=${managedDir}, prev=${prevPath}, staging=${stagedPluginDir}): swap=${swapMsg}; rollback=${rollbackMsg}`,
+        `原子切换失败且回滚失败，已保留现场未删除目录：plugin=${managedDir}，prev=${prevPath}，staging=${stagedPluginDir}；切换错误=${formatCliError(swapError)}；回滚错误=${formatCliError(rollbackError)}`,
       )
     }
-    throw new Error(`原子切换失败，已自动回滚至 v${currentVersion}：${swapError instanceof Error ? swapError.message : String(swapError)}`)
+    throw new CliError(
+      `Atomic swap failed and rolled back to v${currentVersion}: ${swapMsg}`,
+      `原子切换失败，已自动回滚至 v${currentVersion}：${formatCliError(swapError)}`,
+    )
   }
 
   try {
     const missingAfterSwap = await verifyRequiredEntrypoints(managedDir)
     if (missingAfterSwap.length > 0) {
-      throw new Error(`切换后缺少关键入口：${missingAfterSwap.join(', ')}`)
+      throw new CliError(
+        `Post-swap managed copy is missing required entrypoints: ${missingAfterSwap.join(', ')}`,
+        `切换后缺少关键入口：${missingAfterSwap.join(', ')}`,
+      )
     }
     await verifyThreeWayVersion(managedDir, targetVersion)
   } catch (verifyError: unknown) {
+    const verifyMsg = verifyError instanceof Error ? verifyError.message : String(verifyError)
     const failedTarget = join(stagingDir, 'failed-swap')
+    let movedAside = false
     try {
       await rename(managedDir, failedTarget)
+      movedAside = true
       await rename(prevPath, managedDir)
     } catch (rollbackError: unknown) {
       markPreserveDisk()
-      throw new Error(
-        `切换后校验失败且回滚失败，已保留现场：plugin=${managedDir}，prev=${prevPath}；校验错误=${verifyError instanceof Error ? verifyError.message : String(verifyError)}；回滚错误=${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+      const rollbackMsg = rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+      const pathsEn = movedAside
+        ? `plugin=${managedDir}, prev=${prevPath}, failed-swap=${failedTarget}`
+        : `plugin=${managedDir}, prev=${prevPath}`
+      const pathsZh = movedAside
+        ? `plugin=${managedDir}，prev=${prevPath}，failed-swap=${failedTarget}`
+        : `plugin=${managedDir}，prev=${prevPath}`
+      throw new CliError(
+        `Post-swap verification and rollback both failed; preserved disk state (${pathsEn}): verify=${verifyMsg}; rollback=${rollbackMsg}`,
+        `切换后校验失败且回滚失败，已保留现场：${pathsZh}；校验错误=${formatCliError(verifyError)}；回滚错误=${formatCliError(rollbackError)}`,
       )
     }
-    throw new Error(`切换后校验失败，已自动回滚至 v${currentVersion}：${verifyError instanceof Error ? verifyError.message : String(verifyError)}`)
+    throw new CliError(
+      `Post-swap verification failed and rolled back to v${currentVersion}: ${verifyMsg}`,
+      `切换后校验失败，已自动回滚至 v${currentVersion}：${formatCliError(verifyError)}`,
+    )
   }
 
   await rm(prevPath, { recursive: true, force: true })
@@ -1479,7 +1661,7 @@ export const runCodexUpdate = async (options: UpdateOptions): Promise<{ exitCode
         `检测到互斥锁已存在：${lockPath}\n请先确认没有其他 Matt Deck 安装或更新进程正在运行，再手动删除该锁目录后重试。`,
       )
     }
-    return fail(`无法创建互斥锁 ${lockPath}：${error instanceof Error ? error.message : String(error)}`)
+    return fail(`无法创建互斥锁 ${lockPath}：${formatCliError(error)}`)
   }
 
   let stagingDir: string | undefined
@@ -1507,7 +1689,7 @@ export const runCodexUpdate = async (options: UpdateOptions): Promise<{ exitCode
       stderr: '',
     }
   } catch (error: unknown) {
-    return fail(error instanceof Error ? error.message : String(error))
+    return fail(formatCliError(error))
   } finally {
     if (!preserveDisk && stagingDir !== undefined) {
       await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)

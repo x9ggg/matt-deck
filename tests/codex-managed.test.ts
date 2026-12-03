@@ -14,6 +14,7 @@ import { after, before, test } from 'node:test'
 import { promisify } from 'node:util'
 import { gzipSync } from 'node:zlib'
 
+import { CliError, normalizeVersionTag, parseSha256Sums, POLICY_MARK, validateReleaseBaseUrl } from '../plugin/cli/codex-managed.ts'
 import { archiveFileName, formatSha256Sums, packagePlugin } from '../scripts/package-plugin.ts'
 
 const execFileAsync = promisify(execFile)
@@ -1077,7 +1078,7 @@ test('update rejects tampered archives (traversal, absolute, symlink, hardlink, 
     server.state.assets.set(NEW_VERSION, mismatchArchive)
     const res = await runManagedCli(homeDir, ['update'], { MATT_DECK_RELEASE_BASE_URL: server.baseUrl })
     assert.equal(res.code, 1)
-    assert.match(res.stderr, /Version mismatch/)
+    assert.match(res.stderr, /版本号.*不一致/)
     await assertOldVersionIntactAndClean(homeDir)
   }
 })
@@ -1102,7 +1103,7 @@ test('update respects .plugin.lock, rejects non-HTTPS remote URL, symlinked/unma
       MATT_DECK_RELEASE_BASE_URL: 'http://example.com/x9ggg/matt-deck',
     })
     assert.equal(res.code, 1)
-    assert.match(res.stderr, /non-HTTPS/)
+    assert.match(res.stderr, /非 HTTPS/)
   }
 
   // 3. Unmanaged ~/.matt-deck/plugin (missing .matt-deck-managed)
@@ -1168,5 +1169,155 @@ test('update cleans valid leftover .plugin.prev before upgrading and refuses inv
     assert.equal(res.code, 1)
     assert.equal(server.requests.length, 0)
     assert.equal(await readFile(join(prevDir, 'precious.txt'), 'utf8'), 'do not delete\n')
+  }
+})
+
+test('update and install-codex.sh reject unwritable plugin or .plugin.prev directories (including nested subdirs) before network or disk mutation', AS_ROOT, async t => {
+  // 1. Unwritable plugin root and nested subdir for both `codex.ts update` and `install-codex.sh`
+  for (const mode of ['update', 'installer'] as const) {
+    for (const relTarget of ['', 'server'] as const) {
+      const { homeDir, server } = await installManagedV030(t)
+      const deckHome = join(homeDir, '.matt-deck')
+      const managedDir = join(deckHome, 'plugin')
+      const targetDir = relTarget === '' ? managedDir : join(managedDir, relTarget)
+      server.state.latestVersion = NEW_VERSION
+
+      await chmod(targetDir, 0o555)
+      try {
+        const res =
+          mode === 'update'
+            ? await runManagedCli(homeDir, ['update'], { MATT_DECK_RELEASE_BASE_URL: server.baseUrl })
+            : await runInstaller(homeDir, { MATT_DECK_RELEASE_BASE_URL: server.baseUrl })
+        assert.equal(res.code, 1, `${mode} plugin/${relTarget}`)
+        assert.equal(server.requests.length, 0, `${mode} plugin/${relTarget}`)
+        assert.deepEqual((await readdir(deckHome)).sort(), ['plugin'], `${mode} plugin/${relTarget}`)
+        assert.deepEqual(JSON.parse(await readFile(join(managedDir, '.matt-deck-managed'), 'utf8')), {
+          managed: true,
+          version: OLD_VERSION,
+        })
+      } finally {
+        await chmod(targetDir, 0o755).catch(() => undefined)
+      }
+    }
+  }
+
+  // 2. Unwritable .plugin.prev root and nested subdir for both `codex.ts update` and `install-codex.sh`
+  for (const mode of ['update', 'installer'] as const) {
+    for (const relTarget of ['', 'server'] as const) {
+      const { homeDir, server } = await installManagedV030(t)
+      const deckHome = join(homeDir, '.matt-deck')
+      const managedDir = join(deckHome, 'plugin')
+      const prevDir = join(deckHome, '.plugin.prev')
+      await cp(managedDir, prevDir, { recursive: true })
+      const targetDir = relTarget === '' ? prevDir : join(prevDir, relTarget)
+      server.state.latestVersion = NEW_VERSION
+
+      await chmod(targetDir, 0o555)
+      try {
+        const res =
+          mode === 'update'
+            ? await runManagedCli(homeDir, ['update'], { MATT_DECK_RELEASE_BASE_URL: server.baseUrl })
+            : await runInstaller(homeDir, { MATT_DECK_RELEASE_BASE_URL: server.baseUrl })
+        assert.equal(res.code, 1, `${mode} .plugin.prev/${relTarget}`)
+        assert.equal(server.requests.length, 0, `${mode} .plugin.prev/${relTarget}`)
+        assert.deepEqual((await readdir(deckHome)).sort(), ['.plugin.prev', 'plugin'], `${mode} .plugin.prev/${relTarget}`)
+        assert.deepEqual(JSON.parse(await readFile(join(managedDir, '.matt-deck-managed'), 'utf8')), {
+          managed: true,
+          version: OLD_VERSION,
+        })
+        assert.deepEqual(JSON.parse(await readFile(join(prevDir, '.matt-deck-managed'), 'utf8')), {
+          managed: true,
+          version: OLD_VERSION,
+        })
+      } finally {
+        await chmod(targetDir, 0o755).catch(() => undefined)
+      }
+    }
+  }
+})
+
+test('status, update, and uninstall handle quoted TOML table headers containing ] after [mcp_servers.matt_deck]', async t => {
+  const { homeDir, server } = await installManagedV030(t)
+  const configPath = join(homeDir, '.codex', 'config.toml')
+  const trailingSection = '\n[projects."/a[1]/repo"]\ntrust_level = "trusted"\n'
+  await writeFile(configPath, `${await readFile(configPath, 'utf8')}${trailingSection}`, 'utf8')
+  const configBeforeUpdate = await readFile(configPath)
+
+  const status = await runManagedCli(homeDir, ['status'])
+  assert.equal(status.code, 0, status.stdout + status.stderr)
+  assert.match(status.stdout, /安装模式：managed/)
+  assert.match(status.stdout, /原因码：none/)
+
+  server.state.latestVersion = NEW_VERSION
+  const updated = await runManagedCli(homeDir, ['update'], { MATT_DECK_RELEASE_BASE_URL: server.baseUrl })
+  assert.equal(updated.code, 0, updated.stderr)
+  assert.deepEqual(JSON.parse(await readFile(join(homeDir, '.matt-deck', 'plugin', '.matt-deck-managed'), 'utf8')), {
+    managed: true,
+    version: NEW_VERSION,
+  })
+  assert.deepEqual(await readFile(configPath), configBeforeUpdate)
+
+  const uninstalled = await runManagedCli(homeDir, ['uninstall'])
+  assert.equal(uninstalled.code, 0, uninstalled.stderr)
+  const configAfterUninstall = await readFile(configPath, 'utf8')
+  assert.ok(configAfterUninstall.includes('[projects."/a[1]/repo"]\ntrust_level = "trusted"\n'), configAfterUninstall)
+})
+
+test('status omits [skill-drift] when unregistered, names missing required entrypoints, and uninstall does not label unmanaged ~/.matt-deck/plugin as managed', async t => {
+  // 1. Unregistered status must not print [skill-drift] inline when skill/policy are dirs or drifted.
+  {
+    const homeDir = await makeTempHome(t)
+    const skillDir = join(homeDir, '.agents', 'skills', 'matt-deck-configure')
+    await mkdir(join(skillDir, 'SKILL.md'), { recursive: true })
+    await mkdir(join(skillDir, 'agents', 'openai.yaml'), { recursive: true })
+    const res = await runManualCli(homeDir, ['status'])
+    assert.equal(res.code, 1)
+    assert.match(res.stdout, /原因码：unregistered\n/)
+    assert.doesNotMatch(res.stdout, /\[skill-drift\]/)
+
+    await rm(join(skillDir, 'agents', 'openai.yaml'), { recursive: true, force: true })
+    await writeFile(join(skillDir, 'agents', 'openai.yaml'), `${POLICY_MARK}\npolicy:\n  allow_implicit_invocation: true\n`)
+    const resDriftedPolicy = await runManualCli(homeDir, ['status'])
+    assert.equal(resDriftedPolicy.code, 1)
+    assert.match(resDriftedPolicy.stdout, /原因码：unregistered\n/)
+    assert.doesNotMatch(resDriftedPolicy.stdout, /\[skill-drift\]/)
+  }
+
+  // 2. Managed status reports exact missing required entrypoint filename when plugin-missing triggers.
+  {
+    const { homeDir } = await installManagedV030(t)
+    await rm(join(homeDir, '.matt-deck', 'plugin', 'cli', 'end-session.ts'))
+    const res = await runManagedCli(homeDir, ['status'])
+    assert.equal(res.code, 1)
+    assert.match(res.stdout, /\bplugin-missing\b/)
+    assert.ok(res.stdout.includes('cli/end-session.ts'), res.stdout)
+  }
+
+  // 3. Uninstall must not claim an unmanaged ~/.matt-deck/plugin directory is Deck's managed copy.
+  {
+    const homeDir = await makeTempHome(t)
+    await runManualCli(homeDir, ['install'])
+    const fakePluginDir = join(homeDir, '.matt-deck', 'plugin')
+    await mkdir(fakePluginDir, { recursive: true })
+    await writeFile(join(fakePluginDir, 'user-data.txt'), 'keep\n')
+
+    const res = await runManualCli(homeDir, ['uninstall'])
+    assert.equal(res.code, 0, res.stderr)
+    assert.doesNotMatch(res.stdout, /托管副本/)
+    assert.equal(await readFile(join(fakePluginDir, 'user-data.txt'), 'utf8'), 'keep\n')
+  }
+
+  // 4. CliError preserves English Error.message for programmatic callers and Chinese display for CLI stderr.
+  for (const fn of [
+    () => normalizeVersionTag('not-semver'),
+    () => validateReleaseBaseUrl('http://example.com/x9ggg/matt-deck'),
+    () => parseSha256Sums('bad-line\n', 'matt-deck-plugin-v0.4.0.tar.gz'),
+  ]) {
+    assert.throws(fn, (error: unknown) => {
+      assert.ok(error instanceof CliError)
+      assert.doesNotMatch(error.message, /[\u4e00-\u9fff]/)
+      assert.match(error.display, /[\u4e00-\u9fff]/)
+      return true
+    })
   }
 })

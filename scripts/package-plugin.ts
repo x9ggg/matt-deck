@@ -1,7 +1,8 @@
 // Build and verify the zero-dependency GitHub Release plugin archive
 // (`matt-deck-plugin-v<version>.tar.gz` + `SHA256SUMS`) per ADR-0008.
-// Uses only Node built-in modules and `tar` so it runs directly on Node 22/24/26
-// with no third-party dependencies or build step.
+// Uses only Node built-in modules to build deterministic POSIX ustar `.tar.gz`
+// archives (and system `tar` for extraction/listing audits) so it runs directly
+// on Node 22/24/26 with no third-party dependencies or build step.
 import { isUtf8 } from 'node:buffer'
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -11,6 +12,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { gzipSync } from 'node:zlib'
 
 const execFileAsync = promisify(execFile)
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -212,7 +214,7 @@ const assertSafeEntryStat = (
   }
 }
 
-type StagedFile = {
+export type StagedFile = {
   relPath: string
   content: Buffer
   mode: number
@@ -303,20 +305,103 @@ export const parseSha256Sums = (content: string, expectedArchiveName: string): s
   return digest
 }
 
-const detectTarCreateFlags = async (): Promise<string[]> => {
-  try {
-    const { stdout, stderr } = await execFileAsync('tar', ['--version'], { env: TAR_ENV })
-    const versionText = `${stdout}\n${stderr}`
-    if (process.platform === 'darwin' && /bsdtar/i.test(versionText)) {
-      return ['--no-mac-metadata', '--no-xattrs']
-    }
-    if (/GNU tar/i.test(versionText)) {
-      return ['--no-xattrs']
-    }
-  } catch {
-    // Unknown tar flavor: rely on COPYFILE_DISABLE=1 and portable flags only.
+const TAR_BLOCK_SIZE = 512
+const MAX_USTAR_SIZE = 0o77777777777
+const MAX_USTAR_NAME_BYTES = 100
+const MAX_USTAR_PREFIX_BYTES = 155
+
+const splitUstarPath = (entryPath: string): { name: string; prefix: string } => {
+  if (Buffer.byteLength(entryPath, 'utf8') <= MAX_USTAR_NAME_BYTES) {
+    return { name: entryPath, prefix: '' }
   }
-  return []
+  const searchEnd = entryPath.endsWith('/') ? entryPath.length - 2 : entryPath.length - 1
+  for (let slash = entryPath.lastIndexOf('/', searchEnd); slash > 0; slash = entryPath.lastIndexOf('/', slash - 1)) {
+    const prefix = entryPath.slice(0, slash)
+    const name = entryPath.slice(slash + 1)
+    if (
+      name.length > 0 &&
+      Buffer.byteLength(name, 'utf8') <= MAX_USTAR_NAME_BYTES &&
+      Buffer.byteLength(prefix, 'utf8') <= MAX_USTAR_PREFIX_BYTES
+    ) {
+      return { name, prefix }
+    }
+  }
+  throw new Error(`Archive entry path exceeds POSIX ustar name/prefix limits: ${entryPath}`)
+}
+
+const buildUstarHeader = (entryPath: string, typeflag: '0' | '5', mode: number, size: number): Buffer => {
+  if (size < 0 || size > MAX_USTAR_SIZE) {
+    throw new Error(`Archive entry size out of POSIX ustar range (${size}): ${entryPath}`)
+  }
+  const { name, prefix } = splitUstarPath(entryPath)
+  const header = Buffer.alloc(TAR_BLOCK_SIZE, 0)
+
+  Buffer.from(name, 'utf8').copy(header, 0)
+  header.write(`${(mode & 0o7777).toString(8).padStart(7, '0')}\0`, 100, 8, 'ascii')
+  header.write('0000000\0', 108, 8, 'ascii')
+  header.write('0000000\0', 116, 8, 'ascii')
+  header.write(`${size.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii')
+  header.write('00000000000\0', 136, 12, 'ascii')
+  header.fill(0x20, 148, 156)
+  header.write(typeflag, 156, 1, 'ascii')
+  header.write('ustar\0', 257, 6, 'ascii')
+  header.write('00', 263, 2, 'ascii')
+  header.write('root\0', 265, 32, 'ascii')
+  header.write('root\0', 297, 32, 'ascii')
+  header.write('0000000\0', 329, 8, 'ascii')
+  header.write('0000000\0', 337, 8, 'ascii')
+  if (prefix.length > 0) {
+    Buffer.from(prefix, 'utf8').copy(header, 345)
+  }
+
+  let checksum = 0
+  for (let i = 0; i < TAR_BLOCK_SIZE; i += 1) {
+    checksum += header[i]!
+  }
+  header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii')
+  return header
+}
+
+export const buildDeterministicTarGz = (files: readonly StagedFile[]): Buffer => {
+  const sortedFiles = [...files].sort((a, b) => compareCodePoint(a.relPath, b.relPath))
+  const dirSet = new Set<string>([''])
+  for (const file of sortedFiles) {
+    const parts = file.relPath.split('/')
+    for (let depth = 1; depth < parts.length; depth += 1) {
+      dirSet.add(parts.slice(0, depth).join('/'))
+    }
+  }
+  const sortedDirs = Array.from(dirSet).sort(compareCodePoint)
+
+  const chunks: Buffer[] = []
+  for (const relDir of sortedDirs) {
+    const entryPath = relDir === '' ? `${ARCHIVE_ROOT_DIR}/` : `${ARCHIVE_ROOT_DIR}/${relDir}/`
+    chunks.push(buildUstarHeader(entryPath, '5', 0o755, 0))
+  }
+  for (const file of sortedFiles) {
+    const entryPath = `${ARCHIVE_ROOT_DIR}/${file.relPath}`
+    chunks.push(buildUstarHeader(entryPath, '0', file.mode, file.content.length))
+    if (file.content.length > 0) {
+      chunks.push(file.content)
+      const remainder = file.content.length % TAR_BLOCK_SIZE
+      if (remainder !== 0) {
+        chunks.push(Buffer.alloc(TAR_BLOCK_SIZE - remainder, 0))
+      }
+    }
+  }
+  chunks.push(Buffer.alloc(TAR_BLOCK_SIZE * 2, 0))
+
+  const compressed = gzipSync(Buffer.concat(chunks), { level: 9 })
+  if (compressed.length < 10 || compressed[0] !== 0x1f || compressed[1] !== 0x8b || (compressed[3]! & 0x02) !== 0) {
+    throw new Error('Unexpected gzip header produced by zlib.gzipSync')
+  }
+  // Zero RFC 1952 MTIME bytes (4..7) and fix OS byte (9) to Unix (3) for byte-for-byte determinism.
+  compressed[4] = 0
+  compressed[5] = 0
+  compressed[6] = 0
+  compressed[7] = 0
+  compressed[9] = 3
+  return compressed
 }
 
 const splitOutputLines = (stdout: string): string[] =>
@@ -776,26 +861,17 @@ export const packagePlugin = async (options: PackagePluginOptions): Promise<Pack
   const stagedFiles = await collectPluginFiles(pluginDir, privatePathPatterns)
 
   const archiveName = archiveFileName(version)
+  const archiveBytes = buildDeterministicTarGz(stagedFiles)
+  const digest = sha256Hex(archiveBytes)
+  const checksumContent = formatSha256Sums(digest, archiveName)
+
   const stageParent = await realpath(await mkdtemp(join(tmpdir(), 'matt-deck-stage-')))
-  const stagePluginDir = join(stageParent, ARCHIVE_ROOT_DIR)
   const tmpArchivePath = join(stageParent, archiveName)
   const tmpChecksumsPath = join(stageParent, 'SHA256SUMS')
 
   try {
-    await mkdir(stagePluginDir, { recursive: true })
-    for (const file of stagedFiles) {
-      const destPath = join(stagePluginDir, file.relPath)
-      await mkdir(dirname(destPath), { recursive: true })
-      await writeFile(destPath, file.content, { mode: file.mode })
-    }
-
-    const tarExtraFlags = await detectTarCreateFlags()
-    const archiveMembers = stagedFiles.map(file => `${ARCHIVE_ROOT_DIR}/${file.relPath}`)
-    await execFileAsync(
-      'tar',
-      ['-c', '-z', ...tarExtraFlags, '-f', tmpArchivePath, '-C', stageParent, ...archiveMembers],
-      { env: TAR_ENV },
-    )
+    await writeFile(tmpArchivePath, archiveBytes)
+    await writeFile(tmpChecksumsPath, checksumContent, 'utf8')
 
     const [entries, verboseLines] = await Promise.all([
       listArchiveEntries(tmpArchivePath),
@@ -803,11 +879,6 @@ export const packagePlugin = async (options: PackagePluginOptions): Promise<Pack
     ])
     auditTarVerboseListing(verboseLines)
     auditArchiveEntries(entries)
-
-    const archiveBytes = await readFile(tmpArchivePath)
-    const digest = sha256Hex(archiveBytes)
-    const checksumContent = formatSha256Sums(digest, archiveName)
-    await writeFile(tmpChecksumsPath, checksumContent, 'utf8')
 
     if (options.verify) {
       await verifyPluginArchive({

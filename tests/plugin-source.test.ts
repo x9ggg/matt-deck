@@ -2,7 +2,7 @@
 // run as copied, with no `npm install` or build step.
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -323,11 +323,76 @@ test('package-plugin CLI builds a verified archive + SHA256SUMS and runs cleanly
     },
   )
 
-  // Re-running into the same outDir is idempotent and leaves valid outputs.
+  // Re-running into the same outDir is idempotent and byte-for-byte identical.
   const second = await packagePlugin({ outDir, tag: `v${version}`, verify: false })
   assert.equal(second.archiveName, archiveName)
+  assert.equal(second.sha256, actualSha256)
+  assert.equal((await readFile(archivePath)).equals(archiveBytes), true)
   const secondChecksums = await readFile(checksumsPath, 'utf8')
+  assert.equal(secondChecksums, checksumsText)
   assert.equal(parseSha256Sums(secondChecksums, archiveName), second.sha256)
+})
+
+test('packagePlugin produces byte-for-byte deterministic tar.gz archives across separate runs, mtimes, and long paths', async t => {
+  const version = await verifyPluginVersion(PLUGIN)
+  const outDir1 = await makeTempDir(t, 'deck-det-out-1-')
+  const outDir2 = await makeTempDir(t, 'deck-det-out-2-')
+  const fixture = await copyPluginFixture(t)
+
+  // Perturb every file and directory mtime in the copied fixture to verify
+  // archive bytes do not depend on filesystem timestamps or output paths.
+  const fixedTime = new Date(1_700_000_000_000)
+  const touchTree = async (dir: string): Promise<void> => {
+    for (const name of await readdir(dir)) {
+      const fullPath = join(dir, name)
+      const st = await lstat(fullPath)
+      if (st.isDirectory()) {
+        await touchTree(fullPath)
+      }
+      await utimes(fullPath, fixedTime, fixedTime)
+    }
+    await utimes(dir, fixedTime, fixedTime)
+  }
+  await touchTree(fixture)
+
+  const run1 = await packagePlugin({ outDir: outDir1, tag: `v${version}`, verify: false })
+  await new Promise(resolveDelay => setTimeout(resolveDelay, 20))
+  const run2 = await packagePlugin({ pluginDir: fixture, outDir: outDir2, tag: `v${version}`, verify: false })
+
+  const [bytes1, bytes2, sums1, sums2] = await Promise.all([
+    readFile(run1.archivePath),
+    readFile(run2.archivePath),
+    readFile(run1.sha256SumsPath, 'utf8'),
+    readFile(run2.sha256SumsPath, 'utf8'),
+  ])
+
+  assert.equal(run1.sha256, run2.sha256)
+  assert.equal(bytes1.equals(bytes2), true)
+  assert.equal(sums1, sums2)
+  // RFC 1952 gzip header: zero MTIME (bytes 4..7) and Unix OS byte (3).
+  assert.deepEqual(bytes1.subarray(4, 8), Buffer.from([0, 0, 0, 0]))
+  assert.equal(bytes1[9], 3)
+
+  // Verify tar headers do not leak local OS username and report root owner.
+  const { stdout: verboseStdout } = await execFileAsync('tar', ['-tvzf', run1.archivePath])
+  const verboseLines = verboseStdout.split('\n').filter(line => line.length > 0)
+  assert.ok(verboseLines.length > 0)
+  for (const line of verboseLines) {
+    assert.match(line, /\broot\b/)
+  }
+
+  // Verify POSIX ustar `prefix` field handles archive entry paths > 100 bytes cleanly with real `tar`.
+  const longFixture = await copyPluginFixture(t)
+  const longRelDir = join('codex', 'a'.repeat(40), 'b'.repeat(40))
+  const longRelFile = join(longRelDir, 'long-entry-name.txt')
+  await mkdir(join(longFixture, longRelDir), { recursive: true })
+  await writeFile(join(longFixture, longRelFile), 'ustar-prefix-payload\n', 'utf8')
+  const longOutDir = await makeTempDir(t, 'deck-det-long-out-')
+  const longResult = await packagePlugin({ pluginDir: longFixture, outDir: longOutDir, tag: `v${version}`, verify: false })
+
+  const extractDir = await makeTempDir(t, 'deck-det-long-extract-')
+  await execFileAsync('tar', ['-xzf', longResult.archivePath, '-C', extractDir])
+  assert.equal(await readFile(join(extractDir, ARCHIVE_ROOT_DIR, longRelFile), 'utf8'), 'ustar-prefix-payload\n')
 })
 
 test('package-plugin CLI reports clean exit codes for help, bad args, and tag mismatch', async t => {
