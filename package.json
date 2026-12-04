@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "test": "node --test 'tests/*.test.ts' && claude plugin test plugin",
-    "check": "./node_modules/.bin/tsc --noEmit --strict --skipLibCheck --module nodenext --target esnext --allowImportingTsExtensions --typeRoots ./node_modules/@types --types node plugin/server/main.ts plugin/cli/main.ts plugin/cli/end-session.ts plugin/cli/codex.ts tests/*.test.ts"
+    "test:node22": "if [ -n \"${NODE22_BIN:-}\" ]; then NODE22=\"$NODE22_BIN\"; elif node -v 2>/dev/null | grep -q '^v22\\.'; then NODE22=\"$(command -v node)\"; else NODE22=\"\"; for p in /opt/homebrew/opt/node@22/bin/node /usr/local/opt/node@22/bin/node; do [ -x \"$p\" ] && NODE22=\"$p\" && break; done; fi; [ -n \"$NODE22\" ] && [ -x \"$NODE22\" ] && \"$NODE22\" -v 2>/dev/null | grep -q '^v22\\.' || { echo \"Expected an executable Node 22 binary (got: ${NODE22:-none}); set NODE22_BIN or install node@22.\" >&2; exit 1; }; if [ \"$(basename \"$NODE22\")\" = \"node\" ]; then PATH=\"$(dirname \"$NODE22\"):$PATH\"; fi; export PATH; \"$NODE22\" --test 'tests/*.test.ts'",
+    "check": "./node_modules/.bin/tsc --noEmit --strict --skipLibCheck --module nodenext --target esnext --allowImportingTsExtensions --typeRoots ./node_modules/@types --types node plugin/server/main.ts plugin/cli/main.ts plugin/cli/end-session.ts plugin/cli/codex.ts scripts/*.ts tests/*.test.ts"
   },
   "devDependencies": {
     "@types/jsdom": "30.0.0",
