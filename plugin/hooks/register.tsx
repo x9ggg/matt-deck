@@ -8,9 +8,10 @@ import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 import type {
   Ask,
   ConfigView,
+  ContainerMapView,
   DeckAskAnswer,
-  DeckConfigAnswer,
   DeckExecuteAnswer,
+  DeckMapAnswer,
   DeckOccupyAnswer,
   DeckRecommendationAnswer,
   DeckReleaseAnswer,
@@ -31,13 +32,31 @@ import type {
   View,
 } from '../types'
 import {
+  errorMessage,
+  isAskAnswer,
+  isConfigAnswer,
+  isExecuteAnswer,
+  isMapAnswer,
+  isOccupyAnswer,
+  isRecommendationAnswer,
+  isReleaseAnswer,
+  isSkillAnswer,
+  isSkillsAnswer,
+  isTaskAnswer,
+  isTasksAnswer,
+  parseMcpJson,
+} from './mcp.ts'
+import type { DeckCallOutcome, McpToolReply, Validator, WatchedDeckCallOutcome } from './mcp.ts'
+import {
   compareTaskKeys,
+  containerNeedsMap,
   displayTaskKey,
   drawPane,
   formatTaskFailure,
   normalizeTaskKey,
   numericTaskKey,
   parentKeyOf,
+  selectedContainer,
   sessionName,
   taskArg,
   taskDisplayOf,
@@ -80,12 +99,13 @@ const view = atom(
     config: { status: 'loading' },
     tasks: { status: 'loading' },
     details: {},
+    maps: {},
     skills: { status: 'loading' },
     skillTexts: {},
     checkedAt: 0,
     isUnanswered: false,
   } as View,
-  { shape: 'view-7' },
+  { shape: 'view-8' },
 )
 
 const nav = atom({ plugin: 'matt-deck', key: 'nav' } as const, { tab: 'tasks', filter: 'all', page: 0 } as Nav, {
@@ -108,12 +128,12 @@ const UNANSWERED_MS = 10_000
 type OverdueCall = { isCurrent: () => boolean; stillCurrent: () => Promise<boolean> }
 const overdueWatched = new Set<OverdueCall>()
 
-const hasOtherOverdue = async (self: OverdueCall) => {
+const hasOtherOverdue = async (self?: OverdueCall) => {
   for (const entry of [...overdueWatched]) {
     if (entry === self) {
       continue
     }
-    if (await entry.stillCurrent()) {
+    if ((await entry.stillCurrent()) && overdueWatched.has(entry)) {
       return true
     }
     if (!entry.isCurrent()) {
@@ -171,7 +191,89 @@ const callWatched = async (
   }
 }
 
-const textOf = (answer: { content: { text?: string }[] }) => answer.content.map(block => block.text ?? '').join('\n')
+const executeDeckCall = async <T,>(
+  $: EngineInterface,
+  tool: string,
+  validate: Validator<T>,
+  invoke: (server: string) => Promise<McpToolReply>,
+  isCurrent?: () => boolean,
+): Promise<WatchedDeckCallOutcome<T>> => {
+  const isStale = () => isCurrent !== undefined && !isCurrent()
+  let deck: Awaited<ReturnType<EngineInterface['mcp']['connect']>>
+  try {
+    deck = await $.mcp.connect('deck')
+  } catch (error) {
+    return isStale()
+      ? { status: 'stale' }
+      : {
+          status: 'service-error',
+          message: errorMessage(error, `Failed to connect to Deck service for ${tool}`),
+          isRejected: true,
+        }
+  }
+  if (isStale()) {
+    return { status: 'stale' }
+  }
+  if (!deck.isConnected) {
+    return { status: 'unreachable', message: deck.message }
+  }
+  let reply: McpToolReply
+  try {
+    reply = await invoke(deck.server)
+  } catch (error) {
+    return isStale()
+      ? { status: 'stale' }
+      : { status: 'service-error', message: errorMessage(error, `${tool} call failed`), isRejected: true }
+  }
+  if (isStale()) {
+    return { status: 'stale' }
+  }
+  const parsed = parseMcpJson(tool, reply, validate)
+  if (!parsed.ok) {
+    return { status: 'service-error', message: parsed.message, isRejected: false }
+  }
+
+  return { status: 'ok', value: parsed.value }
+}
+
+const callDeckTool = <T,>(
+  $: EngineInterface,
+  tool: string,
+  args: Record<string, unknown>,
+  validate: Validator<T>,
+): Promise<DeckCallOutcome<T>> =>
+  executeDeckCall($, tool, validate, server => $.mcp.call(server, tool, args)) as Promise<DeckCallOutcome<T>>
+
+const callWatchedDeckTool = <T,>(
+  $: EngineInterface,
+  tool: string,
+  validate: Validator<T>,
+  options: {
+    call: (server: string) => Promise<McpToolReply>
+    isCurrent: () => boolean
+  },
+): Promise<WatchedDeckCallOutcome<T>> => executeDeckCall($, tool, validate, options.call, options.isCurrent)
+
+const callDeckAnswer = async <T, K extends 'service' | 'failed'>(
+  $: EngineInterface,
+  tool: string,
+  args: Record<string, unknown>,
+  validate: Validator<T>,
+  serviceFailureKind: K,
+): Promise<T | { ok: false; failure: { kind: 'unreachable' | K; message: string } }> => {
+  const outcome = await callDeckTool($, tool, args, validate)
+  if (outcome.status === 'ok') {
+    return outcome.value
+  }
+
+  return {
+    ok: false,
+    failure: {
+      kind: outcome.status === 'unreachable' ? 'unreachable' : serviceFailureKind,
+      message: outcome.message,
+    },
+  }
+}
 
 // Only this Pane's current lifetime remembers its reads and announcements.
 // Kept out of reactive/persisted state so a restored Session never replays
@@ -189,8 +291,29 @@ let isPaneOpen = false
 // started earlier never overwrites the Tasks or checkedAt of a newer read,
 // and replacing the object on session end or /clear retires reads from the
 // previous Session.
-const freshTaskReads = () => ({ started: 0, applied: 0 })
+const freshTaskReads = () => ({ started: 0, applied: 0, inFlight: new Set<number>() })
 let taskReads = freshTaskReads()
+
+const hasNewerTaskReadInFlight = (reads: ReturnType<typeof freshTaskReads>, order: number) => {
+  for (const active of reads.inFlight) {
+    if (active > order) {
+      return true
+    }
+  }
+
+  return false
+}
+
+// Ordering and in-flight deduplication for on-demand single-container Map View
+// reads within the current Session lifetime; `listGen` advances whenever a
+// newer `deck_tasks` list lands so stale in-flight map reads are ignored.
+const freshMapReads = () => ({
+  listGen: 0,
+  started: 0,
+  applied: new Map<TaskKey, number>(),
+  inFlight: new Map<TaskKey, number>(),
+})
+let mapReads = freshMapReads()
 
 const allTasks = (list: TaskList) => [...list.containers, ...Object.values(list.groups).flat()]
 
@@ -239,64 +362,187 @@ const loadConfig = async (
   isCurrent: () => boolean,
   expectedSession: string,
 ): Promise<ConfigView | undefined> => {
-  const deck = await $.mcp.connect('deck')
-  if (!isCurrent()) {
+  // The host relays the tool's result as text, not as structuredContent.
+  const outcome = await callWatchedDeckTool($, 'deck_config', isConfigAnswer, {
+    call: server => callWatched($, server, 'deck_config', {}, isCurrent, expectedSession),
+    isCurrent,
+  })
+  if (outcome.status === 'stale') {
     return undefined
   }
-  if (!deck.isConnected) {
-    return { status: 'unreachable', message: deck.message }
+  if (outcome.status === 'unreachable') {
+    return { status: 'unreachable', message: outcome.message }
   }
-  const answer = await callWatched($, deck.server, 'deck_config', {}, isCurrent, expectedSession)
-  if (answer.isError) {
-    return { status: 'error', message: textOf(answer) }
+  if (outcome.status === 'service-error') {
+    return { status: 'error', message: outcome.message }
   }
-  // The host relays the tool's result as text, not as structuredContent.
-  const result: DeckConfigAnswer = JSON.parse(answer.content[0]!.text!)
+  const result = outcome.value
 
   return result.configured
     ? { status: 'configured', workspace: result.workspace, config: result.config }
     : { status: 'unconfigured', workspace: result.workspace }
 }
 
+// Reads one Spec's or Map's full Map View on demand when its direct Child
+// Tasks are not all present in the bounded `deck_tasks` list. Keeps any
+// previously loaded map in sight while refreshing or on failure.
+const loadMap = async ($: EngineInterface, task: TaskKey, refresh = false) => {
+  const reads = mapReads
+  const listGen = reads.listGen
+  const readOrder = ++reads.started
+  const isCurrent = () => reads === mapReads && reads.listGen === listGen
+  reads.inFlight.set(task, readOrder)
+  try {
+    const startedSession = await $.session.id()
+    if (!isCurrent()) {
+      return
+    }
+    await update($, view, current => {
+      if (!isCurrent()) {
+        return current
+      }
+      const before = current.maps?.[task]?.map
+
+      return {
+        ...current,
+        maps: {
+          ...(current.maps ?? {}),
+          [task]: { status: 'loading', ...(before === undefined ? {} : { map: before }) },
+        },
+      }
+    })
+    if (!isCurrent()) {
+      return
+    }
+    const answer: DeckMapAnswer = await callDeckAnswer(
+      $,
+      'deck_map',
+      { session: startedSession, task: taskArg(task), ...(refresh ? { refresh: true } : {}) },
+      isMapAnswer,
+      'service',
+    )
+    const sessionId = await $.session.id()
+    if (!isCurrent() || readOrder <= (reads.applied.get(task) ?? 0) || sessionId !== startedSession) {
+      return
+    }
+    reads.applied.set(task, readOrder)
+
+    await update($, view, current => {
+      if (!isCurrent() || readOrder < (reads.applied.get(task) ?? 0)) {
+        return current
+      }
+      const before = current.maps?.[task]?.map
+      const next: ContainerMapView = answer.ok
+        ? { status: 'loaded', map: answer.map }
+        : { status: 'failed', failure: answer.failure, ...(before === undefined ? {} : { map: before }) }
+
+      return { ...current, maps: { ...(current.maps ?? {}), [task]: next } }
+    })
+  } finally {
+    if (reads.inFlight.get(task) === readOrder) {
+      reads.inFlight.delete(task)
+    }
+  }
+}
+
+// The Task Key of the Spec or Map currently shown in the Map View if it needs
+// an on-demand `deck_map` fetch (at least one direct Child Task missing from
+// `list`); undefined when not viewing a truncated Spec/Map.
+const activeTruncatedMapKey = (list: TaskList, currentNav: Nav): TaskKey | undefined => {
+  if (currentNav.tab !== 'map' || currentNav.switching === true || currentNav.detail !== undefined) {
+    return undefined
+  }
+  const container = selectedContainer(list, currentNav.map)
+  if (container === undefined || !containerNeedsMap(list, container)) {
+    return undefined
+  }
+
+  return taskKeyOf(container)
+}
+
+// Fetches the selected Spec's or Map's Map View on demand only when at least
+// one of its direct Child Tasks is missing from `list` and the cached map is
+// absent, stale, orphaned in `loading`, or explicitly retried.
+const ensureMap = async (
+  $: EngineInterface,
+  { retryFailed = false, refresh = false }: { retryFailed?: boolean; refresh?: boolean } = {},
+) => {
+  const currentView = await read($, view)
+  if (currentView.config.status !== 'configured') {
+    return
+  }
+  const list = currentView.tasks.status === 'loading' ? undefined : currentView.tasks.list
+  if (list === undefined) {
+    return
+  }
+  const currentNav = await read($, nav)
+  const key = activeTruncatedMapKey(list, currentNav)
+  if (key === undefined || mapReads.inFlight.has(key)) {
+    return
+  }
+  const existing = currentView.maps?.[key]
+  const shouldLoad =
+    existing === undefined ||
+    existing.stale === true ||
+    existing.status === 'loading' ||
+    (retryFailed && existing.status === 'failed')
+  if (!shouldLoad) {
+    return
+  }
+  await loadMap($, key, refresh)
+}
+
+type TaskLoadOutcome = 'loaded' | 'failed' | 'superseded'
+
 // Reads the Tasks from the Deck service; `refresh` reads past its cache. A
 // failed read keeps the Tasks read before it.
-const loadTasks = async ($: EngineInterface, refresh: boolean) => {
+const loadTasks = async ($: EngineInterface, refresh: boolean): Promise<TaskLoadOutcome> => {
   const watching = unlocks
   const order = ++watching.started
   const reads = taskReads
   const readOrder = ++reads.started
+  reads.inFlight.add(readOrder)
   const startedSession = $.session.id()
   const isCurrent = () => reads === taskReads && readOrder > reads.applied
-  const deck = await $.mcp.connect('deck')
-  if (!isCurrent()) {
-    return
-  }
   let answer: DeckTasksAnswer
-  if (!deck.isConnected) {
-    answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
-  } else {
-    try {
-      const result = await callWatched(
-        $,
-        deck.server,
-        'deck_tasks',
-        refresh ? { refresh: true } : {},
-        isCurrent,
-        startedSession,
-      )
-      answer = result.isError
-        ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
-        : JSON.parse(result.content[0]!.text!)
-    } catch {
-      return
+  let checkedAt: number
+  let sessionId: string
+  try {
+    const outcome = await callWatchedDeckTool($, 'deck_tasks', isTasksAnswer, {
+      call: server =>
+        callWatched($, server, 'deck_tasks', refresh ? { refresh: true } : {}, isCurrent, startedSession),
+      isCurrent,
+    })
+    if (outcome.status === 'stale') {
+      return 'superseded'
     }
+    const isRejected = outcome.status === 'service-error' && outcome.isRejected
+    answer =
+      outcome.status === 'ok'
+        ? outcome.value
+        : outcome.status === 'unreachable'
+          ? { ok: false, failure: { kind: 'unreachable', message: outcome.message } }
+          : { ok: false, failure: { kind: 'service', message: outcome.message } }
+    checkedAt = await $.clock.now()
+    sessionId = await $.session.id()
+    const expectedSession = await startedSession
+    if (reads !== taskReads || readOrder <= reads.applied || sessionId !== expectedSession) {
+      return 'superseded'
+    }
+    if (isRejected && (hasNewerTaskReadInFlight(reads, readOrder) || (await hasOtherOverdue()))) {
+      return 'superseded'
+    }
+    if (reads !== taskReads || readOrder <= reads.applied || (isRejected && hasNewerTaskReadInFlight(reads, readOrder))) {
+      return 'superseded'
+    }
+    reads.applied = readOrder
+    if (answer.ok) {
+      mapReads.listGen++
+      mapReads.inFlight.clear()
+    }
+  } finally {
+    reads.inFlight.delete(readOrder)
   }
-  const checkedAt = await $.clock.now()
-  const sessionId = await $.session.id()
-  if (reads !== taskReads || readOrder <= reads.applied || sessionId !== (await startedSession)) {
-    return
-  }
-  reads.applied = readOrder
 
   await update($, view, current => {
     if (reads !== taskReads || readOrder < reads.applied) {
@@ -306,12 +552,38 @@ const loadTasks = async ($: EngineInterface, refresh: boolean) => {
     const tasks: TasksView = answer.ok
       ? { status: 'loaded', list: answer }
       : { status: 'failed', failure: answer.failure, ...(before === undefined ? {} : { list: before }) }
+    let maps = current.maps ?? {}
+    if (answer.ok) {
+      const retained: Record<TaskKey, ContainerMapView> = {}
+      for (const [key, entry] of Object.entries(maps)) {
+        const container = answer.containers.find(each => taskKeyOf(each) === key)
+        if (container !== undefined && containerNeedsMap(answer, container) && entry.map !== undefined) {
+          retained[key] = { ...entry, stale: true }
+        }
+      }
+      maps = retained
+    }
 
-    return { ...current, tasks, checkedAt, isUnanswered: false }
+    return { ...current, tasks, maps, checkedAt, isUnanswered: false }
   })
-  if (answer.ok && reads === taskReads && readOrder >= reads.applied && sessionId !== endedSession) {
-    await announceClosed($, answer, watching, order)
+  if (reads !== taskReads || readOrder < reads.applied) {
+    return 'superseded'
   }
+  if (answer.ok && sessionId !== endedSession) {
+    const currentNav = await read($, nav)
+    if (reads !== taskReads || readOrder < reads.applied) {
+      return 'superseded'
+    }
+    if (sessionId !== endedSession) {
+      const mapKey = activeTruncatedMapKey(answer, currentNav)
+      if (mapKey !== undefined && !mapReads.inFlight.has(mapKey)) {
+        void loadMap($, mapKey, false)
+      }
+      await announceClosed($, answer, watching, order)
+    }
+  }
+
+  return answer.ok ? 'loaded' : 'failed'
 }
 
 // Reads one Task's detail from the Deck service. A detail read before stays
@@ -322,17 +594,14 @@ const loadTask = async ($: EngineInterface, task: TaskKey) => {
       ? { ...current, details: { ...current.details, [task]: { status: 'loading' } as DetailView } }
       : current,
   )
-  const deck = await $.mcp.connect('deck')
-  let answer: DeckTaskAnswer
-  if (!deck.isConnected) {
-    answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
-  } else {
-    const num = numericTaskKey(task)
-    const result = await $.mcp.call(deck.server, 'deck_task', num !== null ? { number: num } : { task })
-    answer = result.isError
-      ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
-      : JSON.parse(result.content[0]!.text!)
-  }
+  const num = numericTaskKey(task)
+  const answer: DeckTaskAnswer = await callDeckAnswer(
+    $,
+    'deck_task',
+    num !== null ? { number: num } : { task },
+    isTaskAnswer,
+    'service',
+  )
 
   const detail: DetailView = answer.ok
     ? { status: 'loaded', task: answer.task, reports: answer.reports }
@@ -342,16 +611,7 @@ const loadTask = async ($: EngineInterface, task: TaskKey) => {
 
 // Reads the skills of the Skill Source from the Deck service.
 const loadSkills = async ($: EngineInterface) => {
-  const deck = await $.mcp.connect('deck')
-  let answer: DeckSkillsAnswer
-  if (!deck.isConnected) {
-    answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
-  } else {
-    const result = await $.mcp.call(deck.server, 'deck_skills', {})
-    answer = result.isError
-      ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
-      : JSON.parse(result.content[0]!.text!)
-  }
+  const answer: DeckSkillsAnswer = await callDeckAnswer($, 'deck_skills', {}, isSkillsAnswer, 'failed')
   const skills: SkillsView = answer.ok
     ? { status: 'loaded', skills: answer.skills }
     : { status: 'failed', failure: answer.failure }
@@ -366,16 +626,7 @@ const loadSkillText = async ($: EngineInterface, name: string) => {
       ? { ...current, skillTexts: { ...current.skillTexts, [name]: { status: 'loading' } as SkillTextView } }
       : current,
   )
-  const deck = await $.mcp.connect('deck')
-  let answer: DeckSkillAnswer
-  if (!deck.isConnected) {
-    answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
-  } else {
-    const result = await $.mcp.call(deck.server, 'deck_skill', { name })
-    answer = result.isError
-      ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
-      : JSON.parse(result.content[0]!.text!)
-  }
+  const answer: DeckSkillAnswer = await callDeckAnswer($, 'deck_skill', { name }, isSkillAnswer, 'failed')
   const text: SkillTextView = answer.ok
     ? { status: 'loaded', skill: answer.skill }
     : { status: 'failed', failure: answer.failure }
@@ -439,14 +690,7 @@ const looksLikeLocalRefAttempt = (reference: string) => {
 // to report the result and its Acceptance Evidence through deck_report.
 const executeTask = async ($: EngineInterface, task: TaskKey, surface: RenderSurface) => {
   const display = displayTaskKey(task)
-  const deck = await $.mcp.connect('deck')
-  let answer: DeckExecuteAnswer
-  if (!deck.isConnected) {
-    answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
-  } else {
-    const result = await $.mcp.call(deck.server, 'deck_execute', { task: taskArg(task) })
-    answer = result.isError ? { ok: false, failure: { kind: 'failed', message: textOf(result) } } : JSON.parse(result.content[0]!.text!)
-  }
+  const answer: DeckExecuteAnswer = await callDeckAnswer($, 'deck_execute', { task: taskArg(task) }, isExecuteAnswer, 'service')
   if (!answer.ok) {
     const { config } = await read($, view)
     $.ui.toast(
@@ -487,20 +731,13 @@ const takeOverTask = async ($: EngineInterface, task: TaskKey, from: string, sur
     return
   }
   const { sessionId, config } = await read($, view)
-  const deck = await $.mcp.connect('deck')
-  let answer: DeckOccupyAnswer
-  if (!deck.isConnected) {
-    answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
-  } else {
-    const result = await $.mcp.call(deck.server, 'deck_occupy', {
-      session: sessionId,
-      task: taskArg(task),
-      takeOver: from,
-    })
-    answer = result.isError
-      ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
-      : JSON.parse(result.content[0]!.text!)
-  }
+  const answer: DeckOccupyAnswer = await callDeckAnswer(
+    $,
+    'deck_occupy',
+    { session: sessionId, task: taskArg(task), takeOver: from },
+    isOccupyAnswer,
+    'service',
+  )
   if (!answer.ok) {
     $.ui.toast(`${display} 没有接管：${localFailureMessage(answer.failure, config)}`)
   } else if (!answer.occupied) {
@@ -517,16 +754,7 @@ const takeOverTask = async ($: EngineInterface, task: TaskKey, from: string, sur
 const releaseTask = async ($: EngineInterface, task: TaskKey, session: string) => {
   const display = displayTaskKey(task)
   const { config } = await read($, view)
-  const deck = await $.mcp.connect('deck')
-  let answer: DeckReleaseAnswer
-  if (!deck.isConnected) {
-    answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
-  } else {
-    const result = await $.mcp.call(deck.server, 'deck_release', { task: taskArg(task), session })
-    answer = result.isError
-      ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
-      : JSON.parse(result.content[0]!.text!)
-  }
+  const answer: DeckReleaseAnswer = await callDeckAnswer($, 'deck_release', { task: taskArg(task), session }, isReleaseAnswer, 'service')
   if (!answer.ok) {
     $.ui.toast(`${display} 的 Occupancy 没有释放：${localFailureMessage(answer.failure, config)}`)
   } else if (!answer.released) {
@@ -545,19 +773,7 @@ const releaseTask = async ($: EngineInterface, task: TaskKey, session: string) =
 const occupyTask = async ($: EngineInterface, reference: string) => {
   const { sessionId, config } = await read($, view)
   const isLocal = config.status === 'configured' && config.config.taskSource.type === 'local-markdown'
-  const deck = await $.mcp.connect('deck')
-  let answer: DeckOccupyAnswer
-  if (!deck.isConnected) {
-    answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
-  } else {
-    const result = await $.mcp.call(deck.server, 'deck_occupy', {
-      session: sessionId,
-      reference,
-    })
-    answer = result.isError
-      ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
-      : JSON.parse(result.content[0]!.text!)
-  }
+  const answer: DeckOccupyAnswer = await callDeckAnswer($, 'deck_occupy', { session: sessionId, reference }, isOccupyAnswer, 'service')
   const taskKey = normalizeTaskKey(answer.task)
   const display = taskKey === undefined ? undefined : displayTaskKey(taskKey)
   const prefix = display === undefined ? '' : `${display} `
@@ -594,16 +810,7 @@ const occupyTask = async ($: EngineInterface, reference: string) => {
 // A turn begun while it was being made holds it again, to be made anew.
 const sendRequest = async ($: EngineInterface) => {
   const { config } = await read($, view)
-  const deck = await $.mcp.connect('deck')
-  let answer: DeckAskAnswer
-  if (!deck.isConnected) {
-    answer = { ok: false, failure: { kind: 'unreachable', message: deck.message } }
-  } else {
-    const result = await $.mcp.call(deck.server, 'deck_ask', {})
-    answer = result.isError
-      ? { ok: false, failure: { kind: 'failed', message: textOf(result) } }
-      : JSON.parse(result.content[0]!.text!)
-  }
+  const answer: DeckAskAnswer = await callDeckAnswer($, 'deck_ask', {}, isAskAnswer, 'service')
   const notSent = async (message: string) => {
     await update($, ask, current => ({ ...current, status: 'none' as const }))
     $.ui.toast(`“我现在该做什么”没有发出：${message}`)
@@ -652,14 +859,8 @@ const askNow = async ($: EngineInterface) => {
 // The end of the request's turn: the Recommendation the agent reported for
 // it, or else the turn's answer.
 const answerRequest = async ($: EngineInterface, requestId: string, text: string) => {
-  const deck = await $.mcp.connect('deck')
-  let answer: DeckRecommendationAnswer = { found: false }
-  if (deck.isConnected) {
-    const result = await $.mcp.call(deck.server, 'deck_recommendation', { requestId })
-    if (!result.isError) {
-      answer = JSON.parse(result.content[0]!.text!)
-    }
-  }
+  const outcome = await callDeckTool($, 'deck_recommendation', { requestId }, isRecommendationAnswer)
+  const answer: DeckRecommendationAnswer = outcome.status === 'ok' ? outcome.value : { found: false }
   await update($, ask, current =>
     current.requestId === requestId
       ? {
@@ -735,8 +936,11 @@ const readSession = ($: EngineInterface, sessionId: string, isStart = false) => 
         return
       }
       taskReads = freshTaskReads()
+      mapReads = freshMapReads()
       await update($, view, current =>
-        !isCurrent() ? current : { ...current, sessionId, config, isUnanswered: false },
+        !isCurrent()
+          ? current
+          : { ...current, sessionId, config, ...(current.sessionId === sessionId ? {} : { maps: {} }), isUnanswered: false },
       )
       if (!isCurrent()) {
         return
@@ -936,6 +1140,7 @@ export const register: Register = on => {
     }
     unlocks = freshUnlocks()
     taskReads = freshTaskReads()
+    mapReads = freshMapReads()
     if (e.reason === 'clear') {
       await update($, ask, current => (current.status === 'held' ? { ...current, status: 'none' as const } : current))
     }
@@ -1047,6 +1252,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     // A drawing may not write the state: the check goes after it.
     $.clock.after(0, () => void ensureSession($))
+    $.clock.after(0, () => void ensureMap($))
     const isInline = e.props.placement === 'inline'
     const moveFocus = async (key: string | undefined) => {
       if (key !== undefined) {
@@ -1091,6 +1297,9 @@ export const register: Register = on => {
       if ((before.detail !== undefined && tab === before.detail.from) || (before.skill !== undefined && tab === 'skills')) {
         await moveFocus(left.focus)
       }
+      if (tab === 'map') {
+        void ensureMap($, { retryFailed: true })
+      }
     }
 
     return drawPane($.ui.resolve(e), e.props, await read($, view), await read($, nav), await read($, ask), {
@@ -1113,8 +1322,18 @@ export const register: Register = on => {
           await $.ui.open(isShown ? DETAIL_OPEN : LIST_OPEN)
         })(),
       refresh: () => {
-        void loadTasks($, true)
+        const tasksDone = loadTasks($, true)
         void loadSkills($)
+        void (async () => {
+          const currentNav = await read($, nav)
+          if (currentNav.detail?.from === currentNav.tab) {
+            void loadTask($, currentNav.detail.path.at(-1)!)
+          }
+          const outcome = await tasksDone
+          if (outcome === 'failed') {
+            await ensureMap($, { retryFailed: true, refresh: true })
+          }
+        })()
       },
       showTab: tab => void showTab(tab),
       // Drills into a Task: from the list's row, which the focus goes back
@@ -1141,6 +1360,9 @@ export const register: Register = on => {
           })
           if (after.detail === undefined) {
             await toList(after.tab, after.focus)
+            if (after.tab === 'map') {
+              void ensureMap($)
+            }
           }
         })(),
       // Drills into a skill's text from its row, which the focus goes back to.
@@ -1212,6 +1434,7 @@ export const register: Register = on => {
           if (isInline && before.tab !== 'map') {
             await $.ui.open(DETAIL_OPEN)
           }
+          void ensureMap($, { retryFailed: true })
         })(),
       // The focus goes onto the Spec or Map shown, and back onto the node it
       // was on.
@@ -1224,6 +1447,7 @@ export const register: Register = on => {
         void (async () => {
           const after = await update($, nav, current => ({ ...current, switching: false, mapPage: 0 }))
           await moveFocus(after.focus)
+          void ensureMap($)
         })(),
     })
   })

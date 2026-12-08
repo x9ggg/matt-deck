@@ -12,7 +12,7 @@ import { readProjectConfig, writeProjectConfig } from '../kernel/config.ts'
 import { hookReceivedAt, receiveHookCall } from '../kernel/hook.ts'
 import { inspectProject } from '../kernel/inspect.ts'
 import { displayTaskKey, isPositiveInt, numericTaskKey, parseTaskKeyInput } from '../kernel/keys.ts'
-import { mapViews } from '../kernel/maps.ts'
+import { mapViewOf, mapViews } from '../kernel/maps.ts'
 import {
   bareNumberMessage,
   beat,
@@ -68,6 +68,7 @@ const workspace = workspaceAt(process.cwd())
 // Occupancy is not cached: every answer has it as the local state holds it
 // then, whichever Session recorded it.
 const TASKS_CACHE_MS = 15_000
+const DEFAULT_DONE_LIMIT = 20
 const sourceCache = createSourceCache(() => resolveTaskSource(workspace), TASKS_CACHE_MS)
 const readSource = (refresh: boolean): Promise<CachedRead> => sourceCache.read(refresh)
 
@@ -195,15 +196,34 @@ const tools = {
   },
   deck_tasks: {
     description:
-      'List the Tasks of this project from its Task Source, grouped as ready, inProgress, blocked and done. Reads are cached for a short while; refresh reads the Task Source again.',
+      'List the Tasks of this project from its Task Source, grouped as ready, inProgress, blocked and done. By default groups.done returns at most 20 most-recently closed Tasks while doneTotal gives the exact pre-truncation closed count; pass doneLimit (non-negative integer, or null for all) to adjust. containers, ready, inProgress and blocked are never truncated. Reads are cached for a short while; refresh reads the Task Source again.',
     inputSchema: {
       type: 'object',
       properties: {
         refresh: { type: 'boolean', description: 'Read the Task Source again instead of answering from the cache.' },
+        doneLimit: {
+          type: ['integer', 'null'],
+          minimum: 0,
+          description:
+            'Maximum number of most-recently closed Tasks to return in groups.done (default 20; 0 for none; null for all). doneTotal always gives the exact pre-truncation count.',
+        },
       },
       additionalProperties: false,
     },
-    run: async ({ refresh }: any): Promise<ToolResult> => {
+    run: async ({ refresh, doneLimit }: any): Promise<ToolResult> => {
+      let limit: number | null
+      if (doneLimit === undefined) {
+        limit = DEFAULT_DONE_LIMIT
+      } else if (doneLimit === null) {
+        limit = null
+      } else if (typeof doneLimit === 'number' && Number.isSafeInteger(doneLimit) && doneLimit >= 0) {
+        limit = doneLimit
+      } else {
+        return {
+          content: [{ type: 'text', text: 'deck_tasks doneLimit must be a non-negative integer or null' }],
+          isError: true,
+        }
+      }
       let read
       try {
         read = await readSource(refresh === true)
@@ -218,25 +238,48 @@ const tools = {
         return { content: [{ type: 'text', text: JSON.stringify(failed) }], structuredContent: failed, isError: false }
       }
       const list = tasksOf(read)
+      const answer =
+        limit === null || list.groups.done.length <= limit
+          ? list
+          : { ...list, groups: { ...list.groups, done: list.groups.done.slice(0, limit) } }
 
-      return { content: [{ type: 'text', text: JSON.stringify(list) }], structuredContent: list, isError: false }
+      return { content: [{ type: 'text', text: JSON.stringify(answer) }], structuredContent: answer, isError: false }
     },
   },
   deck_map: {
     description:
-      'For the Pane: the Tasks of this project as deck_tasks lists them, and, from the same read, as maps every Spec and Map of this project, open ones first, each with its goal (the first sentence of the first paragraph of text in its body, past code blocks, lists with the paragraphs indented under their items, quotes, tables with or without leading pipes, details, other HTML, definitions of links and footnotes, images and paragraphs of only white space or zero-width characters, its Markdown and inline HTML as plain text, entities as their characters, or null; the Pane shows at most two lines of it) and its Child Tasks in the order its Map View shows them: ready; in progress, the asking Session\'s first, then other Sessions\', then Orphaned; blocked, each blocker before the Tasks it blocks; closed. Each Child Task says when it was last updated and which open Tasks it blocks. A Pending Closeout Spec carries as closeoutPrompt the closeout check the Pane prefills; every other Spec or Map, null. Reads as deck_tasks does, from its cache; refresh reads the Task Source again.',
+      'For the Pane: without task, the Tasks of this project as deck_tasks lists them (with untruncated groups.done), and, from the same read, as maps every Spec and Map of this project, open ones first, each with its goal (the first sentence of the first paragraph of text in its body, past code blocks, lists with the paragraphs indented under their items, quotes, tables with or without leading pipes, details, other HTML, definitions of links and footnotes, images and paragraphs of only white space or zero-width characters, its Markdown and inline HTML as plain text, entities as their characters, or null; the Pane shows at most two lines of it) and its Child Tasks in the order its Map View shows them: ready; in progress, the asking Session\'s first, then other Sessions\', then Orphaned; blocked, each blocker before the Tasks it blocks; closed. Each Child Task says when it was last updated and which open Tasks it blocks. A Pending Closeout Spec carries as closeoutPrompt the closeout check the Pane prefills; every other Spec or Map, null. With task (a canonical Task Key or positive integer GitHub issue number), computes and returns only that Spec or Map as { ok: true, fetchedAt, map } without global groups or other containers. Reads as deck_tasks does, from its cache; refresh reads the Task Source again.',
     inputSchema: {
       type: 'object',
       properties: {
         session: { type: 'string', minLength: 1, description: 'The id of the Session asking.' },
         refresh: { type: 'boolean', description: 'Read the Task Source again instead of answering from the cache.' },
+        task: {
+          type: ['integer', 'string'],
+          minimum: 1,
+          minLength: 1,
+          description:
+            'Optional Task Key (or GitHub issue number) of a single Spec or Map to return as { ok: true, fetchedAt, map } without global groups or other containers.',
+        },
       },
       required: ['session'],
       additionalProperties: false,
     },
-    run: async ({ session, refresh }: any): Promise<ToolResult> => {
+    run: async ({ session, refresh, task: rawTask }: any): Promise<ToolResult> => {
       if (typeof session !== 'string' || session === '') {
         return { content: [{ type: 'text', text: 'deck_map takes the id of the Session asking' }], isError: true }
+      }
+      const task = rawTask === undefined ? undefined : parseTaskKeyInput(rawTask)
+      if (rawTask !== undefined && task === undefined) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: 'deck_map task must be a canonical Task Key or positive integer GitHub issue number',
+            },
+          ],
+          isError: true,
+        }
       }
       let answer: object
       try {
@@ -244,7 +287,21 @@ const tools = {
         // One list, its Occupancies settled once, for the Tasks and their
         // Map Views alike.
         const list = tasksOf(read)
-        answer = { ...list, maps: mapViews(list, read.source, session) }
+        if (task === undefined) {
+          answer = { ...list, maps: mapViews(list, read.source, session) }
+        } else {
+          const map = mapViewOf(list, read.source, session, task)
+          answer =
+            map === undefined
+              ? {
+                  ok: false,
+                  failure: {
+                    kind: 'failed',
+                    message: `Task ${displayTaskKey(task)} is not a Spec or Map in this Task Source`,
+                  },
+                }
+              : { ok: true, fetchedAt: list.fetchedAt, map }
+        }
       } catch (error: any) {
         if (!(error instanceof TaskSourceError)) {
           throw error

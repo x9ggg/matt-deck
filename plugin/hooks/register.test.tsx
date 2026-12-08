@@ -19,7 +19,12 @@ const CONFIGURED = {
   },
 }
 
-type Answer = { structuredContent?: unknown; isError: boolean; text?: string }
+type Answer = {
+  structuredContent?: unknown
+  isError: boolean
+  text?: string
+  content?: { type: string; text?: string }[]
+}
 
 // A Task as `deck_tasks` lists it. Unless told otherwise it declares a
 // Blocking Edge to each of its blockers and to nothing else, and its
@@ -68,6 +73,7 @@ const tasks = (lists: {
   inProgress?: object[]
   blocked?: object[]
   done?: object[]
+  doneTotal?: number
   diagnostics?: object[]
 }) => ({
   isError: false,
@@ -83,6 +89,7 @@ const tasks = (lists: {
       blocked: (lists.blocked ?? []).map(each => ({ isExecutable: false, ...each })),
       done: (lists.done ?? []).map(each => ({ isExecutable: false, ...each })),
     },
+    ...(lists.doneTotal === undefined ? {} : { doneTotal: lists.doneTotal }),
     ...(lists.diagnostics === undefined ? {} : { diagnostics: lists.diagnostics }),
   },
 })
@@ -254,32 +261,36 @@ const engine = (
   {
     config,
     tasks = () => PROJECT,
+    map = () => ({ isError: false, structuredContent: { ok: false, failure: { kind: 'failed', message: 'not mocked' } } }),
     detail = task => detailOf(task as number),
     isNarrow = false,
     skills = () => SKILLS,
-    skillText = name => skillTextOf(skills(), name),
+    skillText = name => skillTextOf(skills() as Answer, name),
     draft = '',
     canFill = true,
     waitFor = () => undefined,
     connecting = () => undefined,
+    onSessionId,
+    onOpen,
     ask = asked,
     recommendation = () => ({ isError: false, structuredContent: { found: false } }),
     occupy = session => ({ isError: false, structuredContent: { ok: true, occupied: true, ...heldBy(session) } }),
     occupyRaw,
     release = () => ({ isError: false, structuredContent: { ok: true, released: true } }),
     execute = task =>
-      (skills().structuredContent as any)?.skills?.some((skill: any) => skill.name === 'implement')
+      ((skills() as Answer).structuredContent as any)?.skills?.some((skill: any) => skill.name === 'implement')
         ? { isError: false, structuredContent: { ok: true, prompt: executedBy(task as number) } }
         : { isError: false, structuredContent: { ok: false, failure: { kind: 'unknown-skill', message: 'the Skill Source has no skill named implement' } } },
     isDropped = () => false,
     run = () => ({ exitCode: 0, stdout: '', stderr: '' }),
   }: {
-    config: Answer | undefined
+    config: Answer | Promise<Answer> | (() => Answer | Promise<Answer>) | undefined
     tasks?: () => Answer | Promise<Answer>
-    detail?: (task: any) => Answer
+    map?: (args: Record<string, unknown>) => Answer | Promise<Answer>
+    detail?: (task: any) => Answer | Promise<Answer>
     isNarrow?: boolean
-    skills?: () => Answer
-    skillText?: (name: string) => Answer
+    skills?: () => Answer | Promise<Answer>
+    skillText?: (name: string) => Answer | Promise<Answer>
     // What the prompt box holds, and whether the host lets it be filled.
     draft?: string
     canFill?: boolean
@@ -288,19 +299,23 @@ const engine = (
     waitFor?: (tool: string) => Promise<void> | undefined
     // What a connection to the Deck service waits on before it is made.
     connecting?: () => Promise<void> | undefined
+    // What `$.session.id()` waits on before answering, for testing post-call races.
+    onSessionId?: () => Promise<void> | undefined
+    // What `$.ui.open()` waits on before answering, for testing navigation races.
+    onOpen?: (e: { id: string; rows?: number }) => Promise<void> | undefined
     // What `deck_ask` answers at its `count`th call, and `deck_recommendation`
     // for a request.
-    ask?: (count: number) => Answer
-    recommendation?: (requestId: string) => Answer
+    ask?: (count: number) => Answer | Promise<Answer>
+    recommendation?: (requestId: string) => Answer | Promise<Answer>
     // What `deck_occupy` answers for a Session and a Task, or raw arguments.
-    occupy?: (session: string, task: any) => Answer
-    occupyRaw?: (args: Record<string, unknown>) => Answer
+    occupy?: (session: string, task: any) => Answer | Promise<Answer>
+    occupyRaw?: (args: Record<string, unknown>) => Answer | Promise<Answer>
     // What `deck_release` answers for a Task.
-    release?: (task: any) => Answer
+    release?: (task: any) => Answer | Promise<Answer>
     // What `deck_execute` answers for a Task: by default its Execute Prompt
     // as this fake Deck service writes it where the Skill Source holds
     // implement, else why not.
-    execute?: (task: any) => Answer
+    execute?: (task: any) => Answer | Promise<Answer>
     // Whether a hook beneath stops a prompt sent with `text`.
     isDropped?: (text: string) => boolean
     // What a command the Mod runs on the host ends with; one that throws
@@ -335,7 +350,14 @@ const engine = (
 
   seen.clock = mock.clock(on, { now: NOW })
   clock = seen.clock
-  on('session.id', () => ({ value: seen.sessionId }))
+  on('session.id', () => {
+    const waiting = onSessionId?.()
+    if (waiting !== undefined) {
+      return waiting.then(() => ({ value: seen.sessionId }))
+    }
+
+    return { value: seen.sessionId }
+  })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('mcp.connect', async () => {
@@ -354,41 +376,50 @@ const engine = (
     const answer =
       e.tool === 'deck_tasks'
         ? await tasks()
-        : e.tool === 'deck_task'
-          ? detail(e.args!.number ?? e.args!.task)
-          : e.tool === 'deck_skills'
-            ? skills()
-            : e.tool === 'deck_skill'
-              ? skillText(e.args!.name as string)
-              : e.tool === 'deck_ask'
-                ? ask(++asks)
-                : e.tool === 'deck_recommendation'
-                  ? recommendation(e.args!.requestId as string)
-                  : e.tool === 'deck_occupy'
-                    ? occupyRaw !== undefined
-                      ? occupyRaw(e.args!)
-                      : occupiedBy(e.args!, occupy)
-                    : e.tool === 'deck_release'
-                      ? release(e.args!.task)
-                      : e.tool === 'deck_execute'
-                        ? execute(e.args!.task)
-                        : config!
+        : e.tool === 'deck_map'
+          ? await map(e.args!)
+          : e.tool === 'deck_task'
+            ? await detail(e.args!.number ?? e.args!.task)
+            : e.tool === 'deck_skills'
+              ? await skills()
+              : e.tool === 'deck_skill'
+                ? await skillText(e.args!.name as string)
+                : e.tool === 'deck_ask'
+                  ? await ask(++asks)
+                  : e.tool === 'deck_recommendation'
+                    ? await recommendation(e.args!.requestId as string)
+                    : e.tool === 'deck_occupy'
+                      ? occupyRaw !== undefined
+                        ? await occupyRaw(e.args!)
+                        : occupiedBy(e.args!, (s, t) => occupy(s, t) as Answer)
+                      : e.tool === 'deck_release'
+                        ? await release(e.args!.task)
+                        : e.tool === 'deck_execute'
+                          ? await execute(e.args!.task)
+                          : typeof config === 'function'
+                            ? await config()
+                            : await config!
 
     return {
       value: {
         // As the host relays it: the result as text, no structuredContent.
-        content: [{ type: 'text', text: answer.text ?? JSON.stringify(answer.structuredContent) }],
+        content: answer.content ?? [{ type: 'text', text: answer.text ?? JSON.stringify(answer.structuredContent) }],
         isError: answer.isError,
       },
     }
   })
   on('ui.open', (_, e) => {
-    const isPlaced = !(isNarrow && seen.opened.length === 0)
-    seen.opened.push(e.id)
-    seen.openedRows.push(e.rows)
-    panes = [...panes.filter(pane => pane.id !== e.id), { id: e.id, isPlaced }]
+    const finish = () => {
+      const isPlaced = !(isNarrow && seen.opened.length === 0)
+      seen.opened.push(e.id)
+      seen.openedRows.push(e.rows)
+      panes = [...panes.filter(pane => pane.id !== e.id), { id: e.id, isPlaced }]
 
-    return { value: isPlaced ? { isPlaced } : { isPlaced, reason: 'narrow' } }
+      return { value: isPlaced ? { isPlaced } : { isPlaced, reason: 'narrow' } }
+    }
+    const waiting = onOpen?.(e)
+
+    return waiting === undefined ? finish() : waiting.then(finish)
   })
   on('ui.close', (_, e) => {
     seen.closed.push(e.id)
@@ -805,7 +836,7 @@ test('the tasks tab lists open Specs and Maps first, then the Tasks by group', a
 const noneReady = (kind: 'spec' | 'map') =>
   tasks({
     containers: [
-      spec(1, '规格：里程碑一，Claude Code 上的 Matt Deck 闭环', [2, 3, 5, 7], { closed: 1, inProgress: 1, total: 4 }, { kind }),
+      spec(1, '规格：里程碑一，Claude Code 上的 Matt Deck 闭环', [3, 5, 7], { closed: 0, inProgress: 1, total: 3 }, { kind }),
     ],
     inProgress: [task(3, 'Pane 布局设计', { labels: ['ready-for-human'], parent: 1, occupant: '3f9c21d0-other' })],
     blocked: [
@@ -1380,7 +1411,7 @@ const FAILURES = [
   { answer: failed('unauthenticated', 'To get started with GitHub CLI, please run:  gh auth login'), says: 'gh 未登录。运行 gh auth login 后按 r 重试。' },
   { answer: failed('offline', 'error connecting to api.github.com'), says: '连不上 GitHub。检查网络后按 r 重试。' },
   { answer: failed('gh-missing'), says: '找不到 gh 命令。安装 GitHub CLI 后按 r 重试。' },
-  { answer: { isError: true, text: 'boom' }, says: 'gh 出错：boom。按 r 重试。' },
+  { answer: { isError: true, text: 'boom' }, says: 'Deck 服务出错：boom。按 r 重试。' },
 ]
 for (const { answer, says } of FAILURES) {
   test(`a Task Source that cannot be read says why, not an empty list: ${says}`, async ($, on) => {
@@ -5928,4 +5959,1162 @@ test('local Markdown missing root shows empty Task Source state, while diagnosti
   await inlineUi.press({ key: 'back' })
   expect((await texts(inlineUi)).join('')).toContain('▲ 4 诊断')
   await inlineUi.unmount()
+})
+
+test('bounded groups.done keeps true filter/group/fold/container counts and shows recent-window notice in 已完成 filter (docked and above the prompt)', async ($, on) => {
+  const recentDone = Array.from({ length: 20 }, (_, i) => {
+    const number = 175 - i
+    return task(number, `已完成 ${number}`, {
+      isOpen: false,
+      parent: 1,
+      closedAt: `2026-11-${String(20 - i).padStart(2, '0')}T12:00:00Z`,
+    })
+  })
+  const truncated = tasks({
+    containers: [
+      spec(
+        1,
+        '历史规格',
+        [2, 3, 4, ...Array.from({ length: 170 }, (_, i) => 6 + i)],
+        { closed: 170, inProgress: 1, total: 173 },
+      ),
+    ],
+    ready: [task(2, '可执行项', { parent: 1 })],
+    inProgress: [task(3, '进行中项', { parent: 1, occupant: 'a1b2c3d4-session' })],
+    blocked: [task(4, '阻塞项', { parent: 1, blockers: [2] })],
+    done: recentDone,
+    doneTotal: 175,
+  })
+  const seen = engine(on, { config: { structuredContent: CONFIGURED, isError: false }, tasks: () => truncated })
+  await start($)
+  await seen.clock.settle()
+
+  // Docked: filter bar, 已完成 header, fold count, and Spec childCounts reflect true totals.
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect((await ui.find({ key: 'filter' }))?.text).toBe('全部 178  ◇ 1  ▶ 1  □ 1  ◆ 175')
+  const dockedAllLines = await texts(ui)
+  expect(dockedAllLines).toContain('已完成 175')
+  expect((await ui.find({ key: 'more:done' }))?.text).toBe('  还有 170 个')
+
+  // Focus on Spec #1: action bar childCounts uses progress.closed (170), not truncated done count (20).
+  await focus($, 'task:1')
+  expect(await ui.find({ type: 'Box', text: /◇ 1  ▶ 1  □ 1  ◆ 170/ })).toBeDefined()
+
+  // Switch to 已完成 filter: renders recent items + non-blocking Chinese truncation notice.
+  await ui.press({ key: 'more:done' })
+  const dockedDoneLines = await texts(ui)
+  expect(await ui.find({ key: 'task:175' })).toBeDefined()
+  expect(dockedDoneLines.join(' ')).toContain('仅显示最近 20 条（共 175 条），完整历史在 Task Source 查看')
+  await ui.unmount()
+
+  // Above the prompt: top bar counts use true totals and 已完成 filter shows recent-window notice.
+  const inlineUi = await $.ui.mount({ ...INLINE, surface: 'terminal' })
+  expect(await texts(inlineUi, 'Box')).toContainEqual(expect.stringContaining('◆ 175/178'))
+  expect((await inlineUi.find({ key: 'filter' }))?.text).toBe('◆ 175')
+  expect((await texts(inlineUi)).join(' ')).toContain('仅显示最近 20 条（共 175 条），完整历史在 Task Source 查看')
+  await inlineUi.unmount()
+})
+
+test('untruncated groups.done (and payloads omitting doneTotal) show no recent-window notice', async ($, on) => {
+  const seen = engine(on, { config: { structuredContent: CONFIGURED, isError: false }, tasks: () => PROJECT })
+  await start($)
+  await seen.clock.settle()
+  for (const target of [PANE_TARGET, INLINE]) {
+    const ui = await $.ui.mount({ ...target, surface: 'terminal' })
+    for (let i = 0; i < 4; i++) {
+      await ui.press({ key: 'filter' })
+    }
+    expect((await texts(ui)).join(' ')).not.toContain('仅显示最近')
+    // Cycle back to all for the next target.
+    await ui.press({ key: 'filter' })
+    await ui.unmount()
+  }
+})
+
+test('Map View renders an active Spec whose childKeys are all in list with zero deck_map calls', async ($, on) => {
+  const seen = engine(on, { config: { structuredContent: CONFIGURED, isError: false }, tasks: () => PROJECT })
+  await start($)
+  await seen.clock.settle()
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  await ui.press({ key: 'tab:map' })
+  await seen.clock.settle()
+  expect(seen.calls.filter(call => call.tool === 'deck_map')).toEqual([])
+  expect(await ui.find({ key: 'task:2' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('Map View loads truncated GitHub Spec on demand via deck_map, caches, drills into historical Child Task, refreshes, and surfaces errors', async ($, on) => {
+  const historicalChild = task(10, '历史已完成子任务', {
+    isOpen: false,
+    parent: 1,
+    closedAt: '2026-10-01T10:00:00Z',
+  })
+  const recentChild = task(30, '近期已完成子任务', {
+    isOpen: false,
+    parent: 1,
+    blockedBy: [10],
+    closedAt: '2026-11-11T10:00:00Z',
+  })
+  const openChild = task(31, '待办子任务', { parent: 1, labels: ['ready-for-agent'] })
+  const truncatedSpec = spec(1, '带历史子任务的规格', [10, 30, 31], { closed: 2, inProgress: 0, total: 3 })
+  const listAnswer: Answer = tasks({
+    containers: [truncatedSpec],
+    ready: [openChild],
+    done: [recentChild],
+    doneTotal: 25,
+  })
+  let mapGate = gate()
+  let mapAnswer: Answer = {
+    isError: false,
+    structuredContent: {
+      ok: true,
+      fetchedAt: NOW,
+      map: {
+        ...truncatedSpec,
+        goal: '完整加载历史子任务。',
+        wall: [
+          { ...openChild, group: 'ready', updatedAt: '2026-11-11T09:00:00Z', blocking: [], blockingKeys: [] },
+          { ...recentChild, group: 'done', updatedAt: '2026-11-11T10:00:00Z', blocking: [], blockingKeys: [] },
+          { ...historicalChild, group: 'done', updatedAt: '2026-10-01T10:00:00Z', blocking: [], blockingKeys: [] },
+        ],
+      },
+    },
+  }
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () => listAnswer,
+    map: async () => {
+      await mapGate.waiting
+      return mapAnswer
+    },
+    detail: key => ({
+      isError: false,
+      structuredContent: {
+        ok: true,
+        reports: [],
+        task: {
+          number: Number(key),
+          title: '历史已完成子任务',
+          isOpen: false,
+          closedAt: '2026-10-01T10:00:00Z',
+          updatedAt: '2026-10-01T10:00:00Z',
+          labels: ['ready-for-agent'],
+          assignees: [],
+          url: 'https://github.com/acme/shop/issues/10',
+          description: '很久以前完成的子任务。',
+          acceptance: [],
+        },
+      },
+    }),
+  })
+  await start($)
+  await seen.clock.settle()
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+
+  // Switching to Map View triggers deck_map({ session, task: 1 }) and shows loading UI while in flight.
+  await ui.press({ key: 'tab:map' })
+  await Promise.resolve()
+  const mapCalls = () => seen.calls.filter(call => call.tool === 'deck_map')
+  expect(mapCalls()).toEqual([{ server: SERVER, tool: 'deck_map', args: { session: 'a1b2c3d4-session', task: 1 } }])
+  const loadingLines = await texts(ui)
+  expect(loadingLines).toContain('正在读取 Spec #1 的 Map View…')
+  expect(loadingLines).not.toContain('还没有 Child Task。')
+
+  // Resolve deck_map: historical #10 and its child #30 render in tree.
+  mapGate.release()
+  await seen.clock.settle()
+  expect(await ui.find({ key: 'task:10' })).toBeDefined()
+  expect(await ui.find({ key: 'task:30' })).toBeDefined()
+  expect(await ui.find({ key: 'task:31' })).toBeDefined()
+  // Card counts reflect progress.closed = 2 even though only 1 closed child was in list.groups.done.
+  expect(await ui.find({ type: 'Box', text: /◇ 1  ▶ 0  □ 0  ◆ 2/ })).toBeDefined()
+
+  // Switching away and back reuses cached map with zero extra deck_map calls.
+  await ui.press({ key: 'tab:tasks' })
+  await ui.press({ key: 'tab:map' })
+  await seen.clock.settle()
+  expect(mapCalls()).toHaveLength(1)
+
+  // Drilling into historical Child Task #10 preserves status, parent link, and breadcrumbs.
+  await ui.press({ key: 'task:10' })
+  await seen.clock.settle()
+  const detailLines = await texts(ui)
+  expect(detailLines.join(' ')).toContain('地图 / #1 / #10')
+  expect(detailLines.join(' ')).toContain('已解锁')
+  expect(await ui.find({ key: 'parent:1' })).toBeDefined()
+  await ui.press({ key: 'back' })
+
+  // Pressing r invalidates and re-fetches map while keeping prior tree visible with refreshing indicator.
+  mapGate = gate()
+  const updatedHistorical = task(10, '历史子任务已刷新', {
+    isOpen: false,
+    parent: 1,
+    closedAt: '2026-10-01T10:00:00Z',
+  })
+  mapAnswer = {
+    isError: false,
+    structuredContent: {
+      ok: true,
+      fetchedAt: NOW + 1_000,
+      map: {
+        ...truncatedSpec,
+        goal: '完整加载历史子任务。',
+        wall: [
+          { ...openChild, group: 'ready', updatedAt: '2026-11-11T09:00:00Z', blocking: [], blockingKeys: [] },
+          { ...recentChild, group: 'done', updatedAt: '2026-11-11T10:00:00Z', blocking: [], blockingKeys: [] },
+          { ...updatedHistorical, group: 'done', updatedAt: '2026-10-01T10:00:00Z', blocking: [], blockingKeys: [] },
+        ],
+      },
+    },
+  }
+  await ui.press({ key: 'refresh' })
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  // Prior map stays rendered while refresh is in flight.
+  expect(await ui.find({ key: 'task:10' })).toBeDefined()
+  expect(await texts(ui)).toContain('正在刷新 Map View…')
+  mapGate.release()
+  await seen.clock.settle()
+  expect(mapCalls()).toHaveLength(2)
+  expect((await ui.find({ key: 'task:10' }))?.text).toContain('历史子任务已刷新')
+
+  // When deck_map fails on a refresh (non-JSON preview text), shows Deck service error and keeps prior map.
+  mapGate = gate()
+  mapGate.release()
+  mapAnswer = { isError: false, text: '<persisted-output>\nOutput too large (94 KB)...' }
+  await ui.press({ key: 'refresh' })
+  await seen.clock.settle()
+  const failedMapLines = await texts(ui)
+  expect(failedMapLines).toContain('✕ 读取 Map View 失败')
+  expect(failedMapLines.join(' ')).toContain('Deck 服务出错：')
+  expect(failedMapLines.join(' ')).not.toContain('gh 出错')
+  expect(await ui.find({ key: 'task:10' })).toBeDefined()
+
+  // Background loadTasks while away on tasks tab invalidates stale cached map so revisiting re-fetches.
+  await ui.press({ key: 'tab:tasks' })
+  const countBeforePoll = mapCalls().length
+  await seen.clock.advance(60_000)
+  expect(mapCalls()).toHaveLength(countBeforePoll)
+  mapAnswer = {
+    isError: false,
+    structuredContent: {
+      ok: true,
+      fetchedAt: NOW + 60_000,
+      map: {
+        ...truncatedSpec,
+        goal: '恢复后。',
+        wall: [
+          { ...openChild, group: 'ready', updatedAt: '2026-11-11T09:00:00Z', blocking: [], blockingKeys: [] },
+          { ...recentChild, group: 'done', updatedAt: '2026-11-11T10:00:00Z', blocking: [], blockingKeys: [] },
+          { ...updatedHistorical, group: 'done', updatedAt: '2026-10-01T10:00:00Z', blocking: [], blockingKeys: [] },
+        ],
+      },
+    },
+  }
+  await ui.press({ key: 'tab:map' })
+  await seen.clock.settle()
+  expect(mapCalls()).toHaveLength(countBeforePoll + 1)
+  expect(await texts(ui)).not.toContain('✕ 读取 Map View 失败')
+  await ui.unmount()
+})
+
+test('Map View loads truncated local Markdown Spec on demand with string Task Key and drills into historical Child Task', async ($, on) => {
+  const localHistorical = localTask('auth/01', '历史本地任务', {
+    isOpen: false,
+    parentKey: 'auth/spec',
+    closedAt: '2026-10-01T10:00:00Z',
+  })
+  const localOpen = localTask('auth/25', '当前本地任务', { parentKey: 'auth/spec' })
+  const localSpec = localContainer('auth/spec', 'spec', '本地认证规格', ['auth/01', 'auth/25'], {
+    closed: 1,
+    inProgress: 0,
+    total: 2,
+  })
+  const seen = engine(on, {
+    config: { structuredContent: LOCAL_CONFIGURED, isError: false },
+    tasks: () => tasks({ containers: [localSpec], ready: [localOpen], done: [], doneTotal: 25 }),
+    map: () => ({
+      isError: false,
+      structuredContent: {
+        ok: true,
+        fetchedAt: NOW,
+        map: {
+          ...localSpec,
+          goal: '本地历史。',
+          wall: [
+            { ...localOpen, group: 'ready', updatedAt: '2026-11-11T09:00:00Z', blocking: [], blockingKeys: [] },
+            { ...localHistorical, group: 'done', updatedAt: '2026-10-01T10:00:00Z', blocking: [], blockingKeys: [] },
+          ],
+        },
+      },
+    }),
+    detail: key => localDetailOf(String(key), '历史本地任务', { isOpen: false, closedAt: '2026-10-01T10:00:00Z' }),
+  })
+  await start($)
+  await seen.clock.settle()
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  await ui.press({ key: 'tab:map' })
+  await seen.clock.settle()
+  expect(seen.calls.filter(call => call.tool === 'deck_map')).toEqual([
+    { server: SERVER, tool: 'deck_map', args: { session: 'a1b2c3d4-session', task: 'auth/spec' } },
+  ])
+  expect(await ui.find({ key: 'task:auth/01' })).toBeDefined()
+  await ui.press({ key: 'task:auth/01' })
+  await seen.clock.settle()
+  const detailLines = await texts(ui)
+  expect(detailLines.join(' ')).toContain('地图 / auth/spec / auth/01')
+  expect(detailLines.join(' ')).toContain('已解锁')
+  expect(await ui.find({ key: 'parent:auth/spec' })).toBeDefined()
+  await ui.unmount()
+})
+
+const BAD_MCP_REPLIES: { name: string; reply: () => Answer | Promise<Answer> }[] = [
+  { name: 'persisted-output non-JSON preview', reply: () => ({ isError: false, text: '<persisted-output>\nOutput too large (94.6 KB). Full output saved to: tool-results/call_1.txt' }) },
+  { name: 'empty content', reply: () => ({ isError: false, content: [] }) },
+  { name: 'unexpected JSON shape', reply: () => ({ isError: false, text: '{}' }) },
+  { name: 'isError true', reply: () => ({ isError: true, text: 'Deck service internal error' }) },
+  { name: 'rejected MCP call', reply: () => Promise.reject(new Error('transport closed')) },
+]
+
+for (const bad of BAD_MCP_REPLIES) {
+  test(`loadConfig handles ${bad.name} by opening Pane with error without hanging`, async ($, on) => {
+    const seen = engine(on, { config: bad.reply })
+    await start($)
+    await seen.clock.settle()
+    expect(seen.opened).toEqual([PANE])
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    const lines = await texts(ui)
+    expect(lines).not.toContain('正在读取项目配置…')
+    expect(lines.join(' ')).toContain('读取项目配置失败：')
+    await ui.unmount()
+  })
+
+  for (const [sourceLabel, cfg] of [
+    ['GitHub Issues', CONFIGURED],
+    ['local Markdown', LOCAL_CONFIGURED],
+  ] as const) {
+    test(`loadTasks on ${sourceLabel} handles ${bad.name} with Deck 服务出错 and retains prior list`, async ($, on) => {
+      let currentTasks: () => Answer | Promise<Answer> = bad.reply
+      const seen = engine(on, {
+        config: { structuredContent: cfg, isError: false },
+        tasks: () => currentTasks(),
+      })
+      await start($)
+      await seen.clock.settle()
+      const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+      const initialLines = await texts(ui)
+      expect(initialLines).toContain('✕ 读取 Task 失败')
+      expect(initialLines.join(' ')).toContain('Deck 服务出错：')
+      expect(initialLines.join(' ')).not.toContain('gh 出错')
+      expect(initialLines.join(' ')).not.toContain('本地 Markdown 出错')
+      expect(initialLines).not.toContain('正在读取 Task…')
+
+      // Recover with a real list, then fail again: prior list is retained under Deck 服务出错：….
+      currentTasks = () => PROJECT
+      await ui.press({ key: 'refresh' })
+      await seen.clock.settle()
+      expect(await ui.find({ key: 'task:3' })).toBeDefined()
+
+      currentTasks = bad.reply
+      await ui.press({ key: 'refresh' })
+      await seen.clock.settle()
+      const afterLines = await texts(ui)
+      expect(afterLines).toContain('✕ 读取 Task 失败')
+      expect(afterLines.join(' ')).toContain('Deck 服务出错：')
+      expect(afterLines.join(' ')).not.toContain('gh 出错')
+      expect(afterLines.join(' ')).not.toContain('本地 Markdown 出错')
+      expect(await ui.find({ key: 'task:3' })).toBeDefined()
+      await ui.unmount()
+    })
+  }
+
+  test(`all detail, skills, map, action, and recommendation MCP calls handle ${bad.name} without hanging or unhandled rejections`, async ($, on) => {
+    const truncatedProject = tasks({
+      containers: [spec(1, '规格', [3, 99], { closed: 1, inProgress: 0, total: 2 })],
+      ready: [task(3, '可执行', { parent: 1 })],
+      inProgress: [
+        task(16, '本会话', { occupant: 'a1b2c3d4-session' }),
+        task(17, '他会话', { occupant: '3f9c21d0-other' }),
+      ],
+      done: [],
+      doneTotal: 25,
+    })
+    let skillsAnswer: () => Answer | Promise<Answer> = bad.reply
+    let askAnswer: () => Answer | Promise<Answer> = bad.reply
+    const seen = engine(on, {
+      config: { structuredContent: DIRECTORY, isError: false },
+      tasks: () => truncatedProject,
+      detail: () => bad.reply(),
+      skills: () => skillsAnswer(),
+      skillText: () => bad.reply(),
+      map: () => bad.reply(),
+      execute: () => bad.reply(),
+      occupyRaw: () => bad.reply(),
+      release: () => bad.reply(),
+      ask: () => askAnswer(),
+      recommendation: () => bad.reply(),
+    })
+    await start($)
+    await seen.clock.settle()
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+
+    // loadSkills failure
+    await ui.press({ key: 'tab:skills' })
+    const skillsLines = await texts(ui)
+    expect(skillsLines).toContain('✕ 读取技能失败')
+    expect(skillsLines.join(' ')).toContain('Deck 服务出错：')
+
+    // Recover skills so skillText / execute / takeOver / occupy can be exercised.
+    skillsAnswer = () => SKILLS
+    await ui.press({ key: 'refresh' })
+    await seen.clock.settle()
+    await ui.press({ key: 'skill:ask-matt' })
+    await seen.clock.settle()
+    const skillTextLines = await texts(ui)
+    expect(skillTextLines).toContain('✕ 读取 /ask-matt 失败')
+    expect(skillTextLines.join(' ')).toContain('Deck 服务出错：')
+    await ui.press({ key: 'back' })
+
+    // loadMap failure
+    await ui.press({ key: 'tab:map' })
+    await seen.clock.settle()
+    const mapLines = await texts(ui)
+    expect(mapLines).toContain('✕ 读取 Map View 失败')
+    expect(mapLines.join(' ')).toContain('Deck 服务出错：')
+
+    // loadTask failure
+    await ui.press({ key: 'tab:tasks' })
+    await ui.press({ key: 'task:3' })
+    await seen.clock.settle()
+    const detailLines = await texts(ui)
+    expect(detailLines).toContain('✕ 读取 #3 失败')
+    expect(detailLines.join(' ')).toContain('Deck 服务出错：')
+    await ui.press({ key: 'back' })
+
+    // executeTask failure -> toast
+    const toastsBefore = seen.toasts.length
+    await focus($, 'task:3')
+    await ui.press({ key: 'execute' })
+    await seen.clock.settle()
+    expect(seen.toasts[toastsBefore]).toMatch(/^不能预填执行 #3：/)
+
+    // releaseTask failure -> toast
+    await focus($, 'task:16')
+    await ui.press({ key: 'release' })
+    await seen.clock.settle()
+    expect(seen.toasts.at(-1)).toMatch(/^#16 的 Occupancy 没有释放：/)
+
+    // takeOverTask failure -> toast
+    await focus($, 'task:17')
+    await ui.press({ key: 'takeover' })
+    await ui.press({ key: 'takeover:confirm' })
+    await seen.clock.settle()
+    expect(seen.toasts.at(-1)).toMatch(/^#17 没有接管：/)
+
+    // occupyTask failure (prompt.submit /implement #3) -> toast
+    await $.prompt.submit({ text: '/implement #3', command: { name: 'implement', args: '#3' } })
+    await seen.clock.settle()
+    expect(seen.toasts.at(-1)).toMatch(/没有登记 Occupancy：/)
+
+    // sendRequest failure -> resets ask to none and toasts
+    await ui.press({ key: 'tab:next' })
+    await ui.press({ key: 'ask' })
+    await seen.clock.settle()
+    expect(seen.toasts.at(-1)).toMatch(/^“我现在该做什么”没有发出：/)
+    expect(await ui.find({ key: 'ask' })).toBeDefined()
+
+    // answerRequest failure -> falls back to showing the turn's raw text answer
+    askAnswer = () => asked(1)
+    await ui.press({ key: 'ask' })
+    await seen.clock.settle()
+    await turnStart($, 't-rec', 'Matt Deck Recommendation Request request-1. 快照')
+    await turnEnd($, 't-rec', '先做 #3 即可。')
+    await seen.clock.settle()
+    const nextLines = await texts(ui)
+    expect(nextLines).toContain('没有收到 deck_recommend 的回报。')
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('先做 #3 即可。')
+    await ui.unmount()
+  })
+}
+
+test('a sole overdue task read that rejects clears the unanswered notice and transitions to Deck 服务出错 instead of hanging', async ($, on) => {
+  let rejectRead!: (error: Error) => void
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () =>
+      new Promise<Answer>((_, reject) => {
+        rejectRead = reject
+      }),
+  })
+  await start($)
+  await seen.clock.advance(10_000)
+
+  const overdue = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(overdue)).toContain(UNANSWERED[0])
+  await overdue.unmount()
+
+  rejectRead(new Error('transport closed'))
+  await seen.clock.settle()
+
+  const failedUi = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  const lines = await texts(failedUi)
+  expect(lines).not.toContain(UNANSWERED[0])
+  expect(lines).not.toContain('正在读取 Task…')
+  expect(lines).toContain('✕ 读取 Task 失败')
+  expect(lines.join(' ')).toMatch(/Deck 服务出错：.+。按 r 重试。/)
+  await failedUi.unmount()
+})
+
+test('when a newer task read rejects while an older overlapping read is still overdue, the Pane stays unanswered until the older read answers', async ($, on) => {
+  let resolveFirst!: (value: Answer) => void
+  let rejectSecond!: (error: Error) => void
+  let calls = 0
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () => {
+      calls++
+      if (calls === 1) {
+        return new Promise<Answer>(resolve => {
+          resolveFirst = resolve
+        })
+      }
+
+      return new Promise<Answer>((_, reject) => {
+        rejectSecond = reject
+      })
+    },
+  })
+  await start($)
+  await seen.clock.advance(5_000)
+  await turnEnd($, 't1')
+  await seen.clock.settle()
+  expect(calls).toBe(2)
+
+  // At t=11s, Read #1 is overdue (>10s) while Read #2 is not yet overdue (6s).
+  await seen.clock.advance(6_000)
+  const overdue = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(overdue)).toContain(UNANSWERED[0])
+  await overdue.unmount()
+
+  // Read #2 rejects while Read #1 is still overdue: unanswered notice must stay and tasks must not fail prematurely.
+  rejectSecond(new Error('transport closed'))
+  await seen.clock.settle()
+  const stillOverdue = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(stillOverdue)).toContain(UNANSWERED[0])
+  expect(await texts(stillOverdue)).not.toContain('✕ 读取 Task 失败')
+  await stillOverdue.unmount()
+
+  // Read #1 resolves: notice clears and tasks appear.
+  resolveFirst(tasks({ ready: [task(23, '旧读取恢复')] }))
+  await seen.clock.settle()
+  const loaded = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(loaded)).not.toContain(UNANSWERED[0])
+  expect((await loaded.find({ key: 'task:23' }))?.text).toMatch(/^◇ #23 旧读取恢复/)
+  await loaded.unmount()
+})
+
+test('when overlapping task reads both reject (newer first, then older overdue), the Pane transitions to Deck 服务出错 instead of hanging', async ($, on) => {
+  let rejectFirst!: (error: Error) => void
+  let rejectSecond!: (error: Error) => void
+  let calls = 0
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () => {
+      calls++
+      return new Promise<Answer>((_, reject) => {
+        if (calls === 1) {
+          rejectFirst = reject
+        } else {
+          rejectSecond = reject
+        }
+      })
+    },
+  })
+  await start($)
+  await seen.clock.advance(5_000)
+  await turnEnd($, 't1')
+  await seen.clock.settle()
+  expect(calls).toBe(2)
+
+  // Read #1 becomes overdue at t=11s.
+  await seen.clock.advance(6_000)
+  // Read #2 rejects first while Read #1 is still overdue: unanswered stays.
+  rejectSecond(new Error('transport closed'))
+  await seen.clock.settle()
+  const stillOverdue = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect(await texts(stillOverdue)).toContain(UNANSWERED[0])
+  await stillOverdue.unmount()
+
+  // Read #1 rejects too: no reads remain in flight, so Pane must show Deck 服务出错 rather than hang in loading.
+  rejectFirst(new Error('transport closed'))
+  await seen.clock.settle()
+  const failedUi = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  const lines = await texts(failedUi)
+  expect(lines).not.toContain(UNANSWERED[0])
+  expect(lines).not.toContain('正在读取 Task…')
+  expect(lines).toContain('✕ 读取 Task 失败')
+  expect(lines.join(' ')).toMatch(/Deck 服务出错：.+。按 r 重试。/)
+  await failedUi.unmount()
+})
+
+test('an unknown SkillFailure kind from deck_skills or deck_skill is rejected as unexpected shape without crashing drawPane', async ($, on) => {
+  const unknownSkillFailure: Answer = {
+    isError: false,
+    structuredContent: { ok: false, failure: { kind: 'future-kind', message: 'unexpected kind' } },
+  }
+  const seen = engine(on, {
+    config: { structuredContent: DIRECTORY, isError: false },
+    skills: () => unknownSkillFailure,
+  })
+  await start($)
+  await seen.clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  await ui.press({ key: 'tab:skills' })
+  const lines = await texts(ui)
+  expect(lines).toContain('✕ 读取技能失败')
+  expect(lines.join(' ')).toContain('Deck 服务出错：')
+  await ui.unmount()
+})
+
+test('Map View treeOf renders cleanly without crashing when a newer list adds a truncated blocker missing from the stale cached map', async ($, on) => {
+  const historicalChild = task(10, '旧历史子任务', {
+    isOpen: false,
+    parent: 1,
+    closedAt: '2026-10-01T10:00:00Z',
+  })
+  const openChild = task(31, '原待办子任务', { parent: 1 })
+  const initialSpec = spec(1, '带旧缓存的规格', [10, 31], { closed: 1, inProgress: 0, total: 2 })
+
+  const newMissingBlocker = task(5, '新增被截断阻塞者', {
+    isOpen: false,
+    parent: 1,
+    closedAt: '2026-09-01T10:00:00Z',
+  })
+  const newlyBlockedChild = task(35, '被新增历史项阻塞', { parent: 1, blockedBy: [5] })
+  const updatedSpec = spec(1, '带旧缓存的规格', [5, 10, 31, 35], { closed: 2, inProgress: 0, total: 4 })
+
+  let currentTasks: Answer = tasks({
+    containers: [initialSpec],
+    ready: [openChild],
+    done: [],
+    doneTotal: 25,
+  })
+  let mapGate = gate()
+  mapGate.release()
+  let currentMap: Answer = {
+    isError: false,
+    structuredContent: {
+      ok: true,
+      fetchedAt: NOW,
+      map: {
+        ...initialSpec,
+        goal: '旧缓存。',
+        wall: [
+          { ...openChild, group: 'ready', updatedAt: '2026-11-11T09:00:00Z', blocking: [], blockingKeys: [] },
+          { ...historicalChild, group: 'done', updatedAt: '2026-10-01T10:00:00Z', blocking: [], blockingKeys: [] },
+        ],
+      },
+    },
+  }
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () => currentTasks,
+    map: async () => {
+      await mapGate.waiting
+      return currentMap
+    },
+  })
+  await start($)
+  await seen.clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  await ui.press({ key: 'tab:map' })
+  await seen.clock.settle()
+  expect(await ui.find({ key: 'task:10' })).toBeDefined()
+
+  // New list adds child #5 (missing from both bounded list and stale cached map) and child #35 blocked by #5.
+  // While the refreshed deck_map is in flight (and later fails), drawPane must render #35 safely without crashing.
+  currentTasks = tasks({
+    containers: [updatedSpec],
+    ready: [openChild, newlyBlockedChild],
+    done: [],
+    doneTotal: 26,
+  })
+  mapGate = gate()
+  currentMap = { isError: true, text: 'temporary map failure' }
+  await ui.press({ key: 'refresh' })
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+
+  expect(await texts(ui)).toContain('正在刷新 Map View…')
+  expect(await ui.find({ key: 'task:35' })).toBeDefined()
+  expect(await ui.find({ key: 'task:10' })).toBeDefined()
+
+  mapGate.release()
+  await seen.clock.settle()
+  expect(await texts(ui)).toContain('✕ 读取 Map View 失败')
+  expect(await ui.find({ key: 'task:35' })).toBeDefined()
+
+  // Once deck_map succeeds with #5 present, #35 renders cleanly under #5.
+  mapGate = gate()
+  mapGate.release()
+  currentMap = {
+    isError: false,
+    structuredContent: {
+      ok: true,
+      fetchedAt: NOW + 1_000,
+      map: {
+        ...updatedSpec,
+        goal: '刷新后完整树。',
+        wall: [
+          { ...openChild, group: 'ready', updatedAt: '2026-11-11T09:00:00Z', blocking: [], blockingKeys: [] },
+          { ...newlyBlockedChild, group: 'ready', updatedAt: '2026-11-11T09:30:00Z', blocking: [], blockingKeys: [] },
+          { ...historicalChild, group: 'done', updatedAt: '2026-10-01T10:00:00Z', blocking: [], blockingKeys: [] },
+          { ...newMissingBlocker, group: 'done', updatedAt: '2026-09-01T10:00:00Z', blocking: [], blockingKeys: [] },
+        ],
+      },
+    },
+  }
+  await ui.press({ key: 'refresh' })
+  await seen.clock.settle()
+  expect(await ui.find({ key: 'task:5' })).toBeDefined()
+  expect(await ui.find({ key: 'task:35' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('loadMap keeps its in-flight guard until view state updates so re-renders never duplicate a failed deck_map call', async ($, on) => {
+  const truncatedSpec = spec(1, '截断规格', [10, 31], { closed: 1, inProgress: 0, total: 2 })
+  const postMapSessionGate = gate()
+  const reachedPostMapSession = gate()
+  let shouldPauseNextSessionId = false
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () => tasks({ containers: [truncatedSpec], ready: [task(31, '待办', { parent: 1 })], done: [], doneTotal: 25 }),
+    map: () => {
+      shouldPauseNextSessionId = true
+      return { isError: true, text: 'map failed once' }
+    },
+    onSessionId: () => {
+      if (shouldPauseNextSessionId) {
+        shouldPauseNextSessionId = false
+        reachedPostMapSession.release()
+        return postMapSessionGate.waiting
+      }
+      return undefined
+    },
+  })
+  try {
+    await start($)
+    await seen.clock.settle()
+
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await ui.press({ key: 'tab:map' })
+    await reachedPostMapSession.waiting
+    await ui.unmount()
+
+    // Trigger another render + scheduled ensureMap while loadMap is suspended between deck_map and update(view).
+    const secondUi = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await seen.clock.advance(0)
+    expect(seen.calls.filter(call => call.tool === 'deck_map')).toHaveLength(1)
+
+    postMapSessionGate.release()
+    await seen.clock.settle()
+    expect(seen.calls.filter(call => call.tool === 'deck_map')).toHaveLength(1)
+    expect(await texts(secondUi)).toContain('✕ 读取 Map View 失败')
+    await secondUi.unmount()
+  } finally {
+    postMapSessionGate.release()
+  }
+})
+
+test('loadTasks keeps a newer finished read in flight until applied so an older rejecting read never flashes failure', async ($, on) => {
+  let rejectFirst!: (error: Error) => void
+  let resolveSecond!: (value: Answer) => void
+  let calls = 0
+  const postSecondSessionGate = gate()
+  const reachedPostSecondSession = gate()
+  let sessionIdCallsAfterResolve = 0
+  let trackSessionId = false
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () => {
+      calls++
+      if (calls === 1) {
+        return new Promise<Answer>((_, reject) => {
+          rejectFirst = reject
+        })
+      }
+      return new Promise<Answer>(resolve => {
+        resolveSecond = resolve
+      })
+    },
+    onSessionId: () => {
+      if (!trackSessionId) {
+        return undefined
+      }
+      sessionIdCallsAfterResolve++
+      // 1st call is callWatched's finally stillCurrent(); 2nd call is loadTasks's post-call sessionId check before reads.applied = 2.
+      if (sessionIdCallsAfterResolve === 2) {
+        trackSessionId = false
+        reachedPostSecondSession.release()
+        return postSecondSessionGate.waiting
+      }
+      return undefined
+    },
+  })
+  try {
+    await start($)
+    await seen.clock.advance(1_000)
+    await turnEnd($, 't1')
+    await seen.clock.settle()
+    expect(calls).toBe(2)
+
+    // Read #2 completes deck_tasks and pauses at loadTasks's $.session.id() before reads.applied = 2.
+    trackSessionId = true
+    resolveSecond(tasks({ ready: [task(88, '新列表')] }))
+    await reachedPostSecondSession.waiting
+
+    // While Read #2 is suspended before reads.applied, older Read #1 rejects: must not flash failure.
+    rejectFirst(new Error('old read rejected'))
+    await seen.clock.settle()
+    const midUi = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    expect(await texts(midUi)).not.toContain('✕ 读取 Task 失败')
+    await midUi.unmount()
+
+    // Once Read #2 finishes committing, the new list renders cleanly.
+    postSecondSessionGate.release()
+    await seen.clock.settle()
+    const loadedUi = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    expect((await loadedUi.find({ key: 'task:88' }))?.text).toMatch(/^◇ #88 新列表/)
+    expect(await texts(loadedUi)).not.toContain('✕ 读取 Task 失败')
+    await loadedUi.unmount()
+  } finally {
+    postSecondSessionGate.release()
+  }
+})
+
+test('refresh fallback reads fresh nav after deck_tasks fails and skips retrying a Map View the user navigated away from', async ($, on) => {
+  const truncatedSpec = spec(1, '截断规格', [10, 31], { closed: 1, inProgress: 0, total: 2 })
+  let tasksGate: ReturnType<typeof gate> | undefined
+  let failTasks = false
+  let mapAnswer: Answer = { isError: true, text: 'initial map error' }
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: async () => {
+      if (tasksGate !== undefined) {
+        await tasksGate.waiting
+      }
+      if (failTasks) {
+        return { isError: true, text: 'tasks failed' }
+      }
+      return tasks({ containers: [truncatedSpec], ready: [task(31, '待办', { parent: 1 })], done: [], doneTotal: 25 })
+    },
+    map: () => mapAnswer,
+  })
+  await start($)
+  await seen.clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  await ui.press({ key: 'tab:map' })
+  await seen.clock.settle()
+  const mapCalls = () => seen.calls.filter(call => call.tool === 'deck_map')
+  expect(mapCalls()).toHaveLength(1)
+  expect(await texts(ui)).toContain('✕ 读取 Map View 失败')
+
+  // Press refresh while on Map View, then navigate away to tasks tab before deck_tasks fails.
+  tasksGate = gate()
+  failTasks = true
+  await ui.press({ key: 'refresh' })
+  await ui.press({ key: 'tab:tasks' })
+  tasksGate.release()
+  tasksGate = undefined
+  await seen.clock.settle()
+  expect(mapCalls()).toHaveLength(1)
+
+  // Staying on Map View when deck_tasks fails retries the currently viewed failed Spec with refresh: true.
+  await ui.press({ key: 'tab:map' })
+  await seen.clock.settle()
+  // Returning to Map View triggers ensureMap (retryFailed: true) with refresh: false first; fail it again so refresh fallback is exercised.
+  const countBeforeRefresh = mapCalls().length
+  mapAnswer = {
+    isError: false,
+    structuredContent: {
+      ok: true,
+      fetchedAt: NOW + 2_000,
+      map: {
+        ...truncatedSpec,
+        goal: '刷新恢复。',
+        wall: [
+          { ...task(31, '待办', { parent: 1 }), group: 'ready', updatedAt: '2026-11-11T09:00:00Z', blocking: [], blockingKeys: [] },
+          {
+            ...task(10, '历史子任务', { isOpen: false, parent: 1, closedAt: '2026-10-01T10:00:00Z' }),
+            group: 'done',
+            updatedAt: '2026-10-01T10:00:00Z',
+            blocking: [],
+            blockingKeys: [],
+          },
+        ],
+      },
+    },
+  }
+  await ui.press({ key: 'refresh' })
+  await seen.clock.settle()
+  expect(mapCalls()).toHaveLength(countBeforeRefresh + 1)
+  expect(mapCalls().at(-1)?.args).toEqual({ session: 'a1b2c3d4-session', task: 1, refresh: true })
+  expect(await ui.find({ key: 'task:10' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a superseded refresh loadTasks never triggers a fallback deck_map retry after a newer refresh settled', async ($, on) => {
+  const truncatedSpec = spec(1, '截断规格', [10, 31], { closed: 1, inProgress: 0, total: 2 })
+  const listAnswer = tasks({ containers: [truncatedSpec], ready: [task(31, '待办', { parent: 1 })], done: [], doneTotal: 25 })
+  let refreshCall = 0
+  let firstRefreshGate: ReturnType<typeof gate> | undefined
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: async () => {
+      refreshCall++
+      // Call #1 is startup; Call #2 is first press of r (held until Call #3 settles).
+      if (refreshCall === 2 && firstRefreshGate !== undefined) {
+        await firstRefreshGate.waiting
+      }
+      return listAnswer
+    },
+    map: () => ({ isError: true, text: 'map unavailable' }),
+  })
+  try {
+    await start($)
+    await seen.clock.settle()
+
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await ui.press({ key: 'tab:map' })
+    await seen.clock.settle()
+    const mapCalls = () => seen.calls.filter(call => call.tool === 'deck_map')
+    expect(mapCalls()).toHaveLength(1)
+
+    // Press r twice: Refresh #1 suspends, Refresh #2 succeeds and fires its own deck_map (which fails).
+    firstRefreshGate = gate()
+    await ui.press({ key: 'refresh' })
+    await ui.press({ key: 'refresh' })
+    await seen.clock.settle()
+    expect(mapCalls()).toHaveLength(2)
+
+    // Now Refresh #1 resolves late as superseded: must NOT trigger a 3rd fallback deck_map({ refresh: true }).
+    firstRefreshGate.release()
+    await seen.clock.settle()
+    expect(mapCalls()).toHaveLength(2)
+    await ui.unmount()
+  } finally {
+    firstRefreshGate?.release()
+  }
+})
+
+test('ensureMap enforces the Map View tab guard even when triggered via showMap so navigating away skips deck_map', async ($, on) => {
+  const truncatedSpec = spec(1, '截断规格', [10, 31], { closed: 1, inProgress: 0, total: 2 })
+  const openGate = gate()
+  const reachedOpen = gate()
+  let pauseNextDetailOpen = false
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () => tasks({ containers: [truncatedSpec], ready: [task(31, '待办', { parent: 1 })], done: [], doneTotal: 25 }),
+    onOpen: e => {
+      if (pauseNextDetailOpen && e.rows === undefined) {
+        pauseNextDetailOpen = false
+        reachedOpen.release()
+        return openGate.waiting
+      }
+      return undefined
+    },
+  })
+  try {
+    await start($)
+    await seen.clock.settle()
+
+    const ui = await $.ui.mount({ ...INLINE, surface: 'terminal' })
+    await focus($, 'task:1')
+    // Pause showMap('1') right before it calls ensureMap; navigate back to tasks tab before releasing.
+    pauseNextDetailOpen = true
+    await ui.press({ key: 'map' })
+    await reachedOpen.waiting
+    await ui.press({ key: 'tab:tasks' })
+    openGate.release()
+    await seen.clock.settle()
+    expect(seen.calls.filter(call => call.tool === 'deck_map')).toEqual([])
+    await ui.unmount()
+  } finally {
+    openGate.release()
+  }
+})
+
+test('all-closed truncated list with empty groups.done (doneTotal > 0) shows closed count instead of empty Task Source under 全部 filter', async ($, on) => {
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () => tasks({ done: [], doneTotal: 25 }),
+  })
+  await start($)
+  await seen.clock.settle()
+
+  // Docked: 全部 filter shows 已完成 25 + 还有 25 个 instead of "Task Source 里还没有 Task。".
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  expect((await ui.find({ key: 'filter' }))?.text).toBe('全部 25  ◇ 0  ▶ 0  □ 0  ◆ 25')
+  const dockedAllLines = await texts(ui)
+  expect(dockedAllLines).toContain('已完成 25')
+  expect((await ui.find({ key: 'more:done' }))?.text).toBe('  还有 25 个')
+  expect(dockedAllLines).not.toContain('Task Source 里还没有 Task。')
+  await ui.press({ key: 'more:done' })
+  expect((await texts(ui)).join(' ')).toContain('仅显示最近 0 条（共 25 条），完整历史在 Task Source 查看')
+  await ui.press({ key: 'filter' })
+  await ui.unmount()
+
+  // Above the prompt: 全部 filter shows the recent-window notice instead of "Task Source 里还没有 Task。".
+  const inlineUi = await $.ui.mount({ ...INLINE, surface: 'terminal' })
+  expect((await inlineUi.find({ key: 'filter' }))?.text).toBe('全部 25')
+  const inlineLines = await texts(inlineUi)
+  expect(inlineLines.join(' ')).toContain('仅显示最近 0 条（共 25 条），完整历史在 Task Source 查看')
+  expect(inlineLines).not.toContain('Task Source 里还没有 Task。')
+  await inlineUi.unmount()
+})
+
+test('pressing r in a failed Task detail retries deck_task and recovers to the loaded detail', async ($, on) => {
+  let detailAnswer: Answer = { isError: false, text: '<persisted-output>\nOutput too large...' }
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () => PROJECT,
+    detail: () => detailAnswer,
+  })
+  await start($)
+  await seen.clock.settle()
+
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+  await ui.press({ key: 'task:3' })
+  await seen.clock.settle()
+  const detailCalls = () => seen.calls.filter(call => call.tool === 'deck_task')
+  expect(detailCalls()).toHaveLength(1)
+  const failedLines = await texts(ui)
+  expect(failedLines).toContain('✕ 读取 #3 失败')
+  expect(failedLines.join(' ')).toMatch(/Deck 服务出错：.+。按 r 重试。/)
+
+  detailAnswer = detailOf(3)
+  await ui.press({ key: 'refresh' })
+  await seen.clock.settle()
+  expect(detailCalls()).toHaveLength(2)
+  const recoveredLines = await texts(ui)
+  expect(recoveredLines).not.toContain('✕ 读取 #3 失败')
+  expect(recoveredLines.join(' ')).toContain('Task 3')
+  await ui.unmount()
+})
+
+test('loadTasks re-checks staleness and Session end after awaiting read(nav) before launching loadMap', async ($, on) => {
+  const truncatedSpec = spec(1, '截断规格', [10, 31], { closed: 1, inProgress: 0, total: 2 })
+  const completeSpec = spec(1, '完整规格', [31], { closed: 0, inProgress: 0, total: 1 })
+  let currentTasks: Answer = tasks({
+    containers: [truncatedSpec],
+    ready: [task(31, '待办', { parent: 1 })],
+    done: [],
+    doneTotal: 25,
+  })
+  const seen = engine(on, {
+    config: { structuredContent: CONFIGURED, isError: false },
+    tasks: () => currentTasks,
+    map: () => ({
+      isError: false,
+      structuredContent: {
+        ok: true,
+        fetchedAt: NOW,
+        map: {
+          ...truncatedSpec,
+          goal: '初次加载。',
+          wall: [
+            { ...task(31, '待办', { parent: 1 }), group: 'ready', updatedAt: '2026-11-11T09:00:00Z', blocking: [], blockingKeys: [] },
+            {
+              ...task(10, '历史子任务', { isOpen: false, parent: 1, closedAt: '2026-10-01T10:00:00Z' }),
+              group: 'done',
+              updatedAt: '2026-10-01T10:00:00Z',
+              blocking: [],
+              blockingKeys: [],
+            },
+          ],
+        },
+      },
+    }),
+  })
+  let armNextNavPause = false
+  let pauseNextNavRead = false
+  let navReadGate: ReturnType<typeof gate> | undefined
+  let reachedNavRead: ReturnType<typeof gate> | undefined
+  on('state.set', { plugin: 'matt-deck', key: 'view' }, async (_, e, next) => {
+    const res = await next(e)
+    if (armNextNavPause) {
+      armNextNavPause = false
+      pauseNextNavRead = true
+    }
+
+    return res
+  })
+  on('state.get', { plugin: 'matt-deck', key: 'nav' }, async (_, e, next) => {
+    if (pauseNextNavRead) {
+      pauseNextNavRead = false
+      reachedNavRead?.release()
+      await navReadGate?.waiting
+    }
+
+    return next(e)
+  })
+  try {
+    await start($)
+    await seen.clock.settle()
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await ui.press({ key: 'tab:map' })
+    await seen.clock.settle()
+    await ui.unmount()
+
+    const mapCalls = () => seen.calls.filter(call => call.tool === 'deck_map')
+    expect(mapCalls()).toHaveLength(1)
+
+    // Case 1: a newer loadTasks lands (with an untruncated Spec) while an older loadTasks is suspended in read(nav).
+    navReadGate = gate()
+    reachedNavRead = gate()
+    armNextNavPause = true
+    await turnEnd($, 't-stale')
+    await seen.clock.advance(0)
+    await reachedNavRead.waiting
+
+    currentTasks = tasks({
+      containers: [completeSpec],
+      ready: [task(31, '待办', { parent: 1 })],
+      done: [],
+      doneTotal: 0,
+    })
+    await turnEnd($, 't-fresh')
+    await seen.clock.settle()
+    expect(mapCalls()).toHaveLength(1)
+
+    navReadGate.release()
+    await seen.clock.settle()
+    expect(mapCalls()).toHaveLength(1)
+
+    // Case 2: session.end runs while loadTasks is suspended in read(nav).
+    currentTasks = tasks({
+      containers: [truncatedSpec],
+      ready: [task(31, '待办', { parent: 1 })],
+      done: [],
+      doneTotal: 25,
+    })
+    navReadGate = gate()
+    reachedNavRead = gate()
+    armNextNavPause = true
+    await turnEnd($, 't-before-end')
+    await seen.clock.advance(0)
+    await reachedNavRead.waiting
+
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: 'a1b2c3d4-session', resume: { id: 'a1b2c3d4-session' } } as never)
+    navReadGate.release()
+    await seen.clock.settle()
+    expect(mapCalls()).toHaveLength(1)
+  } finally {
+    navReadGate?.release()
+  }
 })

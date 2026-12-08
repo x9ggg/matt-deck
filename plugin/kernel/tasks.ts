@@ -179,6 +179,8 @@ export type TaskList = {
   // Every Spec and Map, open and closed, in no group.
   containers: Container[]
   groups: Record<Group, Task[]>
+  // Exact count of closed Tasks before any truncation of `groups.done`.
+  doneTotal: number
   diagnostics?: TaskDiagnostic[]
 }
 
@@ -311,6 +313,7 @@ export const listTasks = (
     fetchedAt,
     containers,
     groups,
+    doneTotal: groups.done.length,
     ...(source.diagnostics !== undefined && source.diagnostics.length > 0 ? { diagnostics: source.diagnostics } : {}),
   }
 }

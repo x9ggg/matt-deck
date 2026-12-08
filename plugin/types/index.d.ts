@@ -91,11 +91,13 @@ export type TaskList = {
   fetchedAt: number
   containers: Container[]
   groups: Record<Group, Task[]>
+  // Exact pre-truncation count of closed Tasks; optional for older Deck services.
+  doneTotal?: number
   diagnostics?: TaskDiagnostic[]
 }
 
 // Why the Tasks could not be read: the kernel's reasons, or the Deck service
-// itself failing.
+// itself failing (tool error, transport rejection, or unreadable response).
 export type TaskFailure = {
   kind:
     | 'gh-missing'
@@ -106,12 +108,32 @@ export type TaskFailure = {
     | 'unreadable'
     | 'not-directory'
     | 'failed'
+    | 'service'
     | 'unreachable'
   message: string
 }
 
 // What `deck_tasks` answers.
 export type DeckTasksAnswer = TaskList | { ok: false; failure: TaskFailure }
+
+// A Child Task on a Map View's wall, as `deck_map` returns it.
+export type WallCard = Task & {
+  group: Group
+  updatedAt: string
+  blocking: number[]
+  blockingKeys?: TaskKey[]
+}
+
+// A Spec or Map with its goal and complete direct Child Task wall.
+export type MapView = Container & {
+  goal: string | null
+  wall: WallCard[]
+}
+
+// What `deck_map` answers when called for a single Spec or Map (`task`).
+export type DeckMapAnswer =
+  | { ok: true; fetchedAt: number; map: MapView }
+  | { ok: false; failure: TaskFailure }
 
 // A Task as `deck_task` reads it: the body split into the description and
 // the acceptance criteria, the body's checklist items.
@@ -247,6 +269,15 @@ export type DetailView =
   | { status: 'loaded'; task: TaskDetail; reports: Report[] }
   | { status: 'failed'; failure: TaskFailure }
 
+// One Spec's or Map's on-demand Map View load state: still asking, loaded, or
+// why not. Keeps any previously loaded map until a refresh replaces it; `stale`
+// marks a cached map from an earlier task list that should be refreshed when
+// viewed again.
+export type ContainerMapView =
+  | { status: 'loading'; map?: MapView; stale?: boolean }
+  | { status: 'loaded'; map: MapView; stale?: boolean }
+  | { status: 'failed'; failure: TaskFailure; map?: MapView; stale?: boolean }
+
 // What the Mod knows of the project config: still asking, the Deck service
 // out of reach, the service's answer, or why the config could not be read.
 export type ConfigView =
@@ -269,6 +300,8 @@ export type View = {
   tasks: TasksView
   // Each Task's detail as last read, by Task Key.
   details: Record<TaskKey, DetailView>
+  // On-demand single-container Map Views for truncated Specs/Maps, by Task Key.
+  maps: Record<TaskKey, ContainerMapView>
   skills: SkillsView
   // Each skill's text as last read, by name.
   skillTexts: Record<string, SkillTextView>

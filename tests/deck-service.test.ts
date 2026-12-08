@@ -9077,3 +9077,277 @@ process.exitCode = answer.exitCode ?? 0
     [{ source: 'acme/other', task: 7, result: '写入新源' }],
   )
 })
+
+test('deck_tasks bounds groups.done to 20 by default with exact doneTotal, supports doneLimit 0/N/null, and rejects invalid doneLimit', async t => {
+  const user = await home()
+  const gh = await fakeGh()
+  // 25 closed Child Tasks under Spec #1: #101..#125.
+  // #120 and #121 share a closedAt timestamp to verify compareTaskKeys tie-breaking.
+  const closedChildren = Array.from({ length: 25 }, (_, i) => {
+    const number = 101 + i
+    const day = number === 121 ? 20 : i + 1
+    return issue({
+      number,
+      title: `Closed ${number}`,
+      parent: 1,
+      state: 'CLOSED',
+      closedAt: `2026-11-${String(day).padStart(2, '0')}T12:00:00Z`,
+    })
+  })
+  await gh.issues([
+    issue({ number: 1, title: 'Spec with history', body: 'Deliver bounded history cleanly.' }),
+    issue({ number: 2, title: 'Ready task', parent: 1 }),
+    issue({ number: 3, title: 'In progress task', parent: 1 }),
+    issue({ number: 4, title: 'Blocked task', parent: 1, blockedBy: [2] }),
+    ...closedChildren,
+  ])
+  const deck = startDeck(await configured(), { ...gh.env, HOME: user })
+  t.after(deck.stop)
+  await deck.callTool('deck_occupy', { task: 3, session: 'session-a' })
+
+  // Expected descending closedAt order: 125, 124, 123, 122, 120, 121 (same closedAt, 120 < 121), 119..101.
+  const allClosedOrder = [125, 124, 123, 122, 120, 121, 119, 118, 117, 116, 115, 114, 113, 112, 111, 110, 109, 108, 107, 106, 105, 104, 103, 102, 101]
+
+  const bounded = await deck.callTool('deck_tasks')
+  assert.equal(bounded.isError, false)
+  const list = bounded.structuredContent
+  assert.equal(list.ok, true)
+  assert.equal(list.doneTotal, 25)
+  assert.deepEqual(numbers(list.groups.done), allClosedOrder.slice(0, 20))
+  assert.deepEqual(numbers(list.groups.ready), [2])
+  assert.deepEqual(numbers(list.groups.inProgress), [3])
+  assert.deepEqual(numbers(list.groups.blocked), [4])
+  assert.equal(list.containers.length, 1)
+  assert.equal(list.containers[0].childKeys.length, 28)
+  assert.deepEqual(list.containers[0].progress, { closed: 25, inProgress: 1, total: 28 })
+
+  // Task item schema is unchanged.
+  assert.deepEqual(Object.keys(list.groups.done[0]).sort(), [
+    'blockedBy',
+    'blockedByKeys',
+    'blockerKeys',
+    'blockers',
+    'closedAt',
+    'display',
+    'hasEvidence',
+    'isExecutable',
+    'isOpen',
+    'isOrphaned',
+    'key',
+    'kind',
+    'labels',
+    'location',
+    'number',
+    'occupant',
+    'occupantHost',
+    'occupantShort',
+    'parent',
+    'parentKey',
+    'title',
+  ])
+
+  // doneLimit: 0 returns empty groups.done with exact doneTotal.
+  const zero = (await deck.callTool('deck_tasks', { doneLimit: 0 })).structuredContent
+  assert.deepEqual(zero.groups.done, [])
+  assert.equal(zero.doneTotal, 25)
+
+  // doneLimit: 5 returns 5 newest closed Tasks with exact doneTotal.
+  const five = (await deck.callTool('deck_tasks', { doneLimit: 5 })).structuredContent
+  assert.deepEqual(numbers(five.groups.done), allClosedOrder.slice(0, 5))
+  assert.equal(five.doneTotal, 25)
+
+  // doneLimit: null returns all closed Tasks without truncation.
+  const all = (await deck.callTool('deck_tasks', { doneLimit: null })).structuredContent
+  assert.deepEqual(numbers(all.groups.done), allClosedOrder)
+  assert.equal(all.doneTotal, 25)
+
+  // deck_map without task, deck_inspect, and CLI remain untruncated.
+  const fullMap = (await deck.callTool('deck_map', { session: 'session-a' })).structuredContent
+  assert.deepEqual(numbers(fullMap.groups.done), allClosedOrder)
+  assert.equal(fullMap.doneTotal, 25)
+  assert.equal(fullMap.maps[0].wall.length, 28)
+
+  const inspected = (await deck.callTool('deck_inspect')).structuredContent
+  assert.deepEqual(numbers(inspected.tasks.groups.done), allClosedOrder)
+  assert.equal(inspected.tasks.doneTotal, 25)
+
+  const cliOut = await exec(process.execPath, [CLI], { cwd: await configured(), env: { ...process.env, ...gh.env, HOME: user } })
+  const cliParsed = JSON.parse(cliOut.stdout)
+  assert.deepEqual(numbers(cliParsed.tasks.groups.done), allClosedOrder)
+  assert.equal(cliParsed.tasks.doneTotal, 25)
+
+  // Invalid doneLimit inputs fail with isError: true and English error message without hitting gh.
+  const callsBeforeInvalid = (await gh.calls()).length
+  for (const invalid of [-1, 1.5, '20', true, {}, []]) {
+    const reply = await deck.callTool('deck_tasks', { doneLimit: invalid })
+    assert.equal(reply.isError, true, `expected isError for doneLimit=${JSON.stringify(invalid)}`)
+    assert.match(reply.content[0].text, /doneLimit/i)
+    assert.doesNotMatch(reply.content[0].text, /[\u4e00-\u9fff]/)
+  }
+  assert.equal((await gh.calls()).length, callsBeforeInvalid)
+})
+
+test('deck_map with task returns one MapView on demand for GitHub and local Markdown, reuses cache, and validates inputs', async t => {
+  const user = await home()
+  const gh = await fakeGh()
+  const closedChildren = Array.from({ length: 24 }, (_, i) =>
+    issue({
+      number: 10 + i,
+      title: `Closed ${10 + i}`,
+      parent: 1,
+      state: 'CLOSED',
+      closedAt: `2026-11-${String(i + 1).padStart(2, '0')}T10:00:00Z`,
+    }),
+  )
+  await gh.issues([
+    issue({ number: 1, title: 'Main Spec', body: 'Ship on-demand map loading.\n\nMore detail.' }),
+    issue({ number: 2, title: 'Open child', parent: 1 }),
+    issue({ number: 3, title: 'Blocked child', parent: 1, blockedBy: [2] }),
+    issue({ number: 50, title: 'Closed Spec', state: 'CLOSED', closedAt: '2026-10-01T00:00:00Z' }),
+    issue({ number: 51, title: 'Old closed child', parent: 50, state: 'CLOSED', closedAt: '2026-09-20T00:00:00Z' }),
+    ...closedChildren,
+  ])
+  const dir = await configured()
+  const deck = startDeck(dir, { ...gh.env, HOME: user }, 'codex')
+  t.after(deck.stop)
+
+  // Codex still exposes exactly 12 app-visible tools (deck_map extended in place).
+  const { result: listed } = await deck.request('tools/list')
+  const appVisible = listed.tools
+    .filter((tool: any) => tool._meta?.ui?.visibility?.includes('app'))
+    .map((tool: any) => tool.name)
+    .sort()
+  assert.deepEqual(appVisible, [
+    'deck_ask',
+    'deck_configure',
+    'deck_end_session',
+    'deck_execute',
+    'deck_heartbeat',
+    'deck_hook',
+    'deck_map',
+    'deck_occupy',
+    'deck_prompt_submitted',
+    'deck_recommendation',
+    'deck_release',
+    'deck_session',
+  ])
+
+  // Warm sourceCache with bounded deck_tasks, then fetch Spec #1 via integer and string keys without extra gh calls.
+  const tasksRes = (await deck.callTool('deck_tasks')).structuredContent
+  assert.equal(tasksRes.groups.done.length, 20)
+  assert.equal(tasksRes.doneTotal, 25)
+  assert.equal((await gh.calls()).length, 1)
+
+  const byInt = await deck.callTool('deck_map', { session: CODEX_SESSION, task: 1 })
+  assert.equal(byInt.isError, false)
+  assert.equal(byInt.structuredContent.ok, true)
+  assert.equal(byInt.structuredContent.fetchedAt, tasksRes.fetchedAt)
+  assert.equal('groups' in byInt.structuredContent, false)
+  assert.equal('containers' in byInt.structuredContent, false)
+  assert.equal('maps' in byInt.structuredContent, false)
+  assert.equal(byInt.structuredContent.map.key, '1')
+  assert.equal(byInt.structuredContent.map.goal, 'Ship on-demand map loading.')
+  assert.equal(byInt.structuredContent.map.wall.length, 26)
+  assert.equal(byInt.structuredContent.map.wall.find((card: any) => card.key === '10')?.group, 'done')
+
+  const byString = await deck.callTool('deck_map', { session: CODEX_SESSION, task: '1' })
+  assert.deepEqual(byString.structuredContent, byInt.structuredContent)
+  assert.equal((await gh.calls()).length, 1)
+
+  // Closed Spec #50 can also be loaded on demand.
+  const closedSpec = (await deck.callTool('deck_map', { session: CODEX_SESSION, task: 50 })).structuredContent
+  assert.equal(closedSpec.ok, true)
+  assert.equal(closedSpec.map.key, '50')
+  assert.deepEqual(closedSpec.map.wall.map((card: any) => card.key), ['51'])
+
+  // refresh: true reads past sourceCache.
+  const refreshed = await deck.callTool('deck_map', { session: CODEX_SESSION, task: 1, refresh: true })
+  assert.equal(refreshed.isError, false)
+  assert.equal(refreshed.structuredContent.ok, true)
+  assert.equal((await gh.calls()).length, 2)
+
+  // Unknown key or non-container leaf Task returns ok: false (isError: false) with English failure.
+  for (const nonContainer of [999, 2, '2']) {
+    const res = await deck.callTool('deck_map', { session: CODEX_SESSION, task: nonContainer })
+    assert.equal(res.isError, false)
+    assert.equal(res.structuredContent.ok, false)
+    assert.equal(res.structuredContent.failure.kind, 'failed')
+    assert.doesNotMatch(res.structuredContent.failure.message, /[\u4e00-\u9fff]/)
+  }
+
+  // Malformed task values return isError: true with English error message without hitting gh.
+  const callsBeforeMalformed = (await gh.calls()).length
+  for (const bad of [0, -1, 1.5, '', '#1', null, true, {}, '../spec']) {
+    const res = await deck.callTool('deck_map', { session: CODEX_SESSION, task: bad })
+    assert.equal(res.isError, true, `expected isError for task=${JSON.stringify(bad)}`)
+    assert.doesNotMatch(res.content[0].text, /[\u4e00-\u9fff]/)
+  }
+  assert.equal((await gh.calls()).length, callsBeforeMalformed)
+
+  // TaskSourceError still surfaces as { ok: false, failure } with isError: false.
+  await gh.answer({ exitCode: 1, stderr: 'error connecting to api.github.com\n' })
+  const offline = await deck.callTool('deck_map', { session: CODEX_SESSION, task: 1, refresh: true })
+  assert.equal(offline.isError, false)
+  assert.equal(offline.structuredContent.ok, false)
+  assert.equal(offline.structuredContent.failure.kind, 'offline')
+
+  // Local Markdown: bounded deck_tasks + on-demand deck_map with scoped Task Keys.
+  const localDir = await workspace(
+    JSON.stringify({
+      taskSource: { type: 'local-markdown', path: '.scratch' },
+      skillSource: { type: 'directory', path: '~/.agents/skills' },
+    }),
+  )
+  await mkdir(join(localDir, '.scratch', 'auth', 'issues'), { recursive: true })
+  await writeFile(join(localDir, '.scratch', 'auth', 'spec.md'), '# Auth Spec\n\nKeep auth history queryable.\n')
+  for (let i = 1; i <= 23; i++) {
+    const num = String(i).padStart(2, '0')
+    await writeFile(
+      join(localDir, '.scratch', 'auth', 'issues', `${num}-item.md`),
+      `# Auth ${num}\n\nStatus: closed\nClosedAt: 2026-11-${num}T10:00:00Z\n`,
+    )
+  }
+  await writeFile(join(localDir, '.scratch', 'auth', 'issues', '24-open.md'), '# Auth 24\n\nStatus: open\n')
+  await mkdir(join(localDir, '.scratch', 'explore', 'issues'), { recursive: true })
+  await writeFile(join(localDir, '.scratch', 'explore', 'map.md'), '# Explore Map\n\nDecide on architecture.\n')
+  await writeFile(
+    join(localDir, '.scratch', 'explore', 'issues', '01-decision.md'),
+    '# Decision 01\n\nType: research\nStatus: closed\nClosedAt: 2026-10-01T10:00:00Z\n',
+  )
+  const localDeck = startDeck(localDir, { HOME: await home() })
+  t.after(localDeck.stop)
+
+  const localTasks = (await localDeck.callTool('deck_tasks')).structuredContent
+  assert.equal(localTasks.doneTotal, 24)
+  assert.equal(localTasks.groups.done.length, 20)
+  const authSpec = localTasks.containers.find((container: any) => container.key === 'auth/spec')
+  assert.ok(authSpec)
+  assert.equal(authSpec.childKeys.length, 24)
+  assert.equal(authSpec.progress.closed, 23)
+
+  const localMap = await localDeck.callTool('deck_map', { session: 'local-session', task: 'auth/spec' })
+  assert.equal(localMap.isError, false)
+  assert.equal(localMap.structuredContent.ok, true)
+  assert.equal('groups' in localMap.structuredContent, false)
+  assert.equal(localMap.structuredContent.map.key, 'auth/spec')
+  assert.equal(localMap.structuredContent.map.goal, 'Keep auth history queryable.')
+  assert.equal(localMap.structuredContent.map.wall.length, 24)
+  assert.equal(localMap.structuredContent.map.wall.find((card: any) => card.key === 'auth/01')?.group, 'done')
+
+  const wayfinderMap = await localDeck.callTool('deck_map', { session: 'local-session', task: 'explore/map' })
+  assert.equal(wayfinderMap.isError, false)
+  assert.equal(wayfinderMap.structuredContent.ok, true)
+  assert.equal('groups' in wayfinderMap.structuredContent, false)
+  assert.equal(wayfinderMap.structuredContent.map.key, 'explore/map')
+  assert.equal(wayfinderMap.structuredContent.map.kind, 'map')
+  assert.equal(wayfinderMap.structuredContent.map.goal, 'Decide on architecture.')
+  assert.deepEqual(wayfinderMap.structuredContent.map.wall.map((card: any) => card.key), ['explore/01'])
+
+  const localLeaf = await localDeck.callTool('deck_map', { session: 'local-session', task: 'auth/01' })
+  assert.equal(localLeaf.isError, false)
+  assert.equal(localLeaf.structuredContent.ok, false)
+  assert.equal(localLeaf.structuredContent.failure.kind, 'failed')
+
+  const localMalformed = await localDeck.callTool('deck_map', { session: 'local-session', task: '.scratch/auth/spec.md' })
+  assert.equal(localMalformed.isError, true)
+})

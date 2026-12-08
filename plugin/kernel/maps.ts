@@ -208,9 +208,7 @@ const asText = (paragraph: string) => {
     .trim()
 }
 
-// Every Spec and Map of `list`, a read of `source`, open ones first, as the
-// Session `session` sees them.
-export const mapViews = (list: TaskList, source: SourceRead, session: string): MapView[] => {
+const makeMapViewBuilder = (list: TaskList, source: SourceRead, session: string) => {
   const read = new Map(source.tasks.map(task => [task.key, task]))
   // Every Task where it stands, a Spec or Map too.
   const placed: { task: Task; group: Group }[] = [
@@ -221,7 +219,7 @@ export const mapViews = (list: TaskList, source: SourceRead, session: string): M
   // the Orphaned ones; a Task in no other group is held by a Session.
   const rank = (card: WallCard) => (card.isOrphaned ? 2 : card.occupant === session ? 0 : 1)
 
-  const viewOf = (container: Container): MapView => {
+  return (container: Container): MapView => {
     const cards = placed
       .filter(({ task }) => task.parentKey === container.key)
       .map(({ task, group }): WallCard => {
@@ -266,6 +264,28 @@ export const mapViews = (list: TaskList, source: SourceRead, session: string): M
       wall: GROUPS.flatMap(group => (group === 'blocked' ? ordered : cards.filter(card => card.group === group))),
     }
   }
+}
+
+// Every Spec and Map of `list`, a read of `source`, open ones first, as the
+// Session `session` sees them.
+export const mapViews = (list: TaskList, source: SourceRead, session: string): MapView[] => {
+  const viewOf = makeMapViewBuilder(list, source, session)
 
   return [...list.containers].sort((a, b) => Number(b.isOpen) - Number(a.isOpen)).map(viewOf)
+}
+
+// The Map View of a single Spec or Map `key` in `list`, or undefined when `key`
+// names no Spec or Map in `list`.
+export const mapViewOf = (
+  list: TaskList,
+  source: SourceRead,
+  session: string,
+  key: TaskKey,
+): MapView | undefined => {
+  const container = list.containers.find(each => each.key === key)
+  if (container === undefined) {
+    return undefined
+  }
+
+  return makeMapViewBuilder(list, source, session)(container)
 }

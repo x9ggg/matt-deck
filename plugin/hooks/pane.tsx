@@ -334,6 +334,8 @@ export const formatTaskFailure = (failure: TaskFailure, taskSource?: TaskSourceC
         : `本地 Markdown 任务路径${dir} 不是目录。检查配置后按 r 重试。`
     case 'unreachable':
       return `Deck 服务未连接：${failure.message}`
+    case 'service':
+      return `Deck 服务出错：${failure.message}。按 r 重试。`
     case 'failed':
     default:
       return isLocal ? `本地 Markdown 出错：${failure.message}。按 r 重试。` : `gh 出错：${failure.message}。按 r 重试。`
@@ -346,6 +348,9 @@ const SKILL_FAILURE: Record<SkillFailure['kind'], (message: string) => string> =
   failed: message => `Deck 服务出错：${message}。按 r 重试。`,
   unreachable: message => `Deck 服务未连接：${message}`,
 }
+
+const formatSkillFailure = ({ kind, message }: SkillFailure) =>
+  (SKILL_FAILURE[kind] ?? SKILL_FAILURE.failed)(message)
 
 // The skill every Recommendation runs (ADR-0003), listed apart.
 const ENTRY_SKILL = 'ask-matt'
@@ -470,17 +475,44 @@ const containerRow = (container: Container): Row => ({ key: keyOf(taskKeyOf(cont
 
 const taskIdOf = (row: Row): TaskKey => ('container' in row ? taskKeyOf(row.container) : taskKeyOf(row.task))
 
+// Whether `list` directly carries the Task (or Spec/Map container) `key`.
+const listHasTask = (list: TaskList, key: TaskKey): boolean =>
+  list.containers.some(container => taskKeyOf(container) === key) ||
+  GROUPS.some(group => list.groups[group].some(task => taskKeyOf(task) === key))
+
+// Whether `container` has at least one direct Child Task missing from `list`
+// (for example, closed Child Tasks outside `deck_tasks`'s recent `done` window),
+// requiring an on-demand `deck_map` fetch to draw its complete Map View.
+export const containerNeedsMap = (list: TaskList, container: Container): boolean =>
+  childKeysOf(container).some(key => !listHasTask(list, key))
+
+// Specs and Maps ordered for the map tab: open ones first.
+const sortedContainers = (containers: readonly Container[]) =>
+  [...containers].sort((a, b) => Number(b.isOpen) - Number(a.isOpen))
+
+// The Spec or Map the map tab shows: the one chosen by `mapKey`, else the
+// first container (open ones first).
+export const selectedContainer = (list: TaskList, mapKey: TaskKey | undefined): Container | undefined => {
+  const choices = sortedContainers(list.containers)
+
+  return choices.find(container => taskKeyOf(container) === mapKey) ?? choices[0]
+}
+
 // How each of a Spec's or Map's Child Tasks stands, by group. A Child Task
 // that is a Spec or Map itself counts where it stands as a Task, so the
-// four counts add up to its progress.
+// four counts add up to its progress; `done` uses `container.progress.closed`
+// so counts stay exact when `groups.done` is truncated.
 const childCounts = (list: TaskList, container: Container) => {
   const id = taskKeyOf(container)
 
   return GROUPS.map(group => ({
     group,
-    count: [...list.containers.filter(child => child.group === group), ...list.groups[group]].filter(
-      child => parentKeyOf(child) === id,
-    ).length,
+    count:
+      group === 'done'
+        ? container.progress.closed
+        : [...list.containers.filter(child => child.group === group), ...list.groups[group]].filter(
+            child => parentKeyOf(child) === id,
+          ).length,
   }))
 }
 
@@ -515,8 +547,14 @@ export const drawPane = (
   if (config.status === 'loading') {
     return view.isUnanswered ? unanswered : <Text dimColor>正在读取项目配置…</Text>
   }
+  if (config.status === 'unreachable') {
+    return <Text color="error">Deck 服务未连接：{config.message}</Text>
+  }
+  if (config.status === 'error') {
+    return <Text color="error">读取项目配置失败：{config.message}</Text>
+  }
   if (config.status !== 'configured') {
-    return <Text color="error">{'message' in config ? config.message : ''}</Text>
+    return <Text color="error"></Text>
   }
 
   const project = config.workspace.slice(config.workspace.lastIndexOf('/') + 1)
@@ -525,11 +563,30 @@ export const drawPane = (
   const session = view.sessionId.slice(0, 8)
   const list = tasks.status === 'loaded' ? tasks.list : tasks.status === 'failed' ? tasks.list : undefined
   const listDiagnostics = list?.diagnostics ?? []
-  const counts = Object.fromEntries(GROUPS.map(group => [group, list?.groups[group].length ?? 0])) as Record<
-    Group,
-    number
-  >
+  const doneTotal = list === undefined ? 0 : (list.doneTotal ?? list.groups.done.length)
+  const isDoneTruncated = list !== undefined && doneTotal > list.groups.done.length
+  const doneWindowNotice =
+    list === undefined ? '' : `仅显示最近 ${list.groups.done.length} 条（共 ${doneTotal} 条），完整历史在 Task Source 查看`
+  const counts = Object.fromEntries(
+    GROUPS.map(group => [group, group === 'done' ? doneTotal : (list?.groups[group].length ?? 0)]),
+  ) as Record<Group, number>
   const total = GROUPS.reduce((sum, group) => sum + counts[group], 0)
+  // The Specs and Maps to choose from, open ones first, and the one the map
+  // tab shows: the one chosen, else the first.
+  const choices = sortedContainers(list?.containers ?? [])
+  const mapped = list === undefined ? undefined : selectedContainer(list, nav.map)
+  // Loaded on-demand Map Views for truncated Specs/Maps, preferring the
+  // currently viewed container's map first.
+  const loadedMaps = (() => {
+    const maps = view.maps ?? {}
+    const preferredKey = mapped === undefined ? undefined : taskKeyOf(mapped)
+    const preferred = preferredKey === undefined ? undefined : maps[preferredKey]?.map
+    const others = Object.entries(maps).flatMap(([key, entry]) =>
+      key === preferredKey || entry.map === undefined ? [] : [entry.map],
+    )
+
+    return preferred === undefined ? others : [preferred, ...others]
+  })()
   // Every Task Key display in a row is padded to the widest one (capped so
   // very long local Markdown scope names do not crush titles in docked mode).
   const rawKeyColumns =
@@ -539,11 +596,15 @@ export const drawPane = (
           0,
           ...list.containers.map(container => width(taskDisplayOf(container))),
           ...GROUPS.flatMap(group => list.groups[group].map(task => width(taskDisplayOf(task)))),
+          ...loadedMaps.flatMap(map => map.wall.map(card => width(taskDisplayOf(card)))),
         )
   const keyColumns = Math.min(rawKeyColumns, Math.max(8, columns - 16))
   const paddedKey = (display: string) => `${display}${spaces(Math.max(1, keyColumns - width(display) + 1))}`
 
-  // A Task the list holds, a Spec or Map among them, with where it stands.
+  // A Task the list holds, a Spec or Map among them, with where it stands;
+  // falls back to loaded on-demand container `map.wall` entries so historical
+  // Child Tasks outside the recent `done` window remain complete in Map View
+  // and Task detail.
   const entryOf = (key: TaskKey): { task: Task; group: Group; kind?: Container['kind'] } | undefined => {
     const container = list?.containers.find(container => taskKeyOf(container) === key)
     if (container !== undefined) {
@@ -553,6 +614,12 @@ export const drawPane = (
       const task = list?.groups[group].find(task => taskKeyOf(task) === key)
       if (task !== undefined) {
         return { task, group }
+      }
+    }
+    for (const map of loadedMaps) {
+      const card = map.wall.find(each => taskKeyOf(each) === key)
+      if (card !== undefined) {
+        return { task: card, group: card.group }
       }
     }
 
@@ -754,20 +821,21 @@ export const drawPane = (
   // In place of the Tasks while they are first read.
   const readingTasks = view.isUnanswered ? unanswered : <Text color="inactive">正在读取 Task…</Text>
 
-  const failureBox = (failure: TaskFailure) =>
+  const failureBox = (failure: TaskFailure, title = '✕ 读取 Task 失败') =>
     isInline ? (
       <Box flexDirection="column">
-        <Text color="error">✕ 读取 Task 失败</Text>
+        <Text color="error">{title}</Text>
         <Text wrap="truncate-end">{formatTaskFailure(failure, taskSource)}</Text>
       </Box>
     ) : (
       <Box borderStyle="single" borderColor="error" flexDirection="column">
-        <Text color="error">✕ 读取 Task 失败</Text>
+        <Text color="error">{title}</Text>
         {reasonRows(failure).map(row => (
           <Text wrap="truncate-end">{row}</Text>
         ))}
       </Box>
     )
+  const failureBoxRows = (failure: TaskFailure) => (isInline ? 2 : reasonRows(failure).length + 3)
 
   const shown = list === undefined ? undefined : listOf(list, nav.filter)
   const rows: Row[] =
@@ -1170,7 +1238,42 @@ export const drawPane = (
         <Box flexDirection="row">{filterButton()}</Box>
       </Box>
     )
+    const doneNoticeLines =
+      nav.filter === 'done' && isDoneTruncated ? wrapRows(doneWindowNotice, columns, true) : []
+    const doneNoticeElements = doneNoticeLines.map(line => (
+      <Text color="inactive" wrap="truncate-end">
+        {line}
+      </Text>
+    ))
+    const collapsedDoneLines = (count: number) => [
+      <Text> </Text>,
+      <Text color="inactive">
+        {GROUP_TITLE.done} {count}
+      </Text>,
+      <Button key="more:done" plain onPress={() => actions.showGroup('done')}>
+        <Text color="inactive">
+          {'  '}还有 {count} 个
+        </Text>
+      </Button>,
+    ]
     if (rows.length === 0) {
+      if (nav.filter === 'all' && isDoneTruncated) {
+        return (
+          <Box flexDirection="column">
+            {head}
+            {collapsedDoneLines(doneTotal)}
+          </Box>
+        )
+      }
+      if (nav.filter === 'done' && isDoneTruncated) {
+        return (
+          <Box flexDirection="column">
+            {head}
+            <Text> </Text>
+            {doneNoticeElements}
+          </Box>
+        )
+      }
       const [fact, where] =
         nav.filter === 'all' ? ['Task Source 里还没有 Task。', '在 Session 里用 Matt skills 建立。'] : EMPTY_GROUP[nav.filter]
 
@@ -1196,7 +1299,15 @@ export const drawPane = (
         units.push(...groupRows.map(row => ({ lines: [docked(row)], keys: [row.key], blankFirst: false })))
         continue
       }
+      const groupCount = group === 'done' ? doneTotal : groupRows.length
       if (groupRows.length === 0) {
+        if (group === 'done' && groupCount > 0) {
+          units.push({
+            lines: collapsedDoneLines(groupCount),
+            keys: [],
+            blankFirst: units.length > 0,
+          })
+        }
         continue
       }
       // Past five rows a group shows the first five and a row that opens it.
@@ -1205,7 +1316,7 @@ export const drawPane = (
         lines: [
           <Text> </Text>,
           <Text color="inactive">
-            {GROUP_TITLE[group]} {groupRows.length}
+            {GROUP_TITLE[group]} {groupCount}
           </Text>,
           docked(folded[0]!),
         ],
@@ -1213,12 +1324,12 @@ export const drawPane = (
         blankFirst: units.length > 0,
       })
       units.push(...folded.slice(1).map(row => ({ lines: [docked(row)], keys: [row.key], blankFirst: false })))
-      if (groupRows.length > 5) {
+      if (groupCount > folded.length) {
         units.push({
           lines: [
             <Button key={`more:${group}`} plain onPress={() => actions.showGroup(group)}>
               <Text color="inactive">
-                {'  '}还有 {groupRows.length - 5} 个
+                {'  '}还有 {groupCount - folded.length} 个
               </Text>
             </Button>,
           ],
@@ -1230,8 +1341,11 @@ export const drawPane = (
     // Room under the fixed rows: top two, tabs, rule, filter, action bar and
     // the blank line under it; and under the reason of a failed read, which
     // is its rows, its title and its border.
-    const failureRows = tasks.status === 'failed' ? reasonRows(tasks.failure).length + 3 : 0
-    const room = Math.max(3, props.scroll.bodyRows - 7 - failureRows - diags.rows - takeOverRows)
+    const failureRows = tasks.status === 'failed' ? failureBoxRows(tasks.failure) : 0
+    const room = Math.max(
+      3,
+      props.scroll.bodyRows - 7 - failureRows - diags.rows - takeOverRows - doneNoticeLines.length,
+    )
 
     return (
       <Box flexDirection="column">
@@ -1239,6 +1353,7 @@ export const drawPane = (
         {takingOver === undefined ? actionBar(focused!) : takeOverConfirm(takingOver)}
         <Text> </Text>
         {paged(units, room, nav.page)}
+        {doneNoticeElements}
       </Box>
     )
   }
@@ -1311,13 +1426,19 @@ export const drawPane = (
     }
     const filterWidth = 3 + (nav.filter === 'all' ? width(`全部 ${total}`) : 2 + String(counts[nav.filter]).length)
     if (rows.length === 0) {
-      const [fact, where] =
-        nav.filter === 'all' ? ['Task Source 里还没有 Task。', '在 Session 里用 Matt skills 建立。'] : EMPTY_GROUP[nav.filter]
+      const isEmptyTruncatedDone = (nav.filter === 'done' || nav.filter === 'all') && isDoneTruncated
+      const [fact, where] = isEmptyTruncatedDone
+        ? [doneWindowNotice, '按 f 看别的分组。']
+        : nav.filter === 'all'
+          ? ['Task Source 里还没有 Task。', '在 Session 里用 Matt skills 建立。']
+          : EMPTY_GROUP[nav.filter]
 
       return (
         <Box flexDirection="column">
           <Box flexDirection="row" justifyContent="space-between">
-            <Text>{fact}</Text>
+            <Text {...(isEmptyTruncatedDone ? { color: 'inactive' as const, wrap: 'truncate-end' as const } : {})}>
+              {fact}
+            </Text>
             {filterButton(nav.filter)}
           </Box>
           {listDiagnostics.length > 0 ? (
@@ -1334,6 +1455,7 @@ export const drawPane = (
     if (takingOver !== undefined) {
       return takeOverConfirm(takingOver)
     }
+    const doneNoticeText = nav.filter === 'done' && isDoneTruncated ? doneWindowNotice : undefined
     return (
       <Box flexDirection="column">
         {inlineActionBar(focused!)}
@@ -1347,7 +1469,7 @@ export const drawPane = (
               const label =
                 'container' in row
                   ? `${mark.text} ${row.container.kind === 'spec' ? 'Spec' : 'Map'} ${taskDisplayOf(row.container)} ${progressText(row.container)}`
-                  : `${mark.text} ${taskDisplayOf(row.task)} ${cut(row.task.title, 28)}`
+                  : `${mark.text} ${taskDisplayOf(row.task)} ${cut(row.task.title, doneNoticeText === undefined ? 28 : 16)}`
 
               return {
                 key: row.key,
@@ -1357,8 +1479,19 @@ export const drawPane = (
                 onPress: () => actions.openTask(taskIdOf(row)),
               }
             }),
-            columns - filterWidth - 2,
+            doneNoticeText === undefined
+              ? columns - filterWidth - 2
+              : Math.max(16, columns - filterWidth - width(doneNoticeText) - 4),
             nav.page,
+          )}
+          {doneNoticeText !== undefined && (
+            <Box flexShrink={1}>
+              <Text color="inactive" wrap="truncate-end">
+                {'  '}
+                {doneNoticeText}
+                {'  '}
+              </Text>
+            </Box>
           )}
           {filterButton(nav.filter)}
         </Box>
@@ -1381,10 +1514,11 @@ export const drawPane = (
 
       return entry === undefined ? [] : [{ key, ...entry }]
     })
+    const memberKeys = new Set(members.map(member => member.key))
     const hangsUnder = new Map(
       members.map(member => [
         member.key,
-        blockedByKeysOf(member.task).find(key => key !== member.key && childKeys.includes(key)),
+        blockedByKeysOf(member.task).find(key => key !== member.key && memberKeys.has(key)),
       ]),
     )
     const drawn = new Set<TaskKey>()
@@ -1403,14 +1537,31 @@ export const drawPane = (
       })
       below.forEach((other, index) => visit(other, member.key, own, index === below.length - 1))
     }
-    // In the order the tasks tab lists them: by group, then as in the group.
+    // In the order the tasks tab lists them: by group, then as in the group;
+    // when closed members come from an on-demand `deck_map` wall outside the
+    // bounded `groups.done` window, keep newest `closedAt` first.
     const listOrder = GROUPS.flatMap(group => list!.groups[group].map(taskKeyOf))
-    const inOrder = [...members].sort(
-      (a, b) =>
-        GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group) ||
-        listOrder.indexOf(a.key) - listOrder.indexOf(b.key) ||
-        compareTaskKeys(a.key, b.key),
-    )
+    const indexInList = (key: TaskKey) => {
+      const index = listOrder.indexOf(key)
+
+      return index === -1 ? Number.MAX_SAFE_INTEGER : index
+    }
+    const inOrder = [...members].sort((a, b) => {
+      const groupDiff = GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group)
+      if (groupDiff !== 0) {
+        return groupDiff
+      }
+      const ia = indexInList(a.key)
+      const ib = indexInList(b.key)
+      if (ia !== Number.MAX_SAFE_INTEGER && ib !== Number.MAX_SAFE_INTEGER) {
+        return ia - ib || compareTaskKeys(a.key, b.key)
+      }
+      if (a.group === 'done') {
+        return (b.task.closedAt ?? '').localeCompare(a.task.closedAt ?? '') || ia - ib || compareTaskKeys(a.key, b.key)
+      }
+
+      return ia - ib || compareTaskKeys(a.key, b.key)
+    })
     for (const member of inOrder.filter(member => hangsUnder.get(member.key) === undefined)) {
       visit(member, undefined, '', true)
     }
@@ -1449,11 +1600,6 @@ export const drawPane = (
 
     return diag === undefined ? undefined : diagnosticLabel(diag.code)
   }
-
-  // The Specs and Maps to choose from, open ones first, and the one the map
-  // tab shows: the one chosen, else the first.
-  const choices = [...(list?.containers ?? [])].sort((a, b) => Number(b.isOpen) - Number(a.isOpen))
-  const mapped = choices.find(container => taskKeyOf(container) === nav.map) ?? choices[0]
 
   // A node of the tree: at the top a row as the tasks tab draws it; under
   // another, the tree's lines, its glyph, Task Key and title. A blocked node is
@@ -1661,6 +1807,38 @@ export const drawPane = (
             ),
           }
       : diagnosticsBox(mappedDiags, 2)
+    const needsMap = containerNeedsMap(list, mapped)
+    const mapEntry = view.maps?.[mappedKey]
+    if (needsMap && (mapEntry === undefined || (mapEntry.status === 'loading' && mapEntry.map === undefined))) {
+      return (
+        <Box flexDirection="column">
+          {failure}
+          {card}
+          {mapDiagnostics.element}
+          <Text color="inactive">
+            正在读取 {kind} {mappedDisplay} 的 Map View…
+          </Text>
+        </Box>
+      )
+    }
+    if (needsMap && mapEntry.status === 'failed' && mapEntry.map === undefined) {
+      return (
+        <Box flexDirection="column">
+          {failure}
+          {card}
+          {mapDiagnostics.element}
+          {failureBox(mapEntry.failure, '✕ 读取 Map View 失败')}
+        </Box>
+      )
+    }
+    const mapFailure =
+      needsMap && mapEntry?.status === 'failed' ? failureBox(mapEntry.failure, '✕ 读取 Map View 失败') : undefined
+    const mapFailureRows = mapFailure === undefined ? 0 : failureBoxRows(mapEntry!.failure)
+    const mapRefreshing =
+      needsMap && mapEntry?.status === 'loading' && mapEntry.map !== undefined ? (
+        <Text color="inactive">正在刷新 Map View…</Text>
+      ) : undefined
+    const mapRefreshingRows = mapRefreshing === undefined ? 0 : 1
     const nodes = treeOf(mapped)
     if (nodes.length === 0) {
       return (
@@ -1668,6 +1846,8 @@ export const drawPane = (
           {failure}
           {card}
           {mapDiagnostics.element}
+          {mapFailure}
+          {mapRefreshing}
           <Text color="inactive">还没有 Child Task。</Text>
         </Box>
       )
@@ -1700,8 +1880,7 @@ export const drawPane = (
     // above the prompt, the top two and the card's two; and the action bar,
     // and the reason of a failed read. Pending Closeout adds one card row
     // in either placement.
-    const failureRows =
-      tasks.status === 'failed' ? (isInline ? 2 : reasonRows(tasks.failure).length + 3) : 0
+    const failureRows = tasks.status === 'failed' ? failureBoxRows(tasks.failure) : 0
     const room = Math.max(
       3,
       props.scroll.bodyRows -
@@ -1709,6 +1888,8 @@ export const drawPane = (
         Number(mapped.isPendingCloseout) -
         failureRows -
         mapDiagnostics.rows -
+        mapFailureRows -
+        mapRefreshingRows -
         takeOverRows,
     )
 
@@ -1717,6 +1898,8 @@ export const drawPane = (
         {failure}
         {card}
         {mapDiagnostics.element}
+        {mapFailure}
+        {mapRefreshing}
         {takingOver === undefined ? bar : takeOverConfirm(takingOver)}
         {paged(units, room, nav.mapPage ?? 0)}
       </Box>
@@ -1949,9 +2132,7 @@ export const drawPane = (
       return [<Text color="inactive">正在读取技能…</Text>, <Text> </Text>]
     }
     if (view.skills.status === 'failed') {
-      const { kind, message } = view.skills.failure
-
-      return [<Text color="error">✕ 读取技能失败</Text>, <Text wrap="truncate-end">{SKILL_FAILURE[kind](message)}</Text>]
+      return [<Text color="error">✕ 读取技能失败</Text>, <Text wrap="truncate-end">{formatSkillFailure(view.skills.failure)}</Text>]
     }
     if (orderedSkills.length === 0) {
       return [
@@ -2101,7 +2282,7 @@ export const drawPane = (
         : shown.status === 'failed'
           ? [
               <Text color="error">✕ 读取 {title} 失败</Text>,
-              <Text>{SKILL_FAILURE[shown.failure.kind](shown.failure.message)}</Text>,
+              <Text>{formatSkillFailure(shown.failure)}</Text>,
             ]
           : [
               <Text color="suggestion" bold>

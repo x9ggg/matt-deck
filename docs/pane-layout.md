@@ -285,7 +285,8 @@ f: 全部 17  ◇ 1  ▶ 3  □ 11  ◆ 2             ◀ 选中“全部”
 ◆ #2  骨架：Configured Projec… 11-11 05:40
 ```
 
-- 筛选一行五项：只有“全部”写字，其余是分组的图形加计数，为 0 也写。`f` 换到下一项。
+- 筛选一行五项：只有“全部”写字，其余是分组的图形加计数，为 0 也写。`f` 换到下一项。`deck_tasks` 默认只返回最近 20 条已关闭 Task（并在 `doneTotal` 给出截断前的真实总数），筛选栏里的 `全部` 和 `◆`、“全部”视图里“已完成”的分组标题与折叠计数（`还有 N 个`）都按真实总数 `doneTotal` 计算；Spec 或 Map 动作栏与卡片的四个计数里 `◆` 取 `container.progress.closed`，不因截断而偏移。
+- 筛选切到“已完成”且存在截断（`doneTotal > groups.done.length`）时，在正常翻页的近期已关闭列表下方以 `inactive` 色展示非阻塞提示：`仅显示最近 <M> 条（共 <N> 条），完整历史在 Task Source 查看`（折行行数从翻页可用行数中扣除，不触发引擎滚动）。
 - 每个 Task 一行：图形、编号、标题，右端是状态词、占用它的 Session 或关闭时间。有没有焦点都只占这一行。
 - 别的 Session 按宿主名和 8 位缩写写，两样都用 Deck 服务读取结果里给的，Pane 不自己截。Claude Code 的 Session 只写缩写，即标识的前 8 位，如 `3f9c21d0`；Codex 的 Session 写 `Codex` 加标识的后 8 位，如 `Codex 045b96fc`，因为 Codex 的标识开头一段是时间，前后脚开的两个 Session 前 8 位相同。在句子里 Claude Code 的写成 `Session 3f9c21d0`，Codex 的照样是 `Codex 045b96fc`：接管确认、执行记录、Occupancy 没有登记上或接管没有成功时的提示都照这条。停靠时一行只有 42 列，宿主名多占的列从标题里截：`◐ #17 从本仓库安装并在 Cod… Codex 045b96fc`。
 - 带 `needs-triage` 或 `needs-info`、没有 Occupancy 的 Task 在“阻塞”里，没被阻塞也一样：图形 □，整行 `dimColor`，右端写这个标签名，例如 `□ #19 等分诊                  needs-triage`；同时有未关闭的阻塞者时，右端照样写 `被 #n 阻塞`。有 Occupancy 时它在“进行中”，画法和别的进行中的 Task 一样。
@@ -397,7 +398,7 @@ f: 全部 16  ◇ 0  ▶ 3  □ 11  ◆ 2             ◀ 选中“◇ 0”
 按 1 再按 n 问下一步。
 ```
 
-读取失败。新鲜度的位置写 `读取失败`，列表的位置是一条 `error` 色边框的提示，说清哪一步失败、怎么修。提示里不再放按钮，重试用抬头的 `r`。之前读到过数据时，提示画在旧列表的上面：
+读取失败。新鲜度的位置写 `读取失败`，列表的位置是一条 `error` 色边框的提示，说清哪一步失败、怎么修。提示里不再放按钮，重试用抬头的 `r`。之前读到过数据时，提示画在旧列表的上面。Deck 服务返回工具错误（`isError: true`）、调用被宿主拒绝，或返回非 JSON / 空响应（例如超过宿主内联上限被落盘的预览文本，见 ADR-0002）时，归为 `service` 失败并显示 `Deck 服务出错：<message>。按 r 重试。`，不误归咎于 `gh` 或本地 Markdown：
 
 ```text
 matt-deck · 5e1b7a02               r: 刷新
@@ -579,6 +580,8 @@ Pending Closeout：卡片换成 `warning` 色的虚线框，给主按钮“收�
 还没有 Spec 或 Map。
 带 Child Task 的 Task 会出现在这里。
 ```
+
+按需加载截断的 Map View：当所选 Spec 或 Map 的 `childKeys` 全部已在当前 `deck_tasks` 列表里时直接绘制，不调用 `deck_map`。只有当至少一个直属 Child Task 落在近期已关闭窗口之外时，Mod 才按需调用 `deck_map({ session, task })` 拉取该容器的完整 Child Task 树：首次拉取期间在卡片下方显示 `inactive` 色的 `正在读取 <Spec/Map> <display> 的 Map View…`；刷新已有缓存期间保留旧树并在上方显示 `正在刷新 Map View…`；拉取失败时显示 `error` 色的 `✕ 读取 Map View 失败` 与失败原因（停靠为单线框、输入框上方占两行，Deck 服务或解析异常写 `Deck 服务出错：<message>。按 r 重试。`，按 `r` 重试）。从加载出的历史 Child Task 钻进详情时，状态、父容器链接与来路面包屑一并回退读取已加载的容器 `map.wall`。
 
 ### 技能
 
@@ -770,7 +773,9 @@ Task Source 里还没有 Task。                                                
 在 Session 里用 Matt skills 建立。
 ```
 
-读取失败。第一行没有计数，新鲜度的位置写 `读取失败`：
+筛选切到“已完成”且 `doneTotal > groups.done.length` 时，第四行在横排翻页列表与右侧筛选按钮之间以 `inactive` 色单行截断展示 `仅显示最近 <M> 条（共 <N> 条），完整历史在 Task Source 查看`，保持四行固定高度不变。
+
+读取失败。第一行没有计数，新鲜度的位置写 `读取失败`（Deck 服务错误、调用拒绝或非 JSON 响应写 `Deck 服务出错：<message>。按 r 重试。`）：
 
 ```text
 matt-deck · 5e1b7a02  ▶ #16                                                    读取失败  r: 刷新
@@ -905,6 +910,7 @@ ready-for-agent · claimed · 未指派 · 更新 12-01
 | `unreadable` | `本地 Markdown 任务目录 <path> 无读取权限。检查权限后按 r 重试。` |
 | `not-directory` | `本地 Markdown 任务路径 <path> 不是目录。检查配置后按 r 重试。` |
 | `failed`（本地来源） | `本地 Markdown 出错：<message>。按 r 重试。` |
+| `service`（Deck 服务/解析异常） | `Deck 服务出错：<message>。按 r 重试。` |
 
 > 任务根目录尚未创建（`ENOENT`）不是读取失败，照常显示空列表。
 
