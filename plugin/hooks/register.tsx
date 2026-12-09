@@ -315,6 +315,22 @@ const freshMapReads = () => ({
 })
 let mapReads = freshMapReads()
 
+// Ordering for on-demand single-skill text reads within the current Session
+// lifetime, bucketed by skill name: a slower read started earlier never
+// overwrites a newer read's result, and replacing the object on session end
+// or /clear retires reads from the previous Session.
+const freshSkillTextReads = () => ({
+  started: new Map<string, number>(),
+  applied: new Map<string, number>(),
+})
+let skillTextReads = freshSkillTextReads()
+
+const resetSessionReads = () => {
+  taskReads = freshTaskReads()
+  mapReads = freshMapReads()
+  skillTextReads = freshSkillTextReads()
+}
+
 const allTasks = (list: TaskList) => [...list.containers, ...Object.values(list.groups).flat()]
 
 const announceClosed = async ($: EngineInterface, list: TaskList, watching: typeof unlocks, order: number) => {
@@ -621,16 +637,39 @@ const loadSkills = async ($: EngineInterface) => {
 // Reads one skill's text from the Deck service. A text read before stays in
 // sight until the new read answers.
 const loadSkillText = async ($: EngineInterface, name: string) => {
+  const reads = skillTextReads
+  const readOrder = (reads.started.get(name) ?? 0) + 1
+  reads.started.set(name, readOrder)
+  const isCurrent = () => reads === skillTextReads
+  const isStale = () => !isCurrent() || readOrder <= (reads.applied.get(name) ?? 0)
+
+  const startedSession = await $.session.id()
+  if (isStale() || startedSession === endedSession) {
+    return
+  }
   await update($, view, current =>
-    current.skillTexts[name] === undefined
-      ? { ...current, skillTexts: { ...current.skillTexts, [name]: { status: 'loading' } as SkillTextView } }
-      : current,
+    isStale() || current.skillTexts[name] !== undefined
+      ? current
+      : { ...current, skillTexts: { ...current.skillTexts, [name]: { status: 'loading' } as SkillTextView } },
   )
+  if (isStale()) {
+    return
+  }
   const answer: DeckSkillAnswer = await callDeckAnswer($, 'deck_skill', { name }, isSkillAnswer, 'failed')
+  const sessionId = await $.session.id()
+  if (isStale() || sessionId !== startedSession || sessionId === endedSession) {
+    return
+  }
+  reads.applied.set(name, readOrder)
+
   const text: SkillTextView = answer.ok
     ? { status: 'loaded', skill: answer.skill }
     : { status: 'failed', failure: answer.failure }
-  await update($, view, current => ({ ...current, skillTexts: { ...current.skillTexts, [name]: text } }))
+  await update($, view, current =>
+    !isCurrent() || readOrder < (reads.applied.get(name) ?? 0)
+      ? current
+      : { ...current, skillTexts: { ...current.skillTexts, [name]: text } },
+  )
 }
 
 // Puts `text` in the prompt box for the person to send. A draft there is
@@ -935,8 +974,7 @@ const readSession = ($: EngineInterface, sessionId: string, isStart = false) => 
       if (config === undefined || !isCurrent() || (await $.session.id()) !== sessionId) {
         return
       }
-      taskReads = freshTaskReads()
-      mapReads = freshMapReads()
+      resetSessionReads()
       await update($, view, current =>
         !isCurrent()
           ? current
@@ -1139,8 +1177,7 @@ export const register: Register = on => {
       reading.isEnded = true
     }
     unlocks = freshUnlocks()
-    taskReads = freshTaskReads()
-    mapReads = freshMapReads()
+    resetSessionReads()
     if (e.reason === 'clear') {
       await update($, ask, current => (current.status === 'held' ? { ...current, status: 'none' as const } : current))
     }
@@ -1328,6 +1365,8 @@ export const register: Register = on => {
           const currentNav = await read($, nav)
           if (currentNav.detail?.from === currentNav.tab) {
             void loadTask($, currentNav.detail.path.at(-1)!)
+          } else if (currentNav.tab === 'skills' && currentNav.skill !== undefined) {
+            void loadSkillText($, currentNav.skill)
           }
           const outcome = await tasksDone
           if (outcome === 'failed') {

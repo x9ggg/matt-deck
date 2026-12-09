@@ -7118,3 +7118,454 @@ test('loadTasks re-checks staleness and Session end after awaiting read(nav) bef
     navReadGate?.release()
   }
 })
+
+for (const [placement, target] of [
+  ['docked', PANE_TARGET],
+  ['above the prompt', INLINE],
+] as const) {
+  test(`pressing r in a failed skill view (${placement}) retries deck_skill and deck_skills across service/non-JSON and unknown-skill failures`, async ($, on) => {
+    let skillsAnswer: Answer = SKILLS
+    let skillAnswer: Answer = { isError: false, text: '<persisted-output>\nOutput too large...' }
+    let skillGate: ReturnType<typeof gate> | undefined
+    let reachedSkillCall: ReturnType<typeof gate> | undefined
+    const seen = engine(on, {
+      config: { structuredContent: DIRECTORY, isError: false },
+      skills: () => skillsAnswer,
+      skillText: async () => {
+        reachedSkillCall?.release()
+        if (skillGate !== undefined) {
+          await skillGate.waiting
+        }
+        return skillAnswer
+      },
+    })
+    try {
+      await start($)
+      await seen.clock.settle()
+
+      const ui = await $.ui.mount({ ...target, surface: 'terminal' })
+      await ui.press({ key: 'tab:skills' })
+      await focus($, 'skill:tdd')
+      await ui.press({ key: 'open' })
+      await seen.clock.settle()
+
+      const skillCalls = () => seen.calls.filter(call => call.tool === 'deck_skill')
+      const skillsCalls = () => seen.calls.filter(call => call.tool === 'deck_skills')
+      expect(skillCalls()).toEqual([{ server: SERVER, tool: 'deck_skill', args: { name: 'tdd' } }])
+      const failedLines = await texts(ui)
+      expect(failedLines).toContain('✕ 读取 /tdd 失败')
+      expect(failedLines.join(' ')).toMatch(/Deck 服务出错：.+。按 r 重试。/)
+
+      // Retry while failed: keeps the prior failure visible in flight, re-calls deck_skills and deck_skill, and recovers.
+      skillAnswer = skillTextOf(SKILLS, 'tdd')
+      skillGate = gate()
+      reachedSkillCall = gate()
+      const skillsCountBefore = skillsCalls().length
+      await ui.press({ key: 'refresh' })
+      await reachedSkillCall.waiting
+
+      expect(skillCalls()).toHaveLength(2)
+      expect(skillCalls().at(-1)).toEqual({ server: SERVER, tool: 'deck_skill', args: { name: 'tdd' } })
+      expect(skillsCalls()).toHaveLength(skillsCountBefore + 1)
+      const inFlightLines = await texts(ui)
+      expect(inFlightLines).toContain('✕ 读取 /tdd 失败')
+      expect(inFlightLines).not.toContain('正在读取 /tdd…')
+
+      skillGate.release()
+      skillGate = undefined
+      reachedSkillCall = undefined
+      await seen.clock.settle()
+
+      const recoveredLines = await texts(ui)
+      expect(recoveredLines).not.toContain('✕ 读取 /tdd 失败')
+      expect(recoveredLines).toContain('~/.claude/skills/tdd/SKILL.md')
+      expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# tdd\n\n原文。\n')
+
+      // Recover from unknown-skill as well (including disappearing from deck_skills and being restored on r).
+      await ui.press({ key: 'back' })
+      await focus($, 'skill:wayfinder')
+      skillAnswer = {
+        isError: false,
+        structuredContent: { ok: false, failure: { kind: 'unknown-skill', message: 'the Skill Source has no skill named wayfinder' } },
+      }
+      await ui.press({ key: 'open' })
+      await seen.clock.settle()
+
+      const missingLines = await texts(ui)
+      expect(missingLines).toContain('✕ 读取 /wayfinder 失败')
+      expect(missingLines).toContain('Skill Source 里已经没有这个技能。按 r 重新读取。')
+
+      // First r while still missing on disk: deck_skills drops wayfinder and deck_skill still returns unknown-skill.
+      skillsAnswer = {
+        isError: false,
+        structuredContent: {
+          ...(SKILLS.structuredContent as { ok: true; source: object; skills: { name: string }[] }),
+          skills: (SKILLS.structuredContent as { skills: { name: string }[] }).skills.filter(skill => skill.name !== 'wayfinder'),
+        },
+      }
+      await ui.press({ key: 'refresh' })
+      await seen.clock.settle()
+      expect(await texts(ui)).toContain('✕ 读取 wayfinder 失败')
+      expect(await ui.find({ key: 'prefill' })).toBeUndefined()
+
+      // Second r after restoring the skill on disk: both deck_skills and deck_skill recover.
+      const skillsCountBeforeUnknown = skillsCalls().length
+      const skillCountBeforeUnknown = skillCalls().length
+      skillsAnswer = SKILLS
+      skillAnswer = skillTextOf(SKILLS, 'wayfinder')
+      await ui.press({ key: 'refresh' })
+      await seen.clock.settle()
+
+      expect(skillsCalls()).toHaveLength(skillsCountBeforeUnknown + 1)
+      expect(skillCalls()).toHaveLength(skillCountBeforeUnknown + 1)
+      expect(skillCalls().at(-1)).toEqual({ server: SERVER, tool: 'deck_skill', args: { name: 'wayfinder' } })
+      const wayfinderLines = await texts(ui)
+      expect(wayfinderLines).not.toContain('✕ 读取 /wayfinder 失败')
+      expect(wayfinderLines).toContain('~/.claude/skills/wayfinder/SKILL.md')
+      expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# wayfinder\n\n原文。\n')
+      expect(await ui.find({ key: 'prefill' })).toBeDefined()
+      await ui.unmount()
+    } finally {
+      skillGate?.release()
+    }
+  })
+}
+
+test('pressing r in a loaded skill view reloads changed text while keeping prior text visible in flight, and r on the skills list skips deck_skill', async ($, on) => {
+  const tddWithText = (text: string): Answer => ({
+    isError: false,
+    structuredContent: {
+      ok: true,
+      skill: {
+        ...SKILL('tdd', '先写测试，再写实现。'),
+        text,
+      },
+    },
+  })
+  let skillAnswer: Answer = tddWithText('# tdd\n\n旧原文。\n')
+  let reloadGate: ReturnType<typeof gate> | undefined
+  let reachedReload: ReturnType<typeof gate> | undefined
+  const seen = engine(on, {
+    config: { structuredContent: DIRECTORY, isError: false },
+    skillText: async () => {
+      reachedReload?.release()
+      if (reloadGate !== undefined) {
+        await reloadGate.waiting
+      }
+      return skillAnswer
+    },
+  })
+  try {
+    await start($)
+    await seen.clock.settle()
+
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await ui.press({ key: 'tab:skills' })
+    await focus($, 'skill:tdd')
+    await ui.press({ key: 'open' })
+    await seen.clock.settle()
+
+    const skillCalls = () => seen.calls.filter(call => call.tool === 'deck_skill')
+    const skillsCalls = () => seen.calls.filter(call => call.tool === 'deck_skills')
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# tdd\n\n旧原文。\n')
+
+    // Press r after disk content changes: prior text remains shown while deck_skill is in flight.
+    skillAnswer = tddWithText('# tdd\n\n新原文。\n')
+    reloadGate = gate()
+    reachedReload = gate()
+    await ui.press({ key: 'refresh' })
+    await reachedReload.waiting
+
+    expect(skillCalls()).toHaveLength(2)
+    expect(skillCalls().at(-1)).toEqual({ server: SERVER, tool: 'deck_skill', args: { name: 'tdd' } })
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# tdd\n\n旧原文。\n')
+    expect(await texts(ui)).not.toContain('正在读取 /tdd…')
+
+    reloadGate.release()
+    reloadGate = undefined
+    reachedReload = undefined
+    await seen.clock.settle()
+
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# tdd\n\n新原文。\n')
+
+    // Returning to the skills list and pressing r reloads deck_skills without calling deck_skill.
+    await ui.press({ key: 'back' })
+    const skillCountOnList = skillCalls().length
+    const skillsCountOnList = skillsCalls().length
+    await ui.press({ key: 'refresh' })
+    await seen.clock.settle()
+
+    expect(skillsCalls()).toHaveLength(skillsCountOnList + 1)
+    expect(skillCalls()).toHaveLength(skillCountOnList)
+    await ui.unmount()
+  } finally {
+    reloadGate?.release()
+  }
+})
+
+test('loadSkillText drops an older slow failure after a newer fast success and keeps ordering bucketed per skill name', async ($, on) => {
+  const slowFailGate = gate()
+  const reachedSlowFail = gate()
+  const wayfinderFirstGate = gate()
+  const reachedWayfinderFirst = gate()
+  const wayfinderSecondGate = gate()
+  const reachedWayfinderSecond = gate()
+  let tddCalls = 0
+  let wayfinderCalls = 0
+  const seen = engine(on, {
+    config: { structuredContent: DIRECTORY, isError: false },
+    skillText: async name => {
+      if (name === 'tdd') {
+        tddCalls++
+        if (tddCalls === 1) {
+          reachedSlowFail.release()
+          await slowFailGate.waiting
+          return { isError: true, text: 'slow stale failure' }
+        }
+        return {
+          isError: false,
+          structuredContent: { ok: true, skill: { ...SKILL('tdd', '先写测试，再写实现。'), text: '# tdd\n\n快成功原文。\n' } },
+        }
+      }
+      if (name === 'wayfinder') {
+        wayfinderCalls++
+        if (wayfinderCalls === 1) {
+          reachedWayfinderFirst.release()
+          await wayfinderFirstGate.waiting
+          return {
+            isError: false,
+            structuredContent: { ok: true, skill: { ...SKILL('wayfinder', '为不清晰的大工作建立 Map。'), text: '# wayfinder\n\n独立桶原文。\n' } },
+          }
+        }
+        reachedWayfinderSecond.release()
+        await wayfinderSecondGate.waiting
+        return {
+          isError: false,
+          structuredContent: { ok: true, skill: { ...SKILL('wayfinder', '为不清晰的大工作建立 Map。'), text: '# wayfinder\n\n第二次原文。\n' } },
+        }
+      }
+      return skillTextOf(SKILLS, name)
+    },
+  })
+  try {
+    await start($)
+    await seen.clock.settle()
+
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await ui.press({ key: 'tab:skills' })
+    await focus($, 'skill:tdd')
+    await ui.press({ key: 'open' })
+    await reachedSlowFail.waiting
+    expect(await texts(ui)).toContain('正在读取 /tdd…')
+
+    // Press r while first deck_skill is still in flight: second read resolves quickly and renders.
+    await ui.press({ key: 'refresh' })
+    await seen.clock.settle()
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# tdd\n\n快成功原文。\n')
+
+    // Older slow read now fails: must not overwrite the newer loaded text.
+    slowFailGate.release()
+    await seen.clock.settle()
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# tdd\n\n快成功原文。\n')
+    expect(await texts(ui)).not.toContain('✕ 读取 /tdd 失败')
+
+    // Different skills use independent buckets: ask-matt completing does not suppress wayfinder's in-flight read.
+    await ui.press({ key: 'back' })
+    await focus($, 'skill:wayfinder')
+    await ui.press({ key: 'open' })
+    await reachedWayfinderFirst.waiting
+
+    await ui.press({ key: 'back' })
+    await focus($, 'skill:ask-matt')
+    await ui.press({ key: 'open' })
+    await seen.clock.settle()
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# ask-matt\n\n原文。\n')
+
+    wayfinderFirstGate.release()
+    await seen.clock.settle()
+
+    // Re-opening wayfinder while its second read is paused shows the cached first read instead of loading.
+    await ui.press({ key: 'back' })
+    await focus($, 'skill:wayfinder')
+    await ui.press({ key: 'open' })
+    await reachedWayfinderSecond.waiting
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# wayfinder\n\n独立桶原文。\n')
+    expect(await texts(ui)).not.toContain('正在读取 /wayfinder…')
+
+    wayfinderSecondGate.release()
+    await seen.clock.settle()
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# wayfinder\n\n第二次原文。\n')
+    await ui.unmount()
+  } finally {
+    slowFailGate.release()
+    wayfinderFirstGate.release()
+    wayfinderSecondGate.release()
+  }
+})
+
+test('loadSkillText discards an in-flight response when the Session ends', async ($, on) => {
+  const endGate = gate()
+  const reachedSecondCall = gate()
+  let calls = 0
+  const seen = engine(on, {
+    config: { structuredContent: DIRECTORY, isError: false },
+    skillText: async () => {
+      calls++
+      if (calls === 1) {
+        return {
+          isError: false,
+          structuredContent: { ok: true, skill: { ...SKILL('tdd', '先写测试，再写实现。'), text: '# tdd\n\n结束前原文。\n' } },
+        }
+      }
+      reachedSecondCall.release()
+      await endGate.waiting
+      return { isError: true, text: 'late error after session end' }
+    },
+  })
+  try {
+    await start($)
+    await seen.clock.settle()
+
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await ui.press({ key: 'tab:skills' })
+    await focus($, 'skill:tdd')
+    await ui.press({ key: 'open' })
+    await seen.clock.settle()
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# tdd\n\n结束前原文。\n')
+
+    await ui.press({ key: 'refresh' })
+    await reachedSecondCall.waiting
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: 'a1b2c3d4-session', resume: { id: 'a1b2c3d4-session' } } as never)
+
+    endGate.release()
+    await seen.clock.settle()
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# tdd\n\n结束前原文。\n')
+    expect(await texts(ui)).not.toContain('✕ 读取 /tdd 失败')
+    await ui.unmount()
+  } finally {
+    endGate.release()
+  }
+})
+
+test('loadSkillText discards an in-flight response across /clear without leaking old Session skill text', async ($, on) => {
+  const state = clearableState(on)
+  const oldSessionGate = gate()
+  const reachedOldCall = gate()
+  const newSessionGate = gate()
+  const reachedNewCall = gate()
+  let calls = 0
+  const seen = engine(on, {
+    config: { structuredContent: DIRECTORY, isError: false },
+    skillText: async () => {
+      calls++
+      if (calls === 1) {
+        reachedOldCall.release()
+        await oldSessionGate.waiting
+        return {
+          isError: false,
+          structuredContent: { ok: true, skill: { ...SKILL('tdd', '先写测试，再写实现。'), text: '# tdd\n\n旧会话原文。\n' } },
+        }
+      }
+      reachedNewCall.release()
+      await newSessionGate.waiting
+      return {
+        isError: false,
+        structuredContent: { ok: true, skill: { ...SKILL('tdd', '先写测试，再写实现。'), text: '# tdd\n\n新会话原文。\n' } },
+      }
+    },
+  })
+  try {
+    await start($)
+    await seen.clock.settle()
+
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await ui.press({ key: 'tab:skills' })
+    await ui.unmount()
+
+    const skillsUi = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await skillsUi.press({ key: 'skill:tdd' })
+    await reachedOldCall.waiting
+    await skillsUi.unmount()
+
+    await $.session.end({ reason: 'clear', sessionId: 'a1b2c3d4-session', resume: { id: 'a1b2c3d4-session' } } as never)
+    state.clear()
+    seen.sessionId = '2c9f224f-cleared'
+    await seen.clock.settle()
+
+    // Old Session's in-flight response resolves after /clear: must be discarded.
+    oldSessionGate.release()
+    await seen.clock.settle()
+
+    const clearedUi = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await clearedUi.press({ key: 'tab:skills' })
+    await clearedUi.unmount()
+
+    const clearedSkillsUi = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await clearedSkillsUi.press({ key: 'skill:tdd' })
+    await reachedNewCall.waiting
+    await clearedSkillsUi.unmount()
+
+    const loadingUi = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    expect(await texts(loadingUi)).toContain('正在读取 /tdd…')
+    expect(await loadingUi.find({ type: 'Markdown' })).toBeUndefined()
+    await loadingUi.unmount()
+
+    newSessionGate.release()
+    await seen.clock.settle()
+    const loadedUi = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    expect((await loadedUi.find({ type: 'Markdown' }))?.props.text).toBe('# tdd\n\n新会话原文。\n')
+    await loadedUi.unmount()
+  } finally {
+    oldSessionGate.release()
+    newSessionGate.release()
+  }
+})
+
+test('loadSkillText discards an in-flight response when $.session.id() switches mid-flight without session.end', async ($, on) => {
+  const switchGate = gate()
+  const reachedSecondCall = gate()
+  let calls = 0
+  const seen = engine(on, {
+    config: { structuredContent: DIRECTORY, isError: false },
+    skillText: async () => {
+      calls++
+      if (calls === 1) {
+        return {
+          isError: false,
+          structuredContent: { ok: true, skill: { ...SKILL('tdd', '先写测试，再写实现。'), text: '# tdd\n\n原会话原文。\n' } },
+        }
+      }
+      reachedSecondCall.release()
+      await switchGate.waiting
+      return { isError: true, text: 'cross-session error' }
+    },
+  })
+  try {
+    await start($)
+    await seen.clock.settle()
+
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await ui.press({ key: 'tab:skills' })
+    await focus($, 'skill:tdd')
+    await ui.press({ key: 'open' })
+    await seen.clock.settle()
+    expect((await ui.find({ type: 'Markdown' }))?.props.text).toBe('# tdd\n\n原会话原文。\n')
+
+    await ui.press({ key: 'refresh' })
+    await reachedSecondCall.waiting
+    await ui.unmount()
+
+    // Switch session id directly without session.end or readSession, then let the in-flight response land.
+    seen.sessionId = '2c9f224f-switched'
+    switchGate.release()
+    await seen.clock.settle()
+
+    const afterUi = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' })
+    await seen.clock.settle()
+    expect((await afterUi.find({ type: 'Markdown' }))?.props.text).toBe('# tdd\n\n原会话原文。\n')
+    expect(await texts(afterUi)).not.toContain('✕ 读取 /tdd 失败')
+    await afterUi.unmount()
+  } finally {
+    switchGate.release()
+  }
+})
