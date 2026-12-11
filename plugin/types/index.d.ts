@@ -19,6 +19,10 @@ export type Host = 'claude-code' | 'codex'
 
 export type Group = 'ready' | 'inProgress' | 'blocked' | 'done'
 
+export type TriageRole = 'needs-triage' | 'needs-info' | 'ready-for-agent' | 'ready-for-human' | 'wontfix'
+
+export type WaitingTriageRole = 'needs-triage' | 'needs-info'
+
 // Stable unique identifier of a Task within its Task Source (GLOSSARY.md:
 // Task Key; ADR-0007): canonical decimal string ("12") on GitHub Issues, or
 // scoped key ("auth/01", "auth/spec", "auth/map", "issues/01") on local

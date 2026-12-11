@@ -1033,7 +1033,7 @@ const openSkills = async (answer: (name: string, args: any) => object = deckWith
 
 // Each skill row as the person reads it: the call, the description, the
 // reason it cannot be prefilled if it cannot, and whether "预填" is on.
-const rows = (page: { document: Document }, group: Element) =>
+const rows = (_page: { document: Document }, group: Element) =>
   [...group.querySelectorAll('.dk-skill')].map(row => [
     ...[...row.querySelector('.dk-skill__main')!.children].map(text),
     row.querySelector<HTMLButtonElement>('button')!.disabled ? '预填停用' : '预填',
@@ -7529,7 +7529,7 @@ test('a read that answers at 15 seconds, no other begun meanwhile, says it is la
   assert.deepEqual(freshShown(document), ['刚刚', false])
 })
 
-test('a first read that is late says so in place of the line saying it reads: the project config, or the Tasks', async t => {
+test('a first read that is late says so in place of the line saying it reads: the project config, or the Tasks', async () => {
   for (const [dropped, reading] of [['deck_config', '正在读取项目配置…'], ['deck_map', '正在读取 Task…']]) {
     const page = await openPage({ answer: (name, args: any) => (name === dropped ? undefined : deckWithSkills()(name, args)) })
     const { document } = page

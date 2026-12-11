@@ -1026,6 +1026,193 @@ const findSkillSources = async (
   return marked.map(({ source }) => source).sort((a, b) => rank(a) - rank(b))
 }
 
+export type SkillSourceChoice = SkillSource & {
+  isExisting: boolean
+  isRecommended: boolean
+} & Partial<HostCalls>
+
+export type TaskSourceDecision =
+  | {
+      kind: 'auto-adopt'
+      doc: string
+      value: TaskSourceConfig
+      pathSource?: 'default' | 'doc'
+      pathEvidence?: string
+      directoryState?: DirectoryState
+    }
+  | {
+      kind: 'stop-unsupported'
+      doc: string
+      tracker: string
+    }
+  | {
+      kind: 'ask-conflict'
+      doc: string
+      conflict: TaskSourceConflict
+      recommended: TaskSourceConfig
+    }
+  | {
+      kind: 'ask-unusable-directory'
+      doc: string
+      value: { type: 'local-markdown'; path: string }
+      pathSource: 'default' | 'doc'
+      pathEvidence?: string
+      directoryState: Exclude<DirectoryState, 'ready' | 'missing'>
+    }
+  | {
+      kind: 'ask-rerun'
+      doc: string
+      recommended: TaskSourceConfig
+      pathSource?: 'default' | 'doc'
+      pathEvidence?: string
+      directoryState?: DirectoryState
+    }
+  | {
+      kind: 'ask-choose-type'
+      doc: string | null
+      recommendedType: 'github-issues' | 'local-markdown'
+      recommendedLocalPath: string
+      recommendedLocalDirectoryState: DirectoryState
+    }
+
+const sameSkillSource = (a: SkillSource, b: SkillSource): boolean =>
+  a.type === 'directory' && b.type === 'directory'
+    ? a.path === b.path
+    : a.type === 'plugin' && b.type === 'plugin'
+      ? a.name === b.name
+      : false
+
+// Deterministic Skill Source candidate ranking across first-time setup and
+// re-runs on Claude Code and Codex. Index 0 is always the recommended choice.
+export const rankSkillSourceChoices = (
+  existing: ExistingConfig & Partial<HostCalls>,
+  skillSources: (SkillSource & Partial<HostCalls>)[],
+  markHostCalls: boolean,
+): SkillSourceChoice[] => {
+  let ordered: (SkillSource & { isExisting: boolean } & Partial<HostCalls>)[]
+  if (!('config' in existing)) {
+    ordered = skillSources.map(source => ({ ...source, isExisting: false }))
+  } else {
+    const existingSource = existing.config.skillSource
+    const existingCalls: Partial<HostCalls> = markHostCalls
+      ? {
+          hostCallsAskMatt: existing.hostCallsAskMatt === true,
+          hostCallsImplement: existing.hostCallsImplement === true,
+        }
+      : {}
+    const existingEntry = { ...existingSource, ...existingCalls, isExisting: true }
+    const existingFirst =
+      !markHostCalls ||
+      (existing.hostCallsAskMatt === true && existing.hostCallsImplement === true) ||
+      !(
+        skillSources.some(s => s.hostCallsAskMatt === true && s.hostCallsImplement === true) ||
+        (existing.hostCallsAskMatt !== true && skillSources.some(s => s.hostCallsAskMatt === true))
+      )
+
+    if (existingFirst) {
+      ordered = [
+        existingEntry,
+        ...skillSources.filter(s => !sameSkillSource(s, existingSource)).map(s => ({ ...s, isExisting: false })),
+      ]
+    } else if (skillSources.some(s => sameSkillSource(s, existingSource))) {
+      ordered = skillSources.map(s =>
+        sameSkillSource(s, existingSource) ? { ...s, ...existingCalls, isExisting: true } : { ...s, isExisting: false },
+      )
+    } else {
+      ordered = [...skillSources.map(s => ({ ...s, isExisting: false })), existingEntry]
+    }
+  }
+
+  return ordered.map((choice, index) => ({ ...choice, isRecommended: index === 0 }))
+}
+
+// Deterministic Task Source resolution across prefill, conflicts, directory
+// health, unsupported trackers, and re-runs.
+export const resolveTaskSourceDecision = (
+  existing: ExistingConfig,
+  taskSource: TaskSourcePrefill | null,
+  localMarkdown: {
+    defaultPath: string
+    defaultDirectoryState: DirectoryState
+    existingPath?: string
+    existingDirectoryState?: DirectoryState
+  },
+): TaskSourceDecision => {
+  if (taskSource !== null && 'conflict' in taskSource && taskSource.conflict !== undefined) {
+    const { conflict } = taskSource
+    let recommended: TaskSourceConfig
+    if (conflict.kind === 'multiple-doc-paths') {
+      const matchedExistingPath =
+        conflict.existing?.type === 'local-markdown' &&
+        conflict.candidates.some(c => c.path === (conflict.existing as { type: 'local-markdown'; path: string }).path)
+          ? (conflict.existing as { type: 'local-markdown'; path: string }).path
+          : undefined
+      const chosenPath =
+        matchedExistingPath ??
+        (conflict.candidates.find(c => c.directoryState === 'ready') ?? conflict.candidates[0]!).path
+      recommended = { type: 'local-markdown', path: chosenPath }
+    } else if (conflict.kind === 'invalid-doc-path') {
+      recommended =
+        conflict.existing !== undefined
+          ? conflict.existing.type === 'github-issues'
+            ? { type: 'github-issues' }
+            : { type: 'local-markdown', path: conflict.existing.path }
+          : { type: 'local-markdown', path: conflict.defaultPath }
+    } else {
+      recommended =
+        conflict.existing.type === 'github-issues'
+          ? { type: 'github-issues' }
+          : { type: 'local-markdown', path: conflict.existing.path }
+    }
+    return { kind: 'ask-conflict', doc: taskSource.doc, conflict, recommended }
+  }
+
+  if (taskSource !== null && taskSource.type === 'github-issues') {
+    return existing.configured
+      ? { kind: 'ask-rerun', doc: taskSource.doc, recommended: { type: 'github-issues' } }
+      : { kind: 'auto-adopt', doc: taskSource.doc, value: { type: 'github-issues' } }
+  }
+
+  if (taskSource !== null && taskSource.type === 'local-markdown' && taskSource.path !== null) {
+    const value = { type: 'local-markdown' as const, path: taskSource.path }
+    const meta = {
+      doc: taskSource.doc,
+      pathSource: taskSource.pathSource,
+      ...(taskSource.pathEvidence !== undefined ? { pathEvidence: taskSource.pathEvidence } : {}),
+    }
+    if (taskSource.directoryState !== 'ready' && taskSource.directoryState !== 'missing') {
+      return {
+        kind: 'ask-unusable-directory',
+        ...meta,
+        directoryState: taskSource.directoryState,
+        value,
+      }
+    }
+    return existing.configured
+      ? { kind: 'ask-rerun', ...meta, directoryState: taskSource.directoryState, recommended: value }
+      : { kind: 'auto-adopt', ...meta, directoryState: taskSource.directoryState, value }
+  }
+
+  if (taskSource !== null && taskSource.tracker !== null && taskSource.type === null) {
+    return { kind: 'stop-unsupported', doc: taskSource.doc, tracker: taskSource.tracker }
+  }
+
+  const recommendedType: 'github-issues' | 'local-markdown' =
+    'config' in existing
+      ? existing.config.taskSource.type
+      : localMarkdown.defaultDirectoryState === 'ready'
+        ? 'local-markdown'
+        : 'github-issues'
+
+  return {
+    kind: 'ask-choose-type',
+    doc: taskSource?.doc ?? null,
+    recommendedType,
+    recommendedLocalPath: localMarkdown.existingPath ?? localMarkdown.defaultPath,
+    recommendedLocalDirectoryState: localMarkdown.existingDirectoryState ?? localMarkdown.defaultDirectoryState,
+  }
+}
+
 // With `markHostCalls`, an existing config also says whether the host calls
 // its Skill Source's ask-matt and its implement, judged as deck_skills judges
 // it: the copy may be offered under another name, or not found at all.
@@ -1061,10 +1248,15 @@ export const surveySetup = async (workspace: string, home: string, hostDirectori
           defaultDirectoryState,
         }
 
+  const taskSource = await readTaskSourcePrefill(workspace, existingTaskSource, directoryStateOf)
+  const skillSources = await findSkillSources(workspace, home, hostDirectories, markHostCalls)
+
   return {
     existing,
-    taskSource: await readTaskSourcePrefill(workspace, existingTaskSource, directoryStateOf),
+    taskSource,
+    taskSourceDecision: resolveTaskSourceDecision(existing, taskSource, localMarkdown),
     localMarkdown,
-    skillSources: await findSkillSources(workspace, home, hostDirectories, markHostCalls),
+    skillSources,
+    skillSourceChoices: rankSkillSourceChoices(existing, skillSources, markHostCalls),
   }
 }
