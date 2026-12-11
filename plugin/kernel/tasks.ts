@@ -7,7 +7,7 @@ import { readProjectConfig } from './config.ts'
 import type { ProjectConfig } from './config.ts'
 import { compareTaskKeys, displayTaskKey, numericKeysOf, numericTaskKey } from './keys.ts'
 import type { TaskKey } from './keys.ts'
-import { localMarkdown, localMarkdownSelection } from './local-markdown.ts'
+import { localMarkdown, localMarkdownSelection, WAITING_TRIAGE_ROLES } from './local-markdown.ts'
 import type { NameSession, Occupant } from './occupancy.ts'
 
 export type { TaskKey } from './keys.ts'
@@ -186,9 +186,6 @@ export type TaskList = {
 
 export type TaskListFailure = { ok: false; failure: { kind: TaskSourceFailure; message: string } }
 
-// Default labels that keep an open Task out of "ready": it waits on a person.
-const WAITING_LABELS = ['needs-triage', 'needs-info']
-
 const groupOf = (task: Task, waitingLabels: ReadonlySet<string>, hasInvalidBlocker: boolean): Group => {
   if (!task.isOpen) {
     return 'done'
@@ -221,7 +218,7 @@ export const listTasks = (
   evidenced: ReadonlySet<TaskKey>,
   nameSession: NameSession,
 ): TaskList => {
-  const waitingLabels = new Set((source.waitingLabels ?? WAITING_LABELS).map(label => label.toLowerCase()))
+  const waitingLabels = new Set((source.waitingLabels ?? WAITING_TRIAGE_ROLES).map(label => label.toLowerCase()))
   const read = [...source.tasks].sort((a, b) => compareTaskKeys(a.key, b.key))
   const isOpen = new Map(read.map(task => [task.key, task.isOpen]))
   const invalidBlockerKeys = new Set<TaskKey>()

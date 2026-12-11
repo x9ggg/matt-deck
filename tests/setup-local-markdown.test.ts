@@ -798,11 +798,124 @@ test('configure skill and Codex-generated matt-deck-configure cover Local Markdo
   assert.match(skillText, /github-issues/)
   assert.match(skillText, /local-markdown/)
   assert.match(skillText, /\.scratch/)
-  assert.match(skillText, /# Issue tracker: Local Markdown/)
   assert.match(skillText, /multiple-doc-paths/)
   assert.match(skillText, /invalid-doc-path/)
   assert.match(skillText, /existing-config/)
-  assert.match(skillText, /GitHub Issues 和 Local Markdown/)
-  // Re-running configure on a GitHub Issues project allows switching to Local Markdown.
-  assert.match(skillText, /重跑修改（`existing\.configured` 为 `true`）：说明 `taskSource\.doc` 预填为 GitHub Issues[\s\S]*允许用户改选 Local Markdown/)
+  assert.match(skillText, /Local Markdown/)
+})
+
+test('deck_setup_survey computes deterministic taskSourceDecision and skillSourceChoices across first-run, re-run, conflicts, and Codex host matching', async t => {
+  const user = await tempDir('deck-decisions-home-')
+  const claudeSkills = join(user, '.claude', 'skills')
+  const codexSkills = join(user, '.agents', 'skills')
+  await skill(claudeSkills, 'ask-matt')
+  await skill(claudeSkills, 'implement')
+  await skill(codexSkills, 'ask-matt')
+  await skill(codexSkills, 'implement')
+
+  // 1. First-run GitHub prefill -> auto-adopt, non-Codex choices list in discovery order.
+  const ghFirst = await tempDir('deck-dec-gh-first-')
+  await writeDoc(ghFirst, 'docs/agents/issue-tracker.md', '# Issue tracker: GitHub\n')
+  const ghFirstDeck = startDeck(ghFirst, user, 'claude-code')
+  t.after(ghFirstDeck.stop)
+  const ghFirstSurvey = (await ghFirstDeck.callTool('deck_setup_survey')).structuredContent
+  assert.deepEqual(ghFirstSurvey.taskSourceDecision, {
+    kind: 'auto-adopt',
+    doc: 'docs/agents/issue-tracker.md',
+    value: { type: 'github-issues' },
+  })
+  assert.equal(ghFirstSurvey.skillSourceChoices[0].isRecommended, true)
+  assert.equal(ghFirstSurvey.skillSourceChoices[0].isExisting, false)
+
+  // 2. Re-run on GitHub Issues project -> ask-rerun with github-issues recommended;
+  // on Codex where existing ~/.claude/skills calls neither ask-matt nor implement
+  // while ~/.agents/skills calls both, ~/.agents/skills is recommended first and
+  // existing ~/.claude/skills stays marked isExisting.
+  const ghRerun = await tempDir('deck-dec-gh-rerun-')
+  await writeDoc(ghRerun, 'docs/agents/issue-tracker.md', '# Issue tracker: GitHub\n')
+  await writeDoc(
+    ghRerun,
+    '.matt-deck/config.json',
+    JSON.stringify({
+      taskSource: { type: 'github-issues' },
+      skillSource: { type: 'directory', path: '~/.claude/skills' },
+    }),
+  )
+  const ghRerunCodex = startDeck(ghRerun, user, 'codex')
+  t.after(ghRerunCodex.stop)
+  const ghRerunSurvey = (await ghRerunCodex.callTool('deck_setup_survey')).structuredContent
+  assert.deepEqual(ghRerunSurvey.taskSourceDecision, {
+    kind: 'ask-rerun',
+    doc: 'docs/agents/issue-tracker.md',
+    recommended: { type: 'github-issues' },
+  })
+  assert.equal(ghRerunSurvey.skillSourceChoices[0].path, '~/.agents/skills')
+  assert.equal(ghRerunSurvey.skillSourceChoices[0].isRecommended, true)
+  assert.equal(ghRerunSurvey.skillSourceChoices[0].isExisting, false)
+  const existingChoice = ghRerunSurvey.skillSourceChoices.find((c: any) => c.path === '~/.claude/skills')
+  assert.ok(existingChoice !== undefined)
+  assert.equal(existingChoice.isExisting, true)
+  assert.equal(existingChoice.isRecommended, false)
+
+  // 3. Re-run where existing Skill Source is not on disk -> appended on Codex
+  // when a callable candidate exists, and placed first on Claude Code.
+  const missingExisting = await tempDir('deck-dec-missing-skill-')
+  await writeDoc(
+    missingExisting,
+    '.matt-deck/config.json',
+    JSON.stringify({
+      taskSource: { type: 'local-markdown', path: '.scratch' },
+      skillSource: { type: 'plugin', name: 'uninstalled-skills' },
+    }),
+  )
+  const missingCodex = startDeck(missingExisting, user, 'codex')
+  const missingClaude = startDeck(missingExisting, user, 'claude-code')
+  t.after(missingCodex.stop)
+  t.after(missingClaude.stop)
+  const missingCodexSurvey = (await missingCodex.callTool('deck_setup_survey')).structuredContent
+  const missingClaudeSurvey = (await missingClaude.callTool('deck_setup_survey')).structuredContent
+  assert.equal(missingCodexSurvey.skillSourceChoices[0].path, '~/.agents/skills')
+  assert.equal(missingCodexSurvey.skillSourceChoices.at(-1).name, 'uninstalled-skills')
+  assert.equal(missingCodexSurvey.skillSourceChoices.at(-1).isExisting, true)
+  assert.equal(missingClaudeSurvey.skillSourceChoices[0].name, 'uninstalled-skills')
+  assert.equal(missingClaudeSurvey.skillSourceChoices[0].isRecommended, true)
+
+  // 4. multiple-doc-paths conflict prioritizes ready directory over missing directory,
+  // and prioritizes matching existing config path when present.
+  const multiDir = await tempDir('deck-dec-multi-')
+  await mkdir(join(multiDir, 'docs', 'tasks'), { recursive: true })
+  await writeDoc(
+    multiDir,
+    'docs/agents/issue-tracker.md',
+    '# Issue tracker: Local Markdown\n\nIssues live under `.scratch/` or `docs/tasks/`.\n',
+  )
+  const multiDeck = startDeck(multiDir, user, 'claude-code')
+  t.after(multiDeck.stop)
+  const multiSurvey = (await multiDeck.callTool('deck_setup_survey')).structuredContent
+  assert.equal(multiSurvey.taskSourceDecision.kind, 'ask-conflict')
+  assert.deepEqual(multiSurvey.taskSourceDecision.recommended, { type: 'local-markdown', path: 'docs/tasks' })
+
+  // 5. Unsupported tracker -> stop-unsupported; no tracker doc with ready .scratch -> ask-choose-type recommending local-markdown.
+  const linearDir = await tempDir('deck-dec-linear-')
+  await writeDoc(linearDir, 'docs/agents/issue-tracker.md', '# Issue tracker: Linear\n')
+  const linearDeck = startDeck(linearDir, user, 'claude-code')
+  t.after(linearDeck.stop)
+  assert.deepEqual((await linearDeck.callTool('deck_setup_survey')).structuredContent.taskSourceDecision, {
+    kind: 'stop-unsupported',
+    doc: 'docs/agents/issue-tracker.md',
+    tracker: 'Linear',
+  })
+
+  const scratchReadyDir = await tempDir('deck-dec-scratch-ready-')
+  await mkdir(join(scratchReadyDir, '.scratch'), { recursive: true })
+  const scratchReadyDeck = startDeck(scratchReadyDir, user, 'claude-code')
+  t.after(scratchReadyDeck.stop)
+  const scratchReadySurvey = (await scratchReadyDeck.callTool('deck_setup_survey')).structuredContent
+  assert.deepEqual(scratchReadySurvey.taskSourceDecision, {
+    kind: 'ask-choose-type',
+    doc: null,
+    recommendedType: 'local-markdown',
+    recommendedLocalPath: '.scratch',
+    recommendedLocalDirectoryState: 'ready',
+  })
 })

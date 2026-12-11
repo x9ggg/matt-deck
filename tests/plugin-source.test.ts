@@ -135,9 +135,12 @@ test('the published plugin declares no packages to install', async () => {
 test('the Deck service answers from a bare copy of the published plugin', async t => {
   // A copy holding only the plugin directory, as an install leaves it: no
   // node_modules beside it or above it.
-  const installed = join(await realpath(await mkdtemp(join(tmpdir(), 'deck-install-'))), 'matt-deck')
+  const installRoot = await makeTempDir(t, 'deck-install-')
+  const installed = join(installRoot, 'matt-deck')
   await cp(join(REPO, 'plugin'), installed, { recursive: true })
-  const workspace = await realpath(await mkdtemp(join(tmpdir(), 'deck-')))
+  const workspace = await makeTempDir(t, 'deck-')
+  const homeDir = await makeTempDir(t, 'deck-bare-home-')
+  const env = { ...process.env, HOME: homeDir }
   // Started as Claude Code starts it from the plugin's manifest, which names
   // the host.
   const { command, args } = JSON.parse(await readFile(join(installed, '.claude-plugin', 'plugin.json'), 'utf8')).mcpServers.deck
@@ -146,6 +149,7 @@ test('the Deck service answers from a bare copy of the published plugin', async 
 
   const child = spawn(process.execPath, args.map((arg: string) => arg.replace('${CLAUDE_PLUGIN_ROOT}', installed)), {
     cwd: workspace,
+    env,
     stdio: ['pipe', 'pipe', 'inherit'],
   })
   t.after(() => child.kill('SIGKILL'))
@@ -162,7 +166,7 @@ test('the Deck service answers from a bare copy of the published plugin', async 
   // The CLI ships in that same bare copy and needs neither Claude Code nor
   // installed packages to explain an unconfigured project.
   await assert.rejects(
-    promisify(execFile)(process.execPath, [join(installed, 'cli', 'main.ts')], { cwd: workspace }),
+    promisify(execFile)(process.execPath, [join(installed, 'cli', 'main.ts')], { cwd: workspace, env }),
     (error: any) => {
       assert.equal(error.code, 1)
       const inspection = JSON.parse(error.stdout)

@@ -26,7 +26,9 @@ import type {
   TaskList,
   TaskLocation,
   TaskSourceConfig,
+  TriageRole,
   View,
+  WaitingTriageRole,
 } from '../types'
 
 type El = Elements[RenderSurface]
@@ -259,7 +261,11 @@ const EMPTY_GROUP: Record<Group, [string, string]> = {
   done: ['还没有已完成的 Task。', '按 f 看别的分组。'],
 }
 
-const TRIAGE_LABELS = ['needs-triage', 'needs-info', 'ready-for-agent', 'ready-for-human', 'wontfix']
+const TRIAGE_LABELS: readonly TriageRole[] = ['needs-triage', 'needs-info', 'ready-for-agent', 'ready-for-human', 'wontfix']
+const WAITING_LABELS: readonly WaitingTriageRole[] = ['needs-triage', 'needs-info']
+
+const isTriageLabel = (label: string): label is TriageRole => (TRIAGE_LABELS as readonly string[]).includes(label)
+const isWaitingLabel = (label: string): label is WaitingTriageRole => (WAITING_LABELS as readonly string[]).includes(label)
 
 const DIAGNOSTIC_TITLE: Record<string, string> = {
   'duplicate-task-number': '编号碰撞',
@@ -400,7 +406,7 @@ export const sessionName = (host: Host, short: string, isInSentence = false) =>
 // or on local Markdown `claimed` (when present) before `wayfinder:*` or a
 // custom label.
 const actionLabelOf = (task: Task, isLocal: boolean) =>
-  task.labels.find(label => TRIAGE_LABELS.includes(label)) ??
+  task.labels.find(isTriageLabel) ??
   (isLocal
     ? (task.labels.includes('claimed')
         ? 'claimed'
@@ -425,7 +431,7 @@ const statusOf = (
       if (blockers.length > 0) {
         return `被 ${blockers.map(displayOf).join(' ')} 阻塞`
       }
-      const waiting = task.labels.find(label => label === 'needs-triage' || label === 'needs-info')
+      const waiting = task.labels.find(isWaitingLabel)
       if (waiting !== undefined) {
         return waiting
       }
@@ -435,7 +441,7 @@ const statusOf = (
       }
       if (isLocal) {
         return (
-          task.labels.find(label => label !== 'claimed' && !label.startsWith('wayfinder:') && !TRIAGE_LABELS.includes(label)) ??
+          task.labels.find(label => label !== 'claimed' && !label.startsWith('wayfinder:') && !isTriageLabel(label)) ??
           ''
         )
       }
@@ -1943,7 +1949,7 @@ export const drawPane = (
         ? task.labels.length > 0
           ? task.labels.join(' · ')
           : undefined
-        : task.labels.find(label => TRIAGE_LABELS.includes(label))
+        : task.labels.find(isTriageLabel)
       const updated = new Date(task.updatedAt)
       const updatedText = Number.isNaN(updated.getTime()) ? '' : `更新 ${pad(updated.getMonth() + 1)}-${pad(updated.getDate())}`
       const time = task.closedAt === null ? updatedText : shortTime(task.closedAt) || updatedText
@@ -2416,10 +2422,10 @@ export const drawPane = (
       return { said: `${display} 存在${diagnosticLabel(blockerDiag.code)}，现在不能执行。` }
     }
     const waiting =
-      recommendedEntry.labels.find(label => label === 'needs-triage' || label === 'needs-info') ??
+      recommendedEntry.labels.find(isWaitingLabel) ??
       (isLocal
         ? recommendedEntry.labels.find(
-            label => label !== 'claimed' && !label.startsWith('wayfinder:') && !TRIAGE_LABELS.includes(label),
+            label => label !== 'claimed' && !label.startsWith('wayfinder:') && !isTriageLabel(label),
           )
         : undefined)
 

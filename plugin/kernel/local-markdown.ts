@@ -13,8 +13,10 @@ import { TaskSourceError } from './tasks.ts'
 import type { SourceRead, SourceTask, SourceTaskDetail, TaskDiagnostic, TaskKind, TaskSource } from './tasks.ts'
 
 const TRIAGE_LABELS_DOC = join('docs', 'agents', 'triage-labels.md')
-const CANONICAL_TRIAGE_ROLES = ['needs-triage', 'needs-info', 'ready-for-agent', 'ready-for-human', 'wontfix'] as const
-type TriageRole = (typeof CANONICAL_TRIAGE_ROLES)[number]
+export const CANONICAL_TRIAGE_ROLES = ['needs-triage', 'needs-info', 'ready-for-agent', 'ready-for-human', 'wontfix'] as const
+export const WAITING_TRIAGE_ROLES = ['needs-triage', 'needs-info'] as const
+export type TriageRole = (typeof CANONICAL_TRIAGE_ROLES)[number]
+export type WaitingTriageRole = (typeof WAITING_TRIAGE_ROLES)[number]
 
 const TICKET_FILENAME = /^(\d+)(?:-(.+))?\.md$/i
 const CHECKLIST_ITEM = /^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/

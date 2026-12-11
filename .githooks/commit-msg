@@ -1,0 +1,26 @@
+#!/bin/sh
+# Enforces English commit subject lines and refuses machine-local private paths
+# (.githooks/private-paths) at commit time.
+msg_file="$1"
+if [ -z "$msg_file" ] || [ ! -f "$msg_file" ]; then
+  echo "commit-msg: missing commit message file" >&2
+  exit 1
+fi
+
+paths="$(dirname "$0")/private-paths"
+found=$(grep -v '^#' "$msg_file" | grep -E -f "$paths" || true)
+if [ -n "$found" ]; then
+  echo "commit-msg: private machine path found in commit message:" >&2
+  echo "$found" | sed 's/^/  /' >&2
+  exit 1
+fi
+
+node -e '
+const fs = require("node:fs");
+const lines = fs.readFileSync(process.argv[1], "utf8").split(/\r?\n/).filter(l => !l.startsWith("#"));
+const subject = (lines[0] || "").trim();
+if (/[\u4e00-\u9fff]/.test(subject)) {
+  process.stderr.write("commit-msg: commit subject must be in English\n");
+  process.exit(1);
+}
+' "$msg_file"
